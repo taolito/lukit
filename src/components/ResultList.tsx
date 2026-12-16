@@ -6,6 +6,7 @@ import {
   Code2,
   MessageCircle,
   Music,
+  RefreshCw,
   Settings,
   Store,
   Terminal,
@@ -44,6 +45,8 @@ function renderIcon(iconName: string) {
       return <Store {...props} />;
     case "settings":
       return <Settings {...props} />;
+    case "refresh":
+      return <RefreshCw {...props} />;
     default:
       return <AppWindow {...props} />;
   }
@@ -74,7 +77,7 @@ export const ResultList: React.FC<ResultListProps> = ({
       <div className="empty-state">
         <span>未找到匹配项</span>
         <span style={{ fontSize: 12, opacity: 0.7 }}>
-          试试输入拼音首字母（如 wx、wyy）或英文缩写（如 vsc）
+          试试输入应用名称、拼音首字母或英文缩写
         </span>
       </div>
     );

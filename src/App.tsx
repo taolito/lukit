@@ -3,13 +3,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SearchBar } from "./components/SearchBar";
 import { ResultList } from "./components/ResultList";
-import type { ExecuteResponse, SearchResult } from "./types/search";
+import type { ExecuteResponse, IndexStats, SearchResult } from "./types/search";
 
 export function App() {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [appCount, setAppCount] = useState<number>(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const queryRef = useRef(query);
+  queryRef.current = query;
 
   const runSearch = useCallback(async (q: string) => {
     try {
@@ -24,22 +28,49 @@ export function App() {
     }
   }, []);
 
+  const refreshStats = useCallback(async () => {
+    try {
+      const stats = await invoke<IndexStats>("get_index_stats");
+      setAppCount(stats.appCount);
+    } catch (err) {
+      console.error("[lukit] get_index_stats failed:", err);
+    }
+  }, []);
+
   useEffect(() => {
     runSearch(query);
   }, [query, runSearch]);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    refreshStats();
+  }, [refreshStats]);
+
+  useEffect(() => {
+    let unlistenShown: (() => void) | undefined;
+    let unlistenIndex: (() => void) | undefined;
+
     listen("lukit://window-shown", () => {
       inputRef.current?.focus();
       inputRef.current?.select();
-      runSearch("");
+      setStatusMessage(null);
       setQuery("");
+      runSearch("");
     }).then((fn) => {
-      unlisten = fn;
+      unlistenShown = fn;
     });
+
+    listen<number>("lukit://index-updated", (event) => {
+      setAppCount(event.payload);
+      setStatusMessage(`已更新索引 · ${event.payload} 个本地应用`);
+      runSearch(queryRef.current);
+      window.setTimeout(() => setStatusMessage(null), 2600);
+    }).then((fn) => {
+      unlistenIndex = fn;
+    });
+
     return () => {
-      unlisten?.();
+      unlistenShown?.();
+      unlistenIndex?.();
     };
   }, [runSearch]);
 
@@ -48,9 +79,12 @@ export function App() {
       const resp = await invoke<ExecuteResponse>("execute_item", { id });
       if (resp.shouldHide) {
         setQuery("");
+        setStatusMessage(null);
+      } else {
+        setStatusMessage(resp.message);
       }
     } catch (err) {
-      console.error("[lukit] execute_item failed:", err);
+      setStatusMessage(`执行失败：${String(err)}`);
     }
   }, []);
 
@@ -96,10 +130,12 @@ export function App() {
         onExecute={executeItem}
       />
       <footer className="footer-bar">
-        <span>Lukit · {results.length} 项匹配</span>
+        <span>
+          {statusMessage ?? `Lukit · ${results.length} 项匹配 · 已索引 ${appCount} 个应用`}
+        </span>
         <div className="footer-keys">
           <span>↑↓ 选择</span>
-          <span>↵ 执行</span>
+          <span>↵ 启动</span>
           <span>Esc 清空 / 隐藏</span>
         </div>
       </footer>

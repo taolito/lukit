@@ -1,8 +1,11 @@
+use std::collections::HashMap;
+
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
 
 use super::pinyin_util::{preprocess_text, PreprocessedText};
+use crate::scanner::ScannedApp;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -22,6 +25,12 @@ pub struct SearchItem {
     pub icon: String,
     pub aliases: Vec<String>,
     pub frecency: u32,
+    #[serde(default)]
+    pub exec: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,11 +41,26 @@ pub struct SearchResult {
     pub matched_indices: Vec<u32>,
 }
 
-struct IndexedItem {
-    item: SearchItem,
-    title_meta: PreprocessedText,
-    aliases_joined: String,
-    aliases_meta: PreprocessedText,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexedItem {
+    pub item: SearchItem,
+    pub title_meta: PreprocessedText,
+    pub aliases_joined: String,
+    pub aliases_meta: PreprocessedText,
+}
+
+impl IndexedItem {
+    pub fn from_item(item: SearchItem) -> Self {
+        let title_meta = preprocess_text(&item.title);
+        let aliases_joined = item.aliases.join(" ");
+        let aliases_meta = preprocess_text(&aliases_joined);
+        Self {
+            item,
+            title_meta,
+            aliases_joined,
+            aliases_meta,
+        }
+    }
 }
 
 pub struct SearchEngine {
@@ -46,31 +70,88 @@ pub struct SearchEngine {
 }
 
 impl SearchEngine {
+    #[allow(dead_code)]
     pub fn new(initial_items: Vec<SearchItem>) -> Self {
-        let mut engine = Self {
-            items: Vec::with_capacity(initial_items.len()),
-            matcher: Matcher::new(Config::DEFAULT),
-            utf32_buf: Vec::with_capacity(256),
-        };
-        engine.replace_items(initial_items);
-        engine
+        let indexed = initial_items
+            .into_iter()
+            .map(IndexedItem::from_item)
+            .collect();
+        Self::from_indexed(indexed)
     }
 
-    pub fn replace_items(&mut self, items: Vec<SearchItem>) {
-        self.items = items
-            .into_iter()
-            .map(|item| {
-                let title_meta = preprocess_text(&item.title);
-                let aliases_joined = item.aliases.join(" ");
-                let aliases_meta = preprocess_text(&aliases_joined);
-                IndexedItem {
-                    item,
-                    title_meta,
-                    aliases_joined,
-                    aliases_meta,
-                }
-            })
+    pub fn from_indexed(items: Vec<IndexedItem>) -> Self {
+        Self {
+            items,
+            matcher: Matcher::new(Config::DEFAULT),
+            utf32_buf: Vec::with_capacity(256),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn app_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.item.category == ItemCategory::App)
+            .count()
+    }
+
+    /// 导出已预处理的本地应用条目，用于写入二进制缓存
+    pub fn export_indexed_apps(&self) -> Vec<IndexedItem> {
+        self.items
+            .iter()
+            .filter(|i| i.item.category == ItemCategory::App)
+            .cloned()
+            .collect()
+    }
+
+    /// 将后台线程预处理好的应用条目合并进搜索引擎，保留已有 Frecency 权重与内置命令/插件
+    pub fn merge_indexed_apps(&mut self, mut scanned_indexed: Vec<IndexedItem>) {
+        let frecency_map: HashMap<String, u32> = self
+            .items
+            .iter()
+            .map(|i| (i.item.id.clone(), i.item.frecency))
             .collect();
+
+        for entry in &mut scanned_indexed {
+            if let Some(&prev) = frecency_map.get(&entry.item.id) {
+                entry.item.frecency = prev;
+            }
+        }
+
+        // 保留非 App 条目（内置命令与插件）
+        let non_apps: Vec<IndexedItem> = self
+            .items
+            .iter()
+            .filter(|i| i.item.category != ItemCategory::App)
+            .cloned()
+            .collect();
+
+        self.items = non_apps;
+        self.items.extend(scanned_indexed);
+    }
+
+    /// 在后台线程中将扫描结果转换为预处理索引项
+    pub fn build_indexed_apps(apps: Vec<ScannedApp>) -> Vec<IndexedItem> {
+        apps.into_iter()
+            .map(|app| {
+                let item = SearchItem {
+                    id: app.id,
+                    title: app.name,
+                    subtitle: app.description,
+                    category: ItemCategory::App,
+                    icon: app.icon_path.unwrap_or_else(|| "app".to_string()),
+                    aliases: app.aliases,
+                    frecency: 10,
+                    exec: Some(app.exec),
+                    args: app.args,
+                    working_dir: app.working_dir,
+                };
+                IndexedItem::from_item(item)
+            })
+            .collect()
     }
 
     pub fn search(&mut self, query: &str, limit: usize) -> Vec<SearchResult> {
@@ -98,7 +179,6 @@ impl SearchEngine {
         let pattern = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
         let mut results = Vec::new();
         let mut indices_buf = Vec::new();
-
         let matcher = &mut self.matcher;
         let utf32_buf = &mut self.utf32_buf;
 
@@ -115,7 +195,9 @@ impl SearchEngine {
                 best_indices.clone_from(&indices_buf);
             }
 
-            if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.initials) {
+            if let Some(s) =
+                Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.initials)
+            {
                 let weighted = (s as f32 * 0.94) as u32;
                 if weighted > best_score {
                     best_score = weighted;
@@ -124,7 +206,9 @@ impl SearchEngine {
             }
 
             if !idx.title_meta.acronym.is_empty() {
-                if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.acronym) {
+                if let Some(s) =
+                    Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.acronym)
+                {
                     let weighted = (s as f32 * 0.92) as u32;
                     if weighted > best_score {
                         best_score = weighted;
@@ -133,7 +217,9 @@ impl SearchEngine {
                 }
             }
 
-            if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.full_pinyin) {
+            if let Some(s) =
+                Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.full_pinyin)
+            {
                 let weighted = (s as f32 * 0.88) as u32;
                 if weighted > best_score {
                     best_score = weighted;
@@ -142,14 +228,21 @@ impl SearchEngine {
             }
 
             if !idx.aliases_joined.is_empty() {
-                if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.aliases_joined) {
+                if let Some(s) =
+                    Self::score_field(matcher, utf32_buf, &pattern, &idx.aliases_joined)
+                {
                     let weighted = (s as f32 * 0.84) as u32;
                     if weighted > best_score {
                         best_score = weighted;
                         best_indices.clear();
                     }
                 }
-                if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.aliases_meta.initials) {
+                if let Some(s) = Self::score_field(
+                    matcher,
+                    utf32_buf,
+                    &pattern,
+                    &idx.aliases_meta.initials,
+                ) {
                     let weighted = (s as f32 * 0.82) as u32;
                     if weighted > best_score {
                         best_score = weighted;
@@ -198,77 +291,51 @@ impl SearchEngine {
         pattern.score(haystack, matcher)
     }
 
-    pub fn record_usage(&mut self, id: &str) -> Option<&SearchItem> {
+    pub fn record_usage(&mut self, id: &str) -> Option<SearchItem> {
         let entry = self.items.iter_mut().find(|i| i.item.id == id)?;
         entry.item.frecency = entry.item.frecency.saturating_add(10);
-        Some(&entry.item)
+        Some(entry.item.clone())
     }
 }
 
-pub fn seed_items() -> Vec<SearchItem> {
+/// 内置系统命令与插件入口（始终常驻）
+pub fn builtin_items() -> Vec<SearchItem> {
     vec![
         SearchItem {
-            id: "app:vscode".into(),
-            title: "Visual Studio Code".into(),
-            subtitle: "代码编辑器 · 支持 vsc / vscode 检索".into(),
-            category: ItemCategory::App,
-            icon: "code".into(),
-            aliases: vec!["vscode".into(), "代码".into(), "编辑器".into()],
-            frecency: 90,
-        },
-        SearchItem {
-            id: "app:wechat".into(),
-            title: "微信".into(),
-            subtitle: "即时通讯 · 支持 wx / weixin / wechat 检索".into(),
-            category: ItemCategory::App,
-            icon: "message".into(),
-            aliases: vec!["WeChat".into(), "聊天".into()],
-            frecency: 85,
-        },
-        SearchItem {
-            id: "app:terminal".into(),
-            title: "终端 Terminal".into(),
-            subtitle: "命令行工具 · 支持 zd / term / shell 检索".into(),
-            category: ItemCategory::App,
-            icon: "terminal".into(),
-            aliases: vec!["shell".into(), "iterm".into(), "powershell".into()],
-            frecency: 80,
-        },
-        SearchItem {
-            id: "app:netease-music".into(),
-            title: "网易云音乐".into(),
-            subtitle: "桌面音乐播放器 · 支持 wyy / wangyiyun 检索".into(),
-            category: ItemCategory::App,
-            icon: "music".into(),
-            aliases: vec!["music".into(), "cloudmusic".into()],
+            id: "cmd:rescan-apps".into(),
+            title: "重新扫描本地应用".into(),
+            subtitle: "Lukit 系统命令 · 刷新本机应用列表并更新 ~/.lukit/.cache/app-index.bin".into(),
+            category: ItemCategory::Command,
+            icon: "refresh".into(),
+            aliases: vec!["rescan".into(), "refresh".into(), "扫描".into(), "刷新".into()],
             frecency: 60,
-        },
-        SearchItem {
-            id: "app:feishu".into(),
-            title: "飞书".into(),
-            subtitle: "团队协作与文档 · 支持 fs / feishu / lark 检索".into(),
-            category: ItemCategory::App,
-            icon: "briefcase".into(),
-            aliases: vec!["Lark".into(), "办公".into()],
-            frecency: 72,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
         },
         SearchItem {
             id: "plugin:json-formatter".into(),
             title: "JSON 格式化工具".into(),
-            subtitle: "内置示例插件 · 格式化、压缩与校验 JSON".into(),
+            subtitle: "内置示例插件 · 格式化、压缩与校验 JSON（Phase 4 接入运行时）".into(),
             category: ItemCategory::Plugin,
             icon: "braces".into(),
             aliases: vec!["json".into(), "format".into(), "格式化".into()],
-            frecency: 68,
+            frecency: 58,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
         },
         SearchItem {
             id: "cmd:plugin-store".into(),
             title: "插件商店与源管理".into(),
-            subtitle: "Lukit 系统命令 · 管理 ~/.lukit/stores.json".into(),
+            subtitle: "Lukit 系统命令 · 管理 ~/.lukit/stores.json（Phase 3 接入）".into(),
             category: ItemCategory::Command,
             icon: "store".into(),
             aliases: vec!["store".into(), "plugins".into(), "商店".into()],
             frecency: 55,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
         },
         SearchItem {
             id: "cmd:settings".into(),
@@ -278,6 +345,69 @@ pub fn seed_items() -> Vec<SearchItem> {
             icon: "settings".into(),
             aliases: vec!["config".into(), "preferences".into(), "设置".into()],
             frecency: 50,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pinyin_acronym_and_frecency_search() {
+        let mut engine = SearchEngine::new(builtin_items());
+        let apps = vec![
+            ScannedApp {
+                id: "app:wechat".into(),
+                name: "微信".into(),
+                exec: "/usr/bin/wechat".into(),
+                args: Vec::new(),
+                working_dir: None,
+                icon_path: None,
+                description: "即时通讯".into(),
+                aliases: vec!["WeChat".into()],
+            },
+            ScannedApp {
+                id: "app:vscode".into(),
+                name: "Visual Studio Code".into(),
+                exec: "/usr/bin/code".into(),
+                args: Vec::new(),
+                working_dir: None,
+                icon_path: None,
+                description: "代码编辑器".into(),
+                aliases: vec!["vscode".into()],
+            },
+        ];
+
+        let indexed = SearchEngine::build_indexed_apps(apps);
+        engine.merge_indexed_apps(indexed);
+
+        // 拼音首字母匹配
+        let wx = engine.search("wx", 5);
+        assert_eq!(wx.first().map(|r| r.item.id.as_str()), Some("app:wechat"));
+
+        // 中文全拼匹配
+        let weixin = engine.search("weixin", 5);
+        assert_eq!(
+            weixin.first().map(|r| r.item.id.as_str()),
+            Some("app:wechat")
+        );
+
+        // 英文缩写匹配
+        let vsc = engine.search("vsc", 5);
+        assert_eq!(vsc.first().map(|r| r.item.id.as_str()), Some("app:vscode"));
+
+        // Frecency 提升并跨增量合并保留
+        for _ in 0..8 {
+            engine.record_usage("app:wechat");
+        }
+        let top_empty = engine.search("", 1);
+        assert_eq!(
+            top_empty.first().map(|r| r.item.id.as_str()),
+            Some("app:wechat")
+        );
+    }
 }
