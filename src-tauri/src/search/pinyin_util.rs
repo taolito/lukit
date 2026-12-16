@@ -1,6 +1,7 @@
 use pinyin::ToPinyin;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreprocessedText {
     pub full_pinyin: String,
     pub initials: String,

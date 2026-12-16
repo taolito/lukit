@@ -8,6 +8,9 @@ export interface SearchItem {
   icon: string;
   aliases: string[];
   frecency: number;
+  exec?: string | null;
+  args: string[];
+  workingDir?: string | null;
 }
 
 export interface SearchResult {
@@ -20,4 +23,10 @@ export interface ExecuteResponse {
   itemId: string;
   message: string;
   shouldHide: boolean;
+}
+
+export interface IndexStats {
+  totalCount: number;
+  appCount: number;
+  cachePath: string;
 }

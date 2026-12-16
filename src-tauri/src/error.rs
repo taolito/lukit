@@ -12,6 +12,18 @@ pub enum LukitError {
     #[error("Item not found: {0}")]
     ItemNotFound(String),
 
+    #[error("Unable to resolve user home directory")]
+    HomeDirNotFound,
+
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Cache serialization error: {0}")]
+    CacheCodec(#[from] bincode::Error),
+
+    #[error("Failed to launch application '{exec}': {reason}")]
+    LaunchFailed { exec: String, reason: String },
+
     #[error("Window operation failed: {0}")]
     WindowOp(#[from] tauri::Error),
 }
