@@ -1,0 +1,148 @@
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{LukitError, LukitResult};
+use crate::paths::LukitPaths;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowConfig {
+    pub width: u32,
+    pub height: u32,
+    pub hide_on_blur: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LukitConfig {
+    pub shortcut: String,
+    pub theme: String,
+    pub window: WindowConfig,
+}
+
+impl Default for LukitConfig {
+    fn default() -> Self {
+        Self {
+            shortcut: "Alt+Space".to_string(),
+            theme: "system".to_string(),
+            window: WindowConfig {
+                width: 680,
+                height: 480,
+                hide_on_blur: true,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+}
+
+pub fn default_stores() -> Vec<StoreSource> {
+    vec![StoreSource {
+        id: "lukit-official".to_string(),
+        name: "Lukit 官方社区源".to_string(),
+        url: "https://raw.githubusercontent.com/taolito/lukit-store/main/store.json".to_string(),
+        enabled: true,
+    }]
+}
+
+/// 初始化 ~/.lukit/ 默认配置文件（不覆盖用户已有配置）
+pub fn ensure_default_files(paths: &LukitPaths) -> LukitResult<()> {
+    paths.ensure_dirs()?;
+
+    if !paths.config_path().exists() {
+        write_json_atomic(&paths.config_path(), &LukitConfig::default())?;
+    }
+    if !paths.stores_path().exists() {
+        write_json_atomic(&paths.stores_path(), &default_stores())?;
+    }
+    if !paths.community_plugins_path().exists() {
+        let empty: Vec<String> = Vec::new();
+        write_json_atomic(&paths.community_plugins_path(), &empty)?;
+    }
+
+    Ok(())
+}
+
+pub fn load_stores(paths: &LukitPaths) -> LukitResult<Vec<StoreSource>> {
+    let path = paths.stores_path();
+    if !path.exists() {
+        let defaults = default_stores();
+        write_json_atomic(&path, &defaults)?;
+        return Ok(defaults);
+    }
+    let content = fs::read_to_string(&path)?;
+    let stores: Vec<StoreSource> = serde_json::from_str(&content)?;
+    Ok(stores)
+}
+
+pub fn save_stores(paths: &LukitPaths, stores: &[StoreSource]) -> LukitResult<()> {
+    write_json_atomic(&paths.stores_path(), stores)
+}
+
+pub fn load_enabled_plugins(paths: &LukitPaths) -> LukitResult<Vec<String>> {
+    let path = paths.community_plugins_path();
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(&path)?;
+    let list: Vec<String> = serde_json::from_str(&content)?;
+    Ok(list)
+}
+
+pub fn save_enabled_plugins(paths: &LukitPaths, enabled: &[String]) -> LukitResult<()> {
+    write_json_atomic(&paths.community_plugins_path(), enabled)
+}
+
+pub fn validate_store_url(raw: &str) -> LukitResult<String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(LukitError::InvalidStoreUrl(
+            "商店地址必须以 http:// 或 https:// 开头".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> LukitResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let content = serde_json::to_string_pretty(value)?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, content)?;
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_config_and_stores_init() {
+        let tmp = std::env::temp_dir().join(format!("lukit_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = LukitPaths::from_root(tmp.clone());
+
+        ensure_default_files(&paths).expect("ensure defaults");
+        assert!(paths.config_path().exists());
+        assert!(paths.stores_path().exists());
+        assert!(paths.community_plugins_path().exists());
+        assert!(paths.plugins_dir.exists());
+
+        let stores = load_stores(&paths).expect("load stores");
+        assert_eq!(stores.len(), 1);
+        assert_eq!(stores[0].id, "lukit-official");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

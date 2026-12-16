@@ -1,0 +1,346 @@
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zip::ZipArchive;
+
+use crate::config::StoreSource;
+use crate::error::{LukitError, LukitResult};
+use crate::paths::LukitPaths;
+use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
+
+/// 静态 store.json 协议中的单条插件描述
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorePluginEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: String,
+    pub download_url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteStoreDocument {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    plugins: Vec<StorePluginEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorePluginView {
+    #[serde(flatten)]
+    pub entry: StorePluginEntry,
+    pub source_name: String,
+    pub source_url: String,
+    pub installed: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreFetchError {
+    pub source_name: String,
+    pub source_url: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreCatalogResponse {
+    pub plugins: Vec<StorePluginView>,
+    pub errors: Vec<StoreFetchError>,
+}
+
+fn build_http_client() -> LukitResult<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("Lukit-Desktop/0.1")
+        .build()?)
+}
+
+/// 聚合拉取所有已启用的静态插件商店源（单源失败不影响其他源）
+pub async fn fetch_aggregated_catalog(
+    sources: &[StoreSource],
+    installed_ids: &HashSet<String>,
+    enabled_ids: &HashSet<String>,
+) -> LukitResult<StoreCatalogResponse> {
+    let client = build_http_client()?;
+    let mut plugins = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for source in sources.iter().filter(|s| s.enabled) {
+        match client.get(&source.url).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok_resp) => match ok_resp.json::<RemoteStoreDocument>().await {
+                    Ok(doc) => {
+                        let source_label = doc.name.unwrap_or_else(|| source.name.clone());
+                        for entry in doc.plugins {
+                            if validate_plugin_id(&entry.id).is_err() {
+                                continue;
+                            }
+                            if !seen_ids.insert(entry.id.clone()) {
+                                continue;
+                            }
+                            let installed = installed_ids.contains(&entry.id);
+                            let enabled = enabled_ids.contains(&entry.id);
+                            plugins.push(StorePluginView {
+                                entry,
+                                source_name: source_label.clone(),
+                                source_url: source.url.clone(),
+                                installed,
+                                enabled,
+                            });
+                        }
+                    }
+                    Err(err) => errors.push(StoreFetchError {
+                        source_name: source.name.clone(),
+                        source_url: source.url.clone(),
+                        error: format!("清单 JSON 解析失败: {err}"),
+                    }),
+                },
+                Err(err) => errors.push(StoreFetchError {
+                    source_name: source.name.clone(),
+                    source_url: source.url.clone(),
+                    error: format!("HTTP 状态异常: {err}"),
+                }),
+            },
+            Err(err) => errors.push(StoreFetchError {
+                source_name: source.name.clone(),
+                source_url: source.url.clone(),
+                error: format!("网络请求失败: {err}"),
+            }),
+        }
+    }
+
+    Ok(StoreCatalogResponse { plugins, errors })
+}
+
+/// 强制校验下载包的 SHA-256 哈希值
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> LukitResult<()> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(LukitError::ChecksumMismatch {
+            expected,
+            actual: "invalid expected sha256 format".to_string(),
+        });
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let actual = hex::encode(hasher.finalize());
+
+    if actual != expected {
+        return Err(LukitError::ChecksumMismatch { expected, actual });
+    }
+    Ok(())
+}
+
+/// 下载 `.zip`、强制 SHA-256 校验、原子解压至 `~/.lukit/plugins/<id>/`
+pub async fn download_and_install_plugin(
+    paths: &LukitPaths,
+    entry: &StorePluginEntry,
+) -> LukitResult<PluginManifest> {
+    validate_plugin_id(&entry.id)?;
+
+    let client = build_http_client()?;
+    let bytes = client
+        .get(&entry.download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    verify_sha256(&bytes, &entry.sha256)?;
+    install_plugin_from_zip_bytes(paths, &entry.id, &bytes)
+}
+
+/// 从已校验的 zip 字节流原子解压并验证 manifest.json（带 Zip Slip 防护）
+pub fn install_plugin_from_zip_bytes(
+    paths: &LukitPaths,
+    expected_plugin_id: &str,
+    zip_bytes: &[u8],
+) -> LukitResult<PluginManifest> {
+    validate_plugin_id(expected_plugin_id)?;
+    paths.ensure_dirs()?;
+
+    let staging_dir = paths.plugins_dir.join(format!(
+        ".staging-{}-{}",
+        expected_plugin_id,
+        std::process::id()
+    ));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    fs::create_dir_all(&staging_dir)?;
+
+    let extract_result = (|| -> LukitResult<PluginManifest> {
+        let cursor = Cursor::new(zip_bytes);
+        let mut archive = ZipArchive::new(cursor)?;
+
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let Some(enclosed) = file.enclosed_name().map(|p| p.to_path_buf()) else {
+                return Err(LukitError::InvalidPluginPackage(
+                    "检测到非法路径穿越条目（Zip Slip）".to_string(),
+                ));
+            };
+
+            let out_path = staging_dir.join(&enclosed);
+            if file.is_dir() {
+                fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)?;
+                fs::write(&out_path, buf)?;
+            }
+        }
+
+        // 支持根目录直接放 manifest.json 或单层子目录包裹
+        let content_root = resolve_extracted_root(&staging_dir)?;
+        let manifest_raw = fs::read_to_string(content_root.join("manifest.json")).map_err(|_| {
+            LukitError::InvalidPluginPackage("插件包缺少 manifest.json".to_string())
+        })?;
+        let manifest: PluginManifest = serde_json::from_str(&manifest_raw)?;
+        validate_plugin_id(&manifest.id)?;
+
+        if manifest.id != expected_plugin_id {
+            return Err(LukitError::InvalidPluginPackage(format!(
+                "manifest.id ({}) 与商店声明 ID ({}) 不一致",
+                manifest.id, expected_plugin_id
+            )));
+        }
+
+        let target_dir = paths.plugin_dir(expected_plugin_id);
+        let backup_dir = paths.plugins_dir.join(format!(
+            ".backup-{}-{}",
+            expected_plugin_id,
+            std::process::id()
+        ));
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+
+        let had_existing = target_dir.exists();
+        if had_existing {
+            fs::rename(&target_dir, &backup_dir)?;
+        }
+
+        if let Err(err) = fs::rename(&content_root, &target_dir) {
+            if had_existing {
+                let _ = fs::rename(&backup_dir, &target_dir);
+            }
+            return Err(err.into());
+        }
+
+        if had_existing {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+
+        Ok(manifest)
+    })();
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    extract_result
+}
+
+fn resolve_extracted_root(staging_dir: &Path) -> LukitResult<PathBuf> {
+    if staging_dir.join("manifest.json").exists() {
+        return Ok(staging_dir.to_path_buf());
+    }
+    let dirs: Vec<PathBuf> = fs::read_dir(staging_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    if dirs.len() == 1 && dirs[0].join("manifest.json").exists() {
+        return Ok(dirs[0].clone());
+    }
+    Err(LukitError::InvalidPluginPackage(
+        "插件包根目录未找到 manifest.json".to_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn build_test_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let options = SimpleFileOptions::default();
+            for (name, content) in entries {
+                writer.start_file(*name, options).expect("start file");
+                writer.write_all(content.as_bytes()).expect("write");
+            }
+            writer.finish().expect("finish zip");
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn test_sha256_verification_pass_and_fail() {
+        let data = b"lukit-plugin-archive";
+        let expected = hex::encode(Sha256::digest(data));
+        assert!(verify_sha256(data, &expected).is_ok());
+        assert!(verify_sha256(data, &expected.to_uppercase()).is_ok());
+        assert!(verify_sha256(b"tampered", &expected).is_err());
+    }
+
+    #[test]
+    fn test_atomic_zip_extract_and_zip_slip_protection() {
+        let tmp = std::env::temp_dir().join(format!("lukit_zip_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = LukitPaths::from_root(tmp.clone());
+
+        let manifest_json = r#"{
+            "id": "demo-tool",
+            "name": "Demo Tool",
+            "version": "1.0.0",
+            "description": "Test plugin",
+            "author": "taolito",
+            "permissions": ["clipboard.read"],
+            "features": [{"code": "open", "explain": "打开演示工具", "cmds": ["demo"]}]
+        }"#;
+
+        let valid_zip = build_test_zip(&[
+            ("manifest.json", manifest_json),
+            ("main.js", "console.log('ok');"),
+        ]);
+        let manifest =
+            install_plugin_from_zip_bytes(&paths, "demo-tool", &valid_zip).expect("install ok");
+        assert_eq!(manifest.id, "demo-tool");
+        assert!(paths.plugin_dir("demo-tool").join("main.js").exists());
+
+        // Zip Slip 攻击包必须被拒绝
+        let evil_zip = build_test_zip(&[
+            ("../escape.txt", "pwned"),
+            ("manifest.json", manifest_json),
+        ]);
+        assert!(install_plugin_from_zip_bytes(&paths, "demo-tool", &evil_zip).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
