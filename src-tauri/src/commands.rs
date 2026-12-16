@@ -3,6 +3,7 @@ use std::fs;
 use std::sync::Mutex;
 
 use serde::Serialize;
+use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
 use crate::cache::{save_app_index, AppIndexCache};
@@ -12,10 +13,12 @@ use crate::config::{
 };
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
+use crate::plugin::gateway::dispatch_plugin_action;
 use crate::plugin::manifest::{
     build_indexed_plugins, list_installed_summaries, scan_installed_manifests, validate_plugin_id,
-    InstalledPluginSummary,
+    InstalledPluginSummary, PluginManifest,
 };
+use crate::plugin::protocol::build_plugin_entry_url;
 use crate::scanner;
 use crate::search::engine::{SearchEngine, SearchResult};
 use crate::store::{
@@ -28,6 +31,17 @@ pub struct AppState {
     pub paths: LukitPaths,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSession {
+    pub plugin_id: String,
+    pub feature_code: String,
+    pub name: String,
+    pub version: String,
+    pub entry_url: String,
+    pub permissions: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecuteResponse {
@@ -35,6 +49,7 @@ pub struct ExecuteResponse {
     pub message: String,
     pub should_hide: bool,
     pub open_view: Option<String>,
+    pub plugin_session: Option<PluginSession>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +73,40 @@ fn hot_reload_plugins(app: &AppHandle, state: &AppState) -> LukitResult<()> {
     };
     window::emit_index_updated(app, app_count);
     Ok(())
+}
+
+/// 懒加载解析目标插件会话（仅在用户真正唤起插件时读取 manifest 并构造 plugin:// 入口）
+fn resolve_plugin_session(
+    paths: &LukitPaths,
+    plugin_id: &str,
+    feature_code: &str,
+) -> LukitResult<PluginSession> {
+    validate_plugin_id(plugin_id)?;
+    let enabled = load_enabled_plugins(paths)?;
+    if !enabled.iter().any(|id| id == plugin_id) {
+        return Err(LukitError::PluginNotEnabled(plugin_id.to_string()));
+    }
+
+    let manifest_path = paths.plugin_dir(plugin_id).join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|_| LukitError::PluginNotEnabled(plugin_id.to_string()))?;
+    let manifest: PluginManifest = serde_json::from_str(&raw)?;
+
+    let entry_file = if manifest.entry.ends_with(".html") {
+        manifest.entry.as_str()
+    } else {
+        "index.html"
+    };
+    let entry_url = build_plugin_entry_url(&manifest.id, entry_file);
+
+    Ok(PluginSession {
+        plugin_id: manifest.id,
+        feature_code: feature_code.to_string(),
+        name: manifest.name,
+        version: manifest.version,
+        entry_url,
+        permissions: manifest.permissions,
+    })
 }
 
 #[tauri::command]
@@ -125,6 +174,7 @@ pub fn execute_item(
             message: "正在后台重新扫描本地应用...".to_string(),
             should_hide: false,
             open_view: None,
+            plugin_session: None,
         });
     }
 
@@ -134,6 +184,22 @@ pub fn execute_item(
             message: "已打开插件商店".to_string(),
             should_hide: false,
             open_view: Some("store".to_string()),
+            plugin_session: None,
+        });
+    }
+
+    // 懒加载唤起插件（item.id 格式为 plugin:<plugin_id>:<feature_code>）
+    if let Some(rest) = item.id.strip_prefix("plugin:") {
+        let mut parts = rest.splitn(2, ':');
+        let plugin_id = parts.next().unwrap_or("");
+        let feature_code = parts.next().unwrap_or("default");
+        let session = resolve_plugin_session(&state.paths, plugin_id, feature_code)?;
+        return Ok(ExecuteResponse {
+            item_id: item.id,
+            message: format!("已加载插件 {}", session.name),
+            should_hide: false,
+            open_view: Some("plugin".to_string()),
+            plugin_session: Some(session),
         });
     }
 
@@ -148,7 +214,19 @@ pub fn execute_item(
         message: format!("已启动 {}", item.title),
         should_hide: true,
         open_view: None,
+        plugin_session: None,
     })
+}
+
+/// 插件高危能力调用统一入口：强制经过 Rust 权限校验网关
+#[tauri::command]
+pub fn plugin_invoke(
+    plugin_id: String,
+    action: String,
+    payload: Value,
+    state: State<'_, AppState>,
+) -> LukitResult<Value> {
+    dispatch_plugin_action(&state.paths, &plugin_id, &action, payload)
 }
 
 #[tauri::command]

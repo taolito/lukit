@@ -18,6 +18,21 @@ pub enum LukitError {
     #[error("Invalid plugin identifier: {0}")]
     InvalidPluginId(String),
 
+    #[error("Plugin not found or not enabled: {0}")]
+    PluginNotEnabled(String),
+
+    #[error("Permission denied: plugin '{plugin_id}' lacks declared permission '{permission}'")]
+    PermissionDenied {
+        plugin_id: String,
+        permission: String,
+    },
+
+    #[error("Unsupported or invalid plugin action: {0}")]
+    InvalidPluginAction(String),
+
+    #[error("Clipboard error: {0}")]
+    Clipboard(String),
+
     #[error("Invalid store URL: {0}")]
     InvalidStoreUrl(String),
 

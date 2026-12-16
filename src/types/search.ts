@@ -19,11 +19,21 @@ export interface SearchResult {
   matchedIndices: number[];
 }
 
+export interface PluginSession {
+  pluginId: string;
+  featureCode: string;
+  name: string;
+  version: string;
+  entryUrl: string;
+  permissions: string[];
+}
+
 export interface ExecuteResponse {
   itemId: string;
   message: string;
   shouldHide: boolean;
   openView?: string | null;
+  pluginSession?: PluginSession | null;
 }
 
 export interface IndexStats {

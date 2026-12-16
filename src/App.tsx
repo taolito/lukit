@@ -4,12 +4,19 @@ import { listen } from "@tauri-apps/api/event";
 import { SearchBar } from "./components/SearchBar";
 import { ResultList } from "./components/ResultList";
 import { PluginStoreView } from "./components/PluginStoreView";
-import type { ExecuteResponse, IndexStats, SearchResult } from "./types/search";
+import { PluginHostView } from "./components/PluginHostView";
+import type {
+  ExecuteResponse,
+  IndexStats,
+  PluginSession,
+  SearchResult,
+} from "./types/search";
 
-type ActiveView = "search" | "store";
+type ActiveView = "search" | "store" | "plugin";
 
 export function App() {
   const [view, setView] = useState<ActiveView>("search");
+  const [activePlugin, setActivePlugin] = useState<PluginSession | null>(null);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -55,6 +62,7 @@ export function App() {
 
     listen("lukit://window-shown", () => {
       setView("search");
+      setActivePlugin(null);
       setStatusMessage(null);
       setQuery("");
       runSearch("");
@@ -86,6 +94,11 @@ export function App() {
       const resp = await invoke<ExecuteResponse>("execute_item", { id });
       if (resp.openView === "store") {
         setView("store");
+        setActivePlugin(null);
+        setStatusMessage(null);
+      } else if (resp.openView === "plugin" && resp.pluginSession) {
+        setActivePlugin(resp.pluginSession);
+        setView("plugin");
         setStatusMessage(null);
       } else if (resp.shouldHide) {
         setQuery("");
@@ -100,6 +113,7 @@ export function App() {
 
   const returnToSearch = useCallback(() => {
     setView("search");
+    setActivePlugin(null);
     runSearch(queryRef.current);
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [runSearch]);
@@ -147,6 +161,8 @@ export function App() {
     <div className="lukit-shell" onKeyDown={handleKeyDown}>
       {view === "store" ? (
         <PluginStoreView onBack={returnToSearch} />
+      ) : view === "plugin" && activePlugin ? (
+        <PluginHostView session={activePlugin} onBack={returnToSearch} />
       ) : (
         <>
           <SearchBar query={query} inputRef={inputRef} onChange={setQuery} />
@@ -161,10 +177,12 @@ export function App() {
       <footer className="footer-bar">
         <span>
           {statusMessage ??
-            `Lukit · ${results.length} 项匹配 · 已索引 ${appCount} 个应用`}
+            (view === "plugin" && activePlugin
+              ? `沙箱协议 · ${activePlugin.entryUrl}`
+              : `Lukit · ${results.length} 项匹配 · 已索引 ${appCount} 个应用`)}
         </span>
         <div className="footer-keys">
-          {view === "store" ? (
+          {view !== "search" ? (
             <span>Esc 返回搜索</span>
           ) : (
             <>

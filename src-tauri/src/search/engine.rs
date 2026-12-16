@@ -340,18 +340,6 @@ pub fn builtin_items() -> Vec<SearchItem> {
             working_dir: None,
         },
         SearchItem {
-            id: "plugin:json-formatter".into(),
-            title: "JSON 格式化工具".into(),
-            subtitle: "内置示例插件 · 格式化、压缩与校验 JSON（Phase 4 接入运行时）".into(),
-            category: ItemCategory::Plugin,
-            icon: "braces".into(),
-            aliases: vec!["json".into(), "format".into(), "格式化".into()],
-            frecency: 58,
-            exec: None,
-            args: Vec::new(),
-            working_dir: None,
-        },
-        SearchItem {
             id: "cmd:plugin-store".into(),
             title: "插件商店与源管理".into(),
             subtitle: "Lukit 插件商店 · 多源发现、SHA-256 校验安装与源管理".into(),
