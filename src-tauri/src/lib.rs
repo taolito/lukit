@@ -17,7 +17,9 @@ use crate::cache::load_app_index;
 use crate::commands::{spawn_background_app_scan, AppState};
 use crate::config::{ensure_default_files, load_enabled_plugins};
 use crate::paths::LukitPaths;
+use crate::plugin::builtin::ensure_builtin_plugins;
 use crate::plugin::manifest::build_indexed_plugins;
+use crate::plugin::protocol::handle_plugin_request;
 use crate::search::engine::{builtin_items, IndexedItem, SearchEngine};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -32,6 +34,9 @@ pub fn run() {
 
     if let Err(err) = ensure_default_files(&paths) {
         eprintln!("[lukit] failed to initialize ~/.lukit/ defaults: {err}");
+    }
+    if let Err(err) = ensure_builtin_plugins(&paths) {
+        eprintln!("[lukit] failed to install built-in example plugin: {err}");
     }
 
     // 冷启动秒开：加载内置命令 + 本地应用二进制缓存 + 已启用插件 manifest 声明
@@ -52,8 +57,13 @@ pub fn run() {
     }
 
     let search_engine = SearchEngine::from_indexed(initial_indexed);
+    let protocol_paths = paths.clone();
 
     let mut builder = tauri::Builder::default()
+        .register_uri_scheme_protocol("plugin", move |_ctx, request| {
+            let uri = request.uri().to_string();
+            handle_plugin_request(&protocol_paths, &uri)
+        })
         .manage(AppState {
             search_engine: Mutex::new(search_engine),
             paths,
@@ -61,6 +71,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::search_items,
             commands::execute_item,
+            commands::plugin_invoke,
             commands::hide_window,
             commands::get_index_stats,
             commands::rescan_apps,
