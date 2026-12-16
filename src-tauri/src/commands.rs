@@ -1,13 +1,26 @@
+use std::collections::HashSet;
+use std::fs;
 use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
 use crate::cache::{save_app_index, AppIndexCache};
+use crate::config::{
+    load_enabled_plugins, load_stores, save_enabled_plugins, save_stores, validate_store_url,
+    StoreSource,
+};
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
+use crate::plugin::manifest::{
+    build_indexed_plugins, list_installed_summaries, scan_installed_manifests, validate_plugin_id,
+    InstalledPluginSummary,
+};
 use crate::scanner;
 use crate::search::engine::{SearchEngine, SearchResult};
+use crate::store::{
+    download_and_install_plugin, fetch_aggregated_catalog, StoreCatalogResponse, StorePluginEntry,
+};
 use crate::window;
 
 pub struct AppState {
@@ -21,6 +34,7 @@ pub struct ExecuteResponse {
     pub item_id: String,
     pub message: String,
     pub should_hide: bool,
+    pub open_view: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -29,6 +43,21 @@ pub struct IndexStats {
     pub total_count: usize,
     pub app_count: usize,
     pub cache_path: String,
+}
+
+fn hot_reload_plugins(app: &AppHandle, state: &AppState) -> LukitResult<()> {
+    let enabled = load_enabled_plugins(&state.paths)?;
+    let indexed_plugins = build_indexed_plugins(&state.paths, &enabled);
+    let app_count = {
+        let mut engine = state
+            .search_engine
+            .lock()
+            .map_err(|_| LukitError::StateLock)?;
+        engine.merge_indexed_plugins(indexed_plugins);
+        engine.app_count()
+    };
+    window::emit_index_updated(app, app_count);
+    Ok(())
 }
 
 #[tauri::command]
@@ -81,7 +110,6 @@ pub fn execute_item(
         (item, snapshot)
     };
 
-    // 异步持久化 Frecency 更新，不阻塞启动响应
     let cache_path = state.paths.app_index_cache_path();
     std::thread::spawn(move || {
         let cache = AppIndexCache::new(snapshot_apps);
@@ -90,17 +118,25 @@ pub fn execute_item(
         }
     });
 
-    // 内置命令处理
     if item.id == "cmd:rescan-apps" {
         spawn_background_app_scan(app);
         return Ok(ExecuteResponse {
             item_id: item.id,
             message: "正在后台重新扫描本地应用...".to_string(),
             should_hide: false,
+            open_view: None,
         });
     }
 
-    // 真实本地应用启动
+    if item.id == "cmd:plugin-store" {
+        return Ok(ExecuteResponse {
+            item_id: item.id,
+            message: "已打开插件商店".to_string(),
+            should_hide: false,
+            open_view: Some("store".to_string()),
+        });
+    }
+
     if let Some(exec) = item.exec.as_deref() {
         scanner::launch_app(exec, &item.args, item.working_dir.as_deref())?;
     }
@@ -111,12 +147,169 @@ pub fn execute_item(
         item_id: item.id,
         message: format!("已启动 {}", item.title),
         should_hide: true,
+        open_view: None,
     })
 }
 
 #[tauri::command]
 pub fn hide_window(app: AppHandle) -> LukitResult<()> {
     window::hide_launcher(&app)
+}
+
+#[tauri::command]
+pub fn get_stores(state: State<'_, AppState>) -> LukitResult<Vec<StoreSource>> {
+    load_stores(&state.paths)
+}
+
+#[tauri::command]
+pub fn add_store(
+    name: String,
+    url: String,
+    state: State<'_, AppState>,
+) -> LukitResult<Vec<StoreSource>> {
+    let valid_url = validate_store_url(&url)?;
+    let trimmed_name = name.trim();
+    let display_name = if trimmed_name.is_empty() {
+        valid_url.clone()
+    } else {
+        trimmed_name.to_string()
+    };
+
+    let mut stores = load_stores(&state.paths)?;
+    let id = format!(
+        "store-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    stores.push(StoreSource {
+        id,
+        name: display_name,
+        url: valid_url,
+        enabled: true,
+    });
+    save_stores(&state.paths, &stores)?;
+    Ok(stores)
+}
+
+#[tauri::command]
+pub fn remove_store(id: String, state: State<'_, AppState>) -> LukitResult<Vec<StoreSource>> {
+    let mut stores = load_stores(&state.paths)?;
+    let before = stores.len();
+    stores.retain(|s| s.id != id);
+    if stores.len() == before {
+        return Err(LukitError::StoreNotFound(id));
+    }
+    save_stores(&state.paths, &stores)?;
+    Ok(stores)
+}
+
+#[tauri::command]
+pub fn toggle_store(
+    id: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> LukitResult<Vec<StoreSource>> {
+    let mut stores = load_stores(&state.paths)?;
+    let target = stores
+        .iter_mut()
+        .find(|s| s.id == id)
+        .ok_or(LukitError::StoreNotFound(id))?;
+    target.enabled = enabled;
+    save_stores(&state.paths, &stores)?;
+    Ok(stores)
+}
+
+#[tauri::command]
+pub async fn fetch_store_plugins(
+    state: State<'_, AppState>,
+) -> LukitResult<StoreCatalogResponse> {
+    let stores = load_stores(&state.paths)?;
+    let installed_ids: HashSet<String> = scan_installed_manifests(&state.paths)
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    let enabled_ids: HashSet<String> = load_enabled_plugins(&state.paths)?.into_iter().collect();
+
+    fetch_aggregated_catalog(&stores, &installed_ids, &enabled_ids).await
+}
+
+#[tauri::command]
+pub async fn install_store_plugin(
+    plugin: StorePluginEntry,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<InstalledPluginSummary> {
+    let paths = state.paths.clone();
+    let manifest = download_and_install_plugin(&paths, &plugin).await?;
+
+    let mut enabled = load_enabled_plugins(&paths)?;
+    if !enabled.iter().any(|id| id == &manifest.id) {
+        enabled.push(manifest.id.clone());
+        save_enabled_plugins(&paths, &enabled)?;
+    }
+
+    hot_reload_plugins(&app, &state)?;
+
+    Ok(InstalledPluginSummary {
+        id: manifest.id,
+        name: manifest.name,
+        version: manifest.version,
+        description: manifest.description,
+        author: manifest.author,
+        permissions: manifest.permissions,
+        enabled: true,
+        feature_count: manifest.features.len().max(1),
+    })
+}
+
+#[tauri::command]
+pub fn list_installed_plugins(
+    state: State<'_, AppState>,
+) -> LukitResult<Vec<InstalledPluginSummary>> {
+    let enabled = load_enabled_plugins(&state.paths)?;
+    Ok(list_installed_summaries(&state.paths, &enabled))
+}
+
+#[tauri::command]
+pub fn toggle_plugin_enabled(
+    plugin_id: String,
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<Vec<InstalledPluginSummary>> {
+    validate_plugin_id(&plugin_id)?;
+    let mut list = load_enabled_plugins(&state.paths)?;
+    if enabled {
+        if !list.iter().any(|id| id == &plugin_id) {
+            list.push(plugin_id);
+        }
+    } else {
+        list.retain(|id| id != &plugin_id);
+    }
+    save_enabled_plugins(&state.paths, &list)?;
+    hot_reload_plugins(&app, &state)?;
+    Ok(list_installed_summaries(&state.paths, &list))
+}
+
+#[tauri::command]
+pub fn uninstall_plugin(
+    plugin_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<Vec<InstalledPluginSummary>> {
+    validate_plugin_id(&plugin_id)?;
+    let dir = state.paths.plugin_dir(&plugin_id);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+
+    let mut list = load_enabled_plugins(&state.paths)?;
+    list.retain(|id| id != &plugin_id);
+    save_enabled_plugins(&state.paths, &list)?;
+    hot_reload_plugins(&app, &state)?;
+    Ok(list_installed_summaries(&state.paths, &list))
 }
 
 /// 后台线程扫描本地应用、预处理拼音并原子写入二进制缓存，完成后热更新内存索引

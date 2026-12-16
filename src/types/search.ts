@@ -23,6 +23,7 @@ export interface ExecuteResponse {
   itemId: string;
   message: string;
   shouldHide: boolean;
+  openView?: string | null;
 }
 
 export interface IndexStats {

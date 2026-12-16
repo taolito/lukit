@@ -133,6 +133,32 @@ impl SearchEngine {
         self.items.extend(scanned_indexed);
     }
 
+
+    /// 热更新已启用插件的触发词索引（安装/卸载/启用/禁用后无需重启）
+    pub fn merge_indexed_plugins(&mut self, mut plugin_items: Vec<IndexedItem>) {
+        let frecency_map: HashMap<String, u32> = self
+            .items
+            .iter()
+            .map(|i| (i.item.id.clone(), i.item.frecency))
+            .collect();
+
+        for entry in &mut plugin_items {
+            if let Some(&prev) = frecency_map.get(&entry.item.id) {
+                entry.item.frecency = prev;
+            }
+        }
+
+        let non_plugins: Vec<IndexedItem> = self
+            .items
+            .iter()
+            .filter(|i| i.item.category != ItemCategory::Plugin)
+            .cloned()
+            .collect();
+
+        self.items = non_plugins;
+        self.items.extend(plugin_items);
+    }
+
     /// 在后台线程中将扫描结果转换为预处理索引项
     pub fn build_indexed_apps(apps: Vec<ScannedApp>) -> Vec<IndexedItem> {
         apps.into_iter()
@@ -328,7 +354,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
         SearchItem {
             id: "cmd:plugin-store".into(),
             title: "插件商店与源管理".into(),
-            subtitle: "Lukit 系统命令 · 管理 ~/.lukit/stores.json（Phase 3 接入）".into(),
+            subtitle: "Lukit 插件商店 · 多源发现、SHA-256 校验安装与源管理".into(),
             category: ItemCategory::Command,
             icon: "store".into(),
             aliases: vec!["store".into(), "plugins".into(), "商店".into()],

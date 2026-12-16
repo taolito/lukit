@@ -1,9 +1,12 @@
 mod cache;
 mod commands;
+mod config;
 mod error;
 mod paths;
+mod plugin;
 mod scanner;
 mod search;
+mod store;
 mod window;
 
 use std::sync::Mutex;
@@ -12,25 +15,26 @@ use tauri::WindowEvent;
 
 use crate::cache::load_app_index;
 use crate::commands::{spawn_background_app_scan, AppState};
+use crate::config::{ensure_default_files, load_enabled_plugins};
 use crate::paths::LukitPaths;
+use crate::plugin::manifest::build_indexed_plugins;
 use crate::search::engine::{builtin_items, IndexedItem, SearchEngine};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let paths = match LukitPaths::resolve() {
-        Ok(p) => {
-            if let Err(err) = p.ensure_dirs() {
-                eprintln!("[lukit] failed to ensure ~/.lukit dirs: {err}");
-            }
-            p
-        }
+        Ok(p) => p,
         Err(err) => {
             eprintln!("[lukit] failed to resolve home directory: {err}");
             LukitPaths::from_root(std::env::temp_dir().join(".lukit"))
         }
     };
 
-    // 冷启动秒开：优先从本地二进制缓存加载已预处理的应用索引
+    if let Err(err) = ensure_default_files(&paths) {
+        eprintln!("[lukit] failed to initialize ~/.lukit/ defaults: {err}");
+    }
+
+    // 冷启动秒开：加载内置命令 + 本地应用二进制缓存 + 已启用插件 manifest 声明
     let mut initial_indexed: Vec<IndexedItem> = builtin_items()
         .into_iter()
         .map(IndexedItem::from_item)
@@ -38,6 +42,13 @@ pub fn run() {
 
     if let Some(cached) = load_app_index(&paths.app_index_cache_path()) {
         initial_indexed.extend(cached.items);
+    }
+
+    if let Ok(enabled_plugins) = load_enabled_plugins(&paths) {
+        let plugin_items = build_indexed_plugins(&paths, &enabled_plugins);
+        if !plugin_items.is_empty() {
+            initial_indexed.extend(plugin_items);
+        }
     }
 
     let search_engine = SearchEngine::from_indexed(initial_indexed);
@@ -53,6 +64,15 @@ pub fn run() {
             commands::hide_window,
             commands::get_index_stats,
             commands::rescan_apps,
+            commands::get_stores,
+            commands::add_store,
+            commands::remove_store,
+            commands::toggle_store,
+            commands::fetch_store_plugins,
+            commands::install_store_plugin,
+            commands::list_installed_plugins,
+            commands::toggle_plugin_enabled,
+            commands::uninstall_plugin,
         ])
         .on_window_event(|win, event| {
             if let WindowEvent::Focused(false) = event {
@@ -84,7 +104,6 @@ pub fn run() {
             )
             .setup(move |app| {
                 app.global_shortcut().register(toggle_shortcut)?;
-                // 后台异步增量更新本地应用索引
                 spawn_background_app_scan(app.handle().clone());
                 Ok(())
             });

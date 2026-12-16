@@ -3,9 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SearchBar } from "./components/SearchBar";
 import { ResultList } from "./components/ResultList";
+import { PluginStoreView } from "./components/PluginStoreView";
 import type { ExecuteResponse, IndexStats, SearchResult } from "./types/search";
 
+type ActiveView = "search" | "store";
+
 export function App() {
+  const [view, setView] = useState<ActiveView>("search");
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -50,11 +54,14 @@ export function App() {
     let unlistenIndex: (() => void) | undefined;
 
     listen("lukit://window-shown", () => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
+      setView("search");
       setStatusMessage(null);
       setQuery("");
       runSearch("");
+      window.setTimeout(() => {
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      }, 0);
     }).then((fn) => {
       unlistenShown = fn;
     });
@@ -77,7 +84,10 @@ export function App() {
   const executeItem = useCallback(async (id: string) => {
     try {
       const resp = await invoke<ExecuteResponse>("execute_item", { id });
-      if (resp.shouldHide) {
+      if (resp.openView === "store") {
+        setView("store");
+        setStatusMessage(null);
+      } else if (resp.shouldHide) {
         setQuery("");
         setStatusMessage(null);
       } else {
@@ -88,8 +98,28 @@ export function App() {
     }
   }, []);
 
+  const returnToSearch = useCallback(() => {
+    setView("search");
+    runSearch(queryRef.current);
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  }, [runSearch]);
+
   const handleKeyDown = useCallback(
     async (e: React.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (view !== "search") {
+          returnToSearch();
+        } else if (query.length > 0) {
+          setQuery("");
+        } else {
+          await invoke("hide_window");
+        }
+        return;
+      }
+
+      if (view !== "search") return;
+
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIndex((prev) =>
@@ -108,35 +138,41 @@ export function App() {
         if (target) {
           await executeItem(target.item.id);
         }
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        if (query.length > 0) {
-          setQuery("");
-        } else {
-          await invoke("hide_window");
-        }
       }
     },
-    [results, selectedIndex, query, executeItem]
+    [view, results, selectedIndex, query, executeItem, returnToSearch]
   );
 
   return (
     <div className="lukit-shell" onKeyDown={handleKeyDown}>
-      <SearchBar query={query} inputRef={inputRef} onChange={setQuery} />
-      <ResultList
-        results={results}
-        selectedIndex={selectedIndex}
-        onSelect={setSelectedIndex}
-        onExecute={executeItem}
-      />
+      {view === "store" ? (
+        <PluginStoreView onBack={returnToSearch} />
+      ) : (
+        <>
+          <SearchBar query={query} inputRef={inputRef} onChange={setQuery} />
+          <ResultList
+            results={results}
+            selectedIndex={selectedIndex}
+            onSelect={setSelectedIndex}
+            onExecute={executeItem}
+          />
+        </>
+      )}
       <footer className="footer-bar">
         <span>
-          {statusMessage ?? `Lukit · ${results.length} 项匹配 · 已索引 ${appCount} 个应用`}
+          {statusMessage ??
+            `Lukit · ${results.length} 项匹配 · 已索引 ${appCount} 个应用`}
         </span>
         <div className="footer-keys">
-          <span>↑↓ 选择</span>
-          <span>↵ 启动</span>
-          <span>Esc 清空 / 隐藏</span>
+          {view === "store" ? (
+            <span>Esc 返回搜索</span>
+          ) : (
+            <>
+              <span>↑↓ 选择</span>
+              <span>↵ 执行</span>
+              <span>Esc 清空 / 隐藏</span>
+            </>
+          )}
         </div>
       </footer>
     </div>

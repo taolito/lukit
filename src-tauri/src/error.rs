@@ -15,6 +15,30 @@ pub enum LukitError {
     #[error("Unable to resolve user home directory")]
     HomeDirNotFound,
 
+    #[error("Invalid plugin identifier: {0}")]
+    InvalidPluginId(String),
+
+    #[error("Invalid store URL: {0}")]
+    InvalidStoreUrl(String),
+
+    #[error("Store source not found: {0}")]
+    StoreNotFound(String),
+
+    #[error("SHA-256 checksum mismatch (expected {expected}, actual {actual})")]
+    ChecksumMismatch { expected: String, actual: String },
+
+    #[error("Invalid plugin package: {0}")]
+    InvalidPluginPackage(String),
+
+    #[error("Network request failed: {0}")]
+    Network(#[from] reqwest::Error),
+
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("Zip extraction error: {0}")]
+    Zip(#[from] zip::result::ZipError),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

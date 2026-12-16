@@ -3,12 +3,13 @@ use std::path::PathBuf;
 
 use crate::error::{LukitError, LukitResult};
 
-/// 管理 ~/.lukit/ 本地优先数据目录
+/// 管理 ~/.lukit/ 本地优先数据目录（类 Obsidian .obsidian 结构）
 #[derive(Debug, Clone)]
 pub struct LukitPaths {
     pub root: PathBuf,
     pub cache_dir: PathBuf,
     pub icons_dir: PathBuf,
+    pub plugins_dir: PathBuf,
 }
 
 impl LukitPaths {
@@ -20,10 +21,12 @@ impl LukitPaths {
     pub fn from_root(root: PathBuf) -> Self {
         let cache_dir = root.join(".cache");
         let icons_dir = cache_dir.join("icons");
+        let plugins_dir = root.join("plugins");
         Self {
             root,
             cache_dir,
             icons_dir,
+            plugins_dir,
         }
     }
 
@@ -31,7 +34,24 @@ impl LukitPaths {
         fs::create_dir_all(&self.root)?;
         fs::create_dir_all(&self.cache_dir)?;
         fs::create_dir_all(&self.icons_dir)?;
+        fs::create_dir_all(&self.plugins_dir)?;
         Ok(())
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.root.join("config.json")
+    }
+
+    pub fn stores_path(&self) -> PathBuf {
+        self.root.join("stores.json")
+    }
+
+    pub fn community_plugins_path(&self) -> PathBuf {
+        self.root.join("community-plugins.json")
+    }
+
+    pub fn plugin_dir(&self, plugin_id: &str) -> PathBuf {
+        self.plugins_dir.join(plugin_id)
     }
 
     pub fn app_index_cache_path(&self) -> PathBuf {
