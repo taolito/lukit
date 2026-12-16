@@ -99,20 +99,23 @@ impl SearchEngine {
         let mut results = Vec::new();
         let mut indices_buf = Vec::new();
 
+        let matcher = &mut self.matcher;
+        let utf32_buf = &mut self.utf32_buf;
+
         for idx in &self.items {
             let mut best_score: u32 = 0;
             let mut best_indices: Vec<u32> = Vec::new();
 
             indices_buf.clear();
-            let title_haystack = Utf32Str::new(&idx.item.title, &mut self.utf32_buf);
-            if let Some(s) = pattern.indices(title_haystack, &mut self.matcher, &mut indices_buf) {
+            let title_haystack = Utf32Str::new(&idx.item.title, utf32_buf);
+            if let Some(s) = pattern.indices(title_haystack, matcher, &mut indices_buf) {
                 best_score = s;
                 indices_buf.sort_unstable();
                 indices_buf.dedup();
                 best_indices.clone_from(&indices_buf);
             }
 
-            if let Some(s) = self.score_field(&pattern, &idx.title_meta.initials) {
+            if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.initials) {
                 let weighted = (s as f32 * 0.94) as u32;
                 if weighted > best_score {
                     best_score = weighted;
@@ -121,7 +124,7 @@ impl SearchEngine {
             }
 
             if !idx.title_meta.acronym.is_empty() {
-                if let Some(s) = self.score_field(&pattern, &idx.title_meta.acronym) {
+                if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.acronym) {
                     let weighted = (s as f32 * 0.92) as u32;
                     if weighted > best_score {
                         best_score = weighted;
@@ -130,7 +133,7 @@ impl SearchEngine {
                 }
             }
 
-            if let Some(s) = self.score_field(&pattern, &idx.title_meta.full_pinyin) {
+            if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.full_pinyin) {
                 let weighted = (s as f32 * 0.88) as u32;
                 if weighted > best_score {
                     best_score = weighted;
@@ -139,14 +142,14 @@ impl SearchEngine {
             }
 
             if !idx.aliases_joined.is_empty() {
-                if let Some(s) = self.score_field(&pattern, &idx.aliases_joined) {
+                if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.aliases_joined) {
                     let weighted = (s as f32 * 0.84) as u32;
                     if weighted > best_score {
                         best_score = weighted;
                         best_indices.clear();
                     }
                 }
-                if let Some(s) = self.score_field(&pattern, &idx.aliases_meta.initials) {
+                if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.aliases_meta.initials) {
                     let weighted = (s as f32 * 0.82) as u32;
                     if weighted > best_score {
                         best_score = weighted;
@@ -155,7 +158,7 @@ impl SearchEngine {
                 }
             }
 
-            if let Some(s) = self.score_field(&pattern, &idx.item.subtitle) {
+            if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.item.subtitle) {
                 let weighted = (s as f32 * 0.68) as u32;
                 if weighted > best_score {
                     best_score = weighted;
@@ -182,12 +185,17 @@ impl SearchEngine {
         results
     }
 
-    fn score_field(&mut self, pattern: &Pattern, text: &str) -> Option<u32> {
+    fn score_field(
+        matcher: &mut Matcher,
+        utf32_buf: &mut Vec<char>,
+        pattern: &Pattern,
+        text: &str,
+    ) -> Option<u32> {
         if text.is_empty() {
             return None;
         }
-        let haystack = Utf32Str::new(text, &mut self.utf32_buf);
-        pattern.score(haystack, &mut self.matcher)
+        let haystack = Utf32Str::new(text, utf32_buf);
+        pattern.score(haystack, matcher)
     }
 
     pub fn record_usage(&mut self, id: &str) -> Option<&SearchItem> {
