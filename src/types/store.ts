@@ -1,3 +1,16 @@
+export type PluginWindowMode = "fullscreen-overlay" | "bottom-dock" | "floating";
+
+export interface PluginWindowSpec {
+  mode: PluginWindowMode;
+  entry?: string | null;
+  width?: number | null;
+  height?: number | null;
+  transparent?: boolean | null;
+  alwaysOnTop?: boolean | null;
+  hideOnBlur?: boolean | null;
+  hideMainWindow?: boolean | null;
+}
+
 export interface PluginSettingOption {
   label: string;
   value: string;
@@ -76,4 +89,7 @@ export interface InstalledPluginSummary {
   defaultFeatureCode?: string;
   settingsSchema?: PluginSettingField[];
   hasSidecar?: boolean;
+  windowMode?: PluginWindowSpec | null;
+  suggestedShortcut?: string | null;
+  boundShortcut?: string | null;
 }

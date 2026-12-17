@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -204,6 +205,9 @@ pub struct LukitConfig {
     pub window: WindowConfig,
     #[serde(default)]
     pub webdav: WebDavConfig,
+    /// 插件专属全局快捷键映射：plugin_id -> 规范化快捷键（如 "Ctrl+Shift+V"）
+    #[serde(default)]
+    pub plugin_shortcuts: HashMap<String, String>,
 }
 
 impl Default for LukitConfig {
@@ -218,6 +222,7 @@ impl Default for LukitConfig {
             color_scheme: default_color_scheme(),
             window: WindowConfig::default(),
             webdav: WebDavConfig::default(),
+            plugin_shortcuts: HashMap::new(),
         }
     }
 }

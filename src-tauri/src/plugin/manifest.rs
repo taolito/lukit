@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,35 @@ pub struct PluginSidecarSpec {
     pub timeout_ms: Option<u64>,
 }
 
+/// 插件独立窗口声明（如全屏透明遮罩截图取色、底部横条剪贴板、独立悬浮工具窗）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWindowSpec {
+    /// "fullscreen-overlay" | "bottom-dock" | "floating"
+    pub mode: String,
+    /// 独立窗口入口 HTML（默认回退到 manifest.entry 或 "index.html"）
+    #[serde(default)]
+    pub entry: Option<String>,
+    /// 逻辑宽度（floating 默认 720；bottom-dock 默认屏幕工作区宽）
+    #[serde(default)]
+    pub width: Option<f64>,
+    /// 逻辑高度（floating 默认 480；bottom-dock 默认 240）
+    #[serde(default)]
+    pub height: Option<f64>,
+    /// 是否透明背景（fullscreen-overlay 默认 true）
+    #[serde(default)]
+    pub transparent: Option<bool>,
+    /// 是否置顶（fullscreen-overlay / bottom-dock 默认 true）
+    #[serde(default)]
+    pub always_on_top: Option<bool>,
+    /// 失焦自动关闭（bottom-dock 默认 true；floating 默认 false）
+    #[serde(default)]
+    pub hide_on_blur: Option<bool>,
+    /// 打开独立窗口前是否隐藏 Lukit 主窗口（默认 true）
+    #[serde(default)]
+    pub hide_main_window: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
@@ -86,6 +115,10 @@ pub struct PluginManifest {
     pub settings_schema: Vec<PluginSettingField>,
     #[serde(default)]
     pub sidecar: Option<PluginSidecarSpec>,
+    #[serde(default)]
+    pub window_mode: Option<PluginWindowSpec>,
+    #[serde(default)]
+    pub suggested_shortcut: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,6 +137,9 @@ pub struct InstalledPluginSummary {
     pub default_feature_code: String,
     pub settings_schema: Vec<PluginSettingField>,
     pub has_sidecar: bool,
+    pub window_mode: Option<PluginWindowSpec>,
+    pub suggested_shortcut: Option<String>,
+    pub bound_shortcut: Option<String>,
 }
 
 /// 严格校验插件 ID，防止目录穿越攻击
@@ -152,6 +188,7 @@ pub fn scan_installed_manifests(paths: &LukitPaths) -> Vec<PluginManifest> {
 pub fn list_installed_summaries(
     paths: &LukitPaths,
     enabled_ids: &[String],
+    plugin_shortcuts: &HashMap<String, String>,
 ) -> Vec<InstalledPluginSummary> {
     let enabled_set: HashSet<&str> = enabled_ids.iter().map(String::as_str).collect();
     scan_installed_manifests(paths)
@@ -172,6 +209,7 @@ pub fn list_installed_summaries(
                 .first()
                 .map(|f| f.code.clone())
                 .unwrap_or_else(|| "default".to_string());
+            let bound_shortcut = plugin_shortcuts.get(&m.id).cloned();
             InstalledPluginSummary {
                 enabled: enabled_set.contains(m.id.as_str()),
                 feature_count: m.features.len().max(1),
@@ -186,6 +224,9 @@ pub fn list_installed_summaries(
                 default_feature_code,
                 settings_schema: m.settings_schema,
                 has_sidecar: m.sidecar.is_some(),
+                window_mode: m.window_mode,
+                suggested_shortcut: m.suggested_shortcut,
+                bound_shortcut,
             }
         })
         .collect()

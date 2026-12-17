@@ -93,6 +93,7 @@ export function App() {
   const queryRef = useRef(query);
   const modeRef = useRef<ActiveMode>(mode);
   const configRef = useRef<LukitConfig>(config);
+  const executeItemRef = useRef<(id: string, matchedByRegex?: boolean) => Promise<void>>(async () => {});
   const noticeTimerRef = useRef<number | null>(null);
   const lastHeightRef = useRef<number>(0);
 
@@ -278,6 +279,7 @@ export function App() {
     let unlistenShown: (() => void) | undefined;
     let unlistenIndex: (() => void) | undefined;
     let unlistenOpenView: (() => void) | undefined;
+    let unlistenOpenPlugin: (() => void) | undefined;
     let unlistenAutoSync: (() => void) | undefined;
 
     listen<number>("lukit://window-shown", (event) => {
@@ -327,6 +329,17 @@ export function App() {
       unlistenOpenView = fn;
     });
 
+    listen<{ pluginId: string; featureCode?: string }>(
+      "lukit://open-plugin",
+      (event) => {
+        if (!event.payload?.pluginId) return;
+        const feature = event.payload.featureCode || "default";
+        executeItemRef.current(`plugin:${event.payload.pluginId}:${feature}`);
+      }
+    ).then((fn) => {
+      unlistenOpenPlugin = fn;
+    });
+
     listen<number>("lukit://index-updated", (event) => {
       setAppCount(event.payload);
       loadRecent();
@@ -349,6 +362,7 @@ export function App() {
       unlistenShown?.();
       unlistenIndex?.();
       unlistenOpenView?.();
+      unlistenOpenPlugin?.();
       unlistenAutoSync?.();
     };
   }, [loadRecent, runSearch, syncWindowHeight]);
@@ -413,6 +427,7 @@ export function App() {
     },
     [flashStatus, loadRecent, runSearch]
   );
+  executeItemRef.current = executeItem;
 
   // 全局 window 键盘监听：确保点击设置/商店下方任意非输入区域后，按 Esc 依然能立即退出
   useEffect(() => {
@@ -527,6 +542,7 @@ export function App() {
           onOpenPlugin={(pluginId, featureCode) =>
             executeItem(`plugin:${pluginId}:${featureCode || "default"}`)
           }
+          onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
         />
       ) : mode === "plugin" && activePlugin ? (
         <>

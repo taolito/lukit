@@ -788,6 +788,81 @@ pub async fn dispatch_plugin_action_async(
 ) -> LukitResult<Value> {
     match action {
         "http.fetch" => handle_http_fetch(paths, plugin_id, payload).await,
+        "window.open" => {
+            let manifest = verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let mode = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("floating");
+            let valid_mode = window::validate_window_mode(mode)?;
+            if valid_mode == "fullscreen-overlay" {
+                verify_plugin_permission(paths, plugin_id, "window.overlay")?;
+            }
+            let default_entry = if manifest.entry.ends_with(".html") {
+                manifest.entry.clone()
+            } else {
+                "index.html".to_string()
+            };
+            let entry = payload
+                .get("entry")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(default_entry);
+
+            let opts = window::PluginWindowOptions {
+                mode: valid_mode.to_string(),
+                entry,
+                label_suffix: payload
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                title: payload
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| Some(manifest.name.clone())),
+                width: payload.get("width").and_then(|v| v.as_f64()),
+                height: payload.get("height").and_then(|v| v.as_f64()),
+                x: payload.get("x").and_then(|v| v.as_f64()),
+                y: payload.get("y").and_then(|v| v.as_f64()),
+                transparent: payload.get("transparent").and_then(|v| v.as_bool()),
+                always_on_top: payload.get("alwaysOnTop").and_then(|v| v.as_bool()),
+                hide_on_blur: payload.get("hideOnBlur").and_then(|v| v.as_bool()),
+                hide_main_window: payload
+                    .get("hideMainWindow")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                decorations: payload.get("decorations").and_then(|v| v.as_bool()),
+                resizable: payload.get("resizable").and_then(|v| v.as_bool()),
+            };
+            let info = window::open_plugin_window(app, plugin_id, opts)?;
+            Ok(serde_json::to_value(info)?)
+        }
+        "window.close" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let closed = window::close_plugin_windows(app, plugin_id, label)?;
+            Ok(json!({ "ok": true, "closed": closed }))
+        }
+        "window.setBounds" => {
+            verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let x = payload.get("x").and_then(|v| v.as_f64());
+            let y = payload.get("y").and_then(|v| v.as_f64());
+            let width = payload.get("width").and_then(|v| v.as_f64());
+            let height = payload.get("height").and_then(|v| v.as_f64());
+            let info = window::set_plugin_window_bounds(app, plugin_id, label, x, y, width, height)?;
+            Ok(serde_json::to_value(info)?)
+        }
+        "window.list" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let items = window::list_plugin_windows(app, plugin_id)?;
+            Ok(json!({ "items": items }))
+        }
         "window.hide" => {
             load_enabled_manifest(paths, plugin_id)?;
             window::hide_launcher(app)?;
@@ -817,7 +892,8 @@ pub async fn dispatch_plugin_action_async(
                     })
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             }
-            window::hide_launcher(app)?;
+            let _ = window::close_plugin_windows(app, plugin_id, None);
+            let _ = window::hide_launcher(app);
             let delay_ms = payload
                 .get("delayMs")
                 .and_then(|v| v.as_u64())
@@ -915,7 +991,8 @@ pub async fn dispatch_plugin_action_async(
                     .set_text(text)
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             }
-            window::hide_launcher(app)?;
+            let _ = window::close_plugin_windows(app, plugin_id, None);
+            let _ = window::hide_launcher(app);
             std::thread::sleep(Duration::from_millis(120));
             simulate_paste()?;
             Ok(json!({ "ok": true }))

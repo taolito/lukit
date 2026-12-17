@@ -7,8 +7,10 @@ import {
   Compass,
   Download,
   ExternalLink,
+  AppWindow,
   FolderUp,
   Globe,
+  Keyboard,
   Package,
   Palette,
   Plus,
@@ -20,8 +22,10 @@ import {
   Wrench,
 } from "lucide-react";
 import { FluentIcon, resolveFluentIconKind } from "./FluentIcons";
+import type { LukitConfig } from "../types/config";
 import type {
   InstalledPluginSummary,
+  PluginWindowSpec,
   PluginSettingField,
   PluginSettingsPayload,
   StoreCatalogResponse,
@@ -52,6 +56,9 @@ interface UnifiedPluginModel {
   defaultFeatureCode: string;
   settingsSchema: PluginSettingField[];
   hasSidecar: boolean;
+  windowMode: PluginWindowSpec | null;
+  suggestedShortcut: string | null;
+  boundShortcut: string | null;
   remoteEntry: StorePluginView | null;
 }
 
@@ -64,6 +71,7 @@ interface LocalImportResult {
 interface PluginStoreViewProps {
   filterQuery: string;
   onOpenPlugin: (pluginId: string, featureCode?: string) => void;
+  onConfigUpdated?: (next: LukitConfig) => void;
 }
 
 const BUILTIN_CATEGORIES: Array<{
@@ -117,9 +125,17 @@ const PERMISSION_DESCRIPTIONS: Record<
     title: "定位本地文件",
     desc: "在系统文件管理器中打开并高亮指定文件",
   },
+  "window.create": {
+    title: "打开独立插件窗口",
+    desc: "创建底部横条（bottom-dock）或悬浮工具窗（floating）等独立窗口（最多 2 个）",
+  },
+  "window.overlay": {
+    title: "全屏透明覆盖层",
+    desc: "创建覆盖当前显示器的无边框透明置顶遮罩（用于截图选区、屏幕取色等，Esc 强制退出）",
+  },
   "window.hideAndPaste": {
     title: "隐藏并自动粘贴",
-    desc: "隐藏主窗口并向此前焦点应用模拟发送粘贴快捷键",
+    desc: "隐藏主窗口或独立插件窗口并向此前焦点应用模拟发送粘贴快捷键",
   },
   "clipboardHistory.read": {
     title: "读取剪贴板历史",
@@ -244,9 +260,80 @@ function formatShaPreview(sha: string): string {
   return `${sha.slice(0, 12)}…${sha.slice(-8)}`;
 }
 
+
+function formatWindowModeLabel(spec: PluginWindowSpec | null): string {
+  if (!spec) return "主搜索框停靠模式";
+  if (spec.mode === "fullscreen-overlay") return "全屏透明遮罩 (fullscreen-overlay)";
+  if (spec.mode === "bottom-dock") return "底部横条停靠 (bottom-dock)";
+  return "独立悬浮窗口 (floating)";
+}
+
+function formatKeyEventToHotkey(e: KeyboardEvent): string | null {
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (e.metaKey) mods.push("Super");
+
+  const code = e.code;
+  if (
+    code === "ControlLeft" ||
+    code === "ControlRight" ||
+    code === "AltLeft" ||
+    code === "AltRight" ||
+    code === "ShiftLeft" ||
+    code === "ShiftRight" ||
+    code === "MetaLeft" ||
+    code === "MetaRight"
+  ) {
+    return null;
+  }
+
+  let keyPart: string | null = null;
+  if (code.startsWith("Key") && code.length === 4) {
+    keyPart = code.slice(3).toUpperCase();
+  } else if (code.startsWith("Digit") && code.length === 6) {
+    keyPart = code.slice(5);
+  } else if (/^F([1-9]|1[0-2])$/.test(code)) {
+    keyPart = code;
+  } else if (code === "Space") {
+    keyPart = "Space";
+  } else if (code === "Tab" || code === "Enter" || code === "Backspace") {
+    keyPart = code;
+  } else if (code === "Backquote") {
+    keyPart = "`";
+  } else if (code === "Minus") {
+    keyPart = "-";
+  } else if (code === "Equal") {
+    keyPart = "=";
+  } else if (code === "BracketLeft") {
+    keyPart = "[";
+  } else if (code === "BracketRight") {
+    keyPart = "]";
+  } else if (code === "Semicolon") {
+    keyPart = ";";
+  } else if (code === "Quote") {
+    keyPart = "'";
+  } else if (code === "Comma") {
+    keyPart = ",";
+  } else if (code === "Period") {
+    keyPart = ".";
+  } else if (code === "Slash") {
+    keyPart = "/";
+  }
+
+  if (!keyPart) return null;
+  // 非 F1-F12 功能键要求至少带一个修饰键，避免劫持正常打字
+  if (mods.length === 0 && !/^F([1-9]|1[0-2])$/.test(keyPart)) {
+    return null;
+  }
+  return [...mods, keyPart].join("+");
+}
+
 export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   filterQuery,
   onOpenPlugin,
+  onConfigUpdated,
 }) => {
   const [activeNav, setActiveNav] = useState<StoreNavKey>("all");
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
@@ -282,6 +369,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     {}
   );
   const [savingSettings, setSavingSettings] = useState(false);
+  const [recordingShortcutFor, setRecordingShortcutFor] = useState<string | null>(null);
+  const [savingShortcut, setSavingShortcut] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -344,6 +433,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         defaultFeatureCode: local?.defaultFeatureCode || "default",
         settingsSchema: local?.settingsSchema ?? [],
         hasSidecar: Boolean(local?.hasSidecar),
+        windowMode: local?.windowMode ?? null,
+        suggestedShortcut: local?.suggestedShortcut ?? null,
+        boundShortcut: local?.boundShortcut ?? null,
         remoteEntry: p,
       };
     });
@@ -390,6 +482,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         defaultFeatureCode: item.defaultFeatureCode || "default",
         settingsSchema: item.settingsSchema ?? [],
         hasSidecar: Boolean(item.hasSidecar),
+        windowMode: item.windowMode ?? null,
+        suggestedShortcut: item.suggestedShortcut ?? null,
+        boundShortcut: item.boundShortcut ?? null,
         remoteEntry: remote,
       };
     });
@@ -504,6 +599,68 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     }
   };
 
+
+  const handleBindPluginShortcut = useCallback(
+    async (pluginId: string, pluginName: string, hotkey: string | null) => {
+      if (savingShortcut) return;
+      setSavingShortcut(true);
+      try {
+        const updatedCfg = await invoke<LukitConfig>("set_plugin_shortcut", {
+          pluginId,
+          hotkey,
+        });
+        onConfigUpdated?.(updatedCfg);
+        const refreshed = await invoke<InstalledPluginSummary[]>(
+          "list_installed_plugins"
+        );
+        setInstalled(refreshed);
+        setNotice(
+          hotkey
+            ? `已为「${pluginName}」绑定全局快捷键 ${updatedCfg.pluginShortcuts?.[pluginId] || hotkey}`
+            : `已清除「${pluginName}」的全局快捷键`
+        );
+      } catch (err) {
+        setNotice(`设置插件快捷键失败：${String(err)}`);
+      } finally {
+        setSavingShortcut(false);
+        setRecordingShortcutFor(null);
+      }
+    },
+    [onConfigUpdated, savingShortcut]
+  );
+
+  useEffect(() => {
+    if (!recordingShortcutFor) {
+      delete document.body.dataset.recordingHotkey;
+      return;
+    }
+    document.body.dataset.recordingHotkey = "true";
+    const targetPlugin =
+      installedModels.find((p) => p.id === recordingShortcutFor) ?? null;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingShortcutFor(null);
+        return;
+      }
+      const combo = formatKeyEventToHotkey(e);
+      if (!combo) return;
+      handleBindPluginShortcut(
+        recordingShortcutFor,
+        targetPlugin?.name || recordingShortcutFor,
+        combo
+      );
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      delete document.body.dataset.recordingHotkey;
+    };
+  }, [recordingShortcutFor, installedModels, handleBindPluginShortcut]);
+
   const handleSelectNav = (nav: StoreNavKey) => {
     setActiveNav(nav);
     setSelectedPluginId(null);
@@ -511,6 +668,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     setConfirmDisableId(null);
     setConfirmDisableSourceId(null);
     setConfirmRemoveSourceId(null);
+    setRecordingShortcutFor(null);
   };
 
   const handleInstall = async (
@@ -966,6 +1124,112 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {selectedPlugin.installed && (
+              <div className="fluent-card store-settings-card">
+                <div className="store-pane-header">
+                  <div
+                    className="store-detail-card-title"
+                    style={{ display: "flex", alignItems: "center", gap: 6 }}
+                  >
+                    <Keyboard size={14} />
+                    <span>全局快捷键与独立窗口</span>
+                  </div>
+                  <span className="store-pill" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <AppWindow size={11} />
+                    {formatWindowModeLabel(selectedPlugin.windowMode)}
+                  </span>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div style={{ fontSize: 12.5, color: "var(--text-primary)" }}>
+                      当前直达热键：
+                      {selectedPlugin.boundShortcut ? (
+                        <span
+                          className="kbd-chip"
+                          style={{ marginLeft: 6, fontWeight: 600 }}
+                        >
+                          {selectedPlugin.boundShortcut}
+                        </span>
+                      ) : (
+                        <span style={{ marginLeft: 6, color: "var(--text-tertiary)" }}>
+                          未绑定（可随时录制全局组合键）
+                        </span>
+                      )}
+                    </div>
+                    <div className="store-perm-desc">
+                      {selectedPlugin.windowMode
+                        ? "按下热键后将直接弹出/收起该插件的独立窗口，无需先呼出主搜索框。"
+                        : "按下热键后将直接唤起 Lukit 并进入该插件视图。"}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className={
+                        recordingShortcutFor === selectedPlugin.id
+                          ? "fluent-btn primary"
+                          : "fluent-btn"
+                      }
+                      disabled={savingShortcut || !selectedPlugin.enabled}
+                      onClick={() =>
+                        setRecordingShortcutFor((prev) =>
+                          prev === selectedPlugin.id ? null : selectedPlugin.id
+                        )
+                      }
+                    >
+                      {recordingShortcutFor === selectedPlugin.id
+                        ? "请按下组合键（Esc 取消）..."
+                        : selectedPlugin.boundShortcut
+                        ? "重新录制"
+                        : "录制快捷键"}
+                    </button>
+                    {selectedPlugin.suggestedShortcut &&
+                      selectedPlugin.suggestedShortcut !==
+                        selectedPlugin.boundShortcut && (
+                        <button
+                          type="button"
+                          className="fluent-btn"
+                          disabled={savingShortcut || !selectedPlugin.enabled}
+                          onClick={() =>
+                            handleBindPluginShortcut(
+                              selectedPlugin.id,
+                              selectedPlugin.name,
+                              selectedPlugin.suggestedShortcut
+                            )
+                          }
+                        >
+                          采用推荐 ({selectedPlugin.suggestedShortcut})
+                        </button>
+                      )}
+                    {selectedPlugin.boundShortcut && (
+                      <button
+                        type="button"
+                        className="text-danger-btn"
+                        disabled={savingShortcut}
+                        onClick={() =>
+                          handleBindPluginShortcut(
+                            selectedPlugin.id,
+                            selectedPlugin.name,
+                            null
+                          )
+                        }
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {pluginSettings && pluginSettings.schema.length > 0 && (
               <form

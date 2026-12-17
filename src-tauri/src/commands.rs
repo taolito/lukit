@@ -70,6 +70,73 @@ pub struct IndexStats {
     pub data_root: String,
 }
 
+/// 校验插件是否具备打开声明式独立窗口所需权限
+pub fn manifest_allows_standalone_window(manifest: &PluginManifest, mode: &str) -> bool {
+    let has_create = manifest.permissions.iter().any(|p| p == "window.create");
+    if !has_create {
+        return false;
+    }
+    if mode.trim() == "fullscreen-overlay" {
+        return manifest.permissions.iter().any(|p| p == "window.overlay");
+    }
+    true
+}
+
+/// 检查快捷键是否与主唤起键或其他插件冲突（忽略大小写）
+pub fn check_shortcut_conflict(
+    cfg: &LukitConfig,
+    target_plugin_id: Option<&str>,
+    canonical: &str,
+) -> LukitResult<()> {
+    let target_lower = canonical.to_ascii_lowercase();
+    if target_plugin_id.is_some() && cfg.shortcut.to_ascii_lowercase() == target_lower {
+        return Err(LukitError::InvalidHotkey(format!(
+            "快捷键 {canonical} 已被主搜索框占用，请更换其他组合键"
+        )));
+    }
+    for (pid, bound) in &cfg.plugin_shortcuts {
+        if target_plugin_id == Some(pid.as_str()) {
+            continue;
+        }
+        if bound.to_ascii_lowercase() == target_lower {
+            return Err(LukitError::InvalidHotkey(format!(
+                "快捷键 {canonical} 已被插件「{pid}」占用，请更换其他组合键"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 统一重新注册主唤起快捷键与全部插件专属快捷键
+#[cfg(desktop)]
+pub fn reregister_all_shortcuts(app: &AppHandle, cfg: &LukitConfig) -> LukitResult<()> {
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
+
+    let _ = app.global_shortcut().unregister_all();
+
+    let main_sc = crate::hotkey::parse_hotkey(&cfg.shortcut)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|_| Shortcut::new(Some(Modifiers::ALT), Code::Space));
+
+    if let Err(err) = app.global_shortcut().register(main_sc) {
+        return Err(LukitError::InvalidHotkey(format!(
+            "注册主快捷键 {} 失败（可能已被其他程序占用）: {err}",
+            cfg.shortcut
+        )));
+    }
+
+    for (plugin_id, raw_key) in &cfg.plugin_shortcuts {
+        if let Ok((sc, _)) = crate::hotkey::parse_hotkey(raw_key) {
+            if let Err(err) = app.global_shortcut().register(sc) {
+                eprintln!(
+                    "[lukit] failed to register plugin shortcut {raw_key} for {plugin_id}: {err}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn hot_reload_plugins(app: &AppHandle, state: &AppState) -> LukitResult<()> {
     let enabled = load_enabled_plugins(&state.paths)?;
     let indexed_plugins = build_indexed_plugins(&state.paths, &enabled);
@@ -290,6 +357,26 @@ pub async fn execute_item(
         let mut parts = rest.splitn(2, ':');
         let plugin_id = parts.next().unwrap_or("");
         let feature_code = parts.next().unwrap_or("default");
+
+        // 若插件声明了独立窗口模式且具备对应权限，直接以独立窗口拉起（如全屏截图遮罩 / 底部剪贴板条）
+        let manifest_path = state.paths.plugin_dir(plugin_id).join("manifest.json");
+        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+            if let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw) {
+                if let Some(spec) = manifest.window_mode.as_ref() {
+                    if manifest_allows_standalone_window(&manifest, &spec.mode) {
+                        window::toggle_plugin_window_for_manifest(&app, &manifest, spec)?;
+                        return Ok(ExecuteResponse {
+                            item_id: item.id,
+                            message: format!("已启动独立窗口插件 {}", manifest.name),
+                            should_hide: spec.hide_main_window.unwrap_or(true),
+                            open_view: None,
+                            plugin_session: None,
+                        });
+                    }
+                }
+            }
+        }
+
         let session = resolve_plugin_session(&state.paths, plugin_id, feature_code)?;
         return Ok(ExecuteResponse {
             item_id: item.id,
@@ -497,6 +584,13 @@ pub async fn install_store_plugin(
         default_feature_code,
         settings_schema: manifest.settings_schema,
         has_sidecar: manifest.sidecar.is_some(),
+        window_mode: manifest.window_mode,
+        suggested_shortcut: manifest.suggested_shortcut,
+        bound_shortcut: state
+            .config
+            .lock()
+            .ok()
+            .and_then(|c| c.plugin_shortcuts.get(&plugin.id).cloned()),
     })
 }
 
@@ -505,7 +599,12 @@ pub fn list_installed_plugins(
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<InstalledPluginSummary>> {
     let enabled = load_enabled_plugins(&state.paths)?;
-    Ok(list_installed_summaries(&state.paths, &enabled))
+    let shortcuts = state
+        .config
+        .lock()
+        .map(|c| c.plugin_shortcuts.clone())
+        .unwrap_or_default();
+    Ok(list_installed_summaries(&state.paths, &enabled, &shortcuts))
 }
 
 #[tauri::command]
@@ -522,11 +621,17 @@ pub fn toggle_plugin_enabled(
             list.push(plugin_id);
         }
     } else {
+        let _ = window::close_plugin_windows(&app, &plugin_id, None);
         list.retain(|id| id != &plugin_id);
     }
     save_enabled_plugins(&state.paths, &list)?;
     hot_reload_plugins(&app, &state)?;
-    Ok(list_installed_summaries(&state.paths, &list))
+    let shortcuts = state
+        .config
+        .lock()
+        .map(|c| c.plugin_shortcuts.clone())
+        .unwrap_or_default();
+    Ok(list_installed_summaries(&state.paths, &list, &shortcuts))
 }
 
 #[tauri::command]
@@ -536,6 +641,7 @@ pub fn uninstall_plugin(
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<InstalledPluginSummary>> {
     validate_plugin_id(&plugin_id)?;
+    let _ = window::close_plugin_windows(&app, &plugin_id, None);
     let dir = state.paths.plugin_dir(&plugin_id);
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
@@ -544,8 +650,21 @@ pub fn uninstall_plugin(
     let mut list = load_enabled_plugins(&state.paths)?;
     list.retain(|id| id != &plugin_id);
     save_enabled_plugins(&state.paths, &list)?;
+
+    let shortcuts = {
+        let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        if cfg.plugin_shortcuts.remove(&plugin_id).is_some() {
+            let _ = save_config(&state.paths, &cfg);
+            #[cfg(desktop)]
+            {
+                let _ = reregister_all_shortcuts(&app, &cfg);
+            }
+        }
+        cfg.plugin_shortcuts.clone()
+    };
+
     hot_reload_plugins(&app, &state)?;
-    Ok(list_installed_summaries(&state.paths, &list))
+    Ok(list_installed_summaries(&state.paths, &list, &shortcuts))
 }
 
 /// 启动期后台扫描本地应用、预处理拼音并原子写入二进制缓存
@@ -565,26 +684,81 @@ pub fn update_hotkey(
 ) -> LukitResult<LukitConfig> {
     #[cfg(desktop)]
     {
-        use tauri_plugin_global_shortcut::GlobalShortcutExt;
-
-        let (new_shortcut, canonical) = crate::hotkey::parse_hotkey(&hotkey)?;
-        let prev_hotkey = {
+        let (_new_shortcut, canonical) = crate::hotkey::parse_hotkey(&hotkey)?;
+        let prev_cfg = {
             let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
-            cfg.shortcut.clone()
+            check_shortcut_conflict(&cfg, None, &canonical)?;
+            cfg.clone()
         };
 
-        let _ = app.global_shortcut().unregister_all();
-        if let Err(err) = app.global_shortcut().register(new_shortcut) {
-            if let Ok((old_shortcut, _)) = crate::hotkey::parse_hotkey(&prev_hotkey) {
-                let _ = app.global_shortcut().register(old_shortcut);
-            }
-            return Err(LukitError::InvalidHotkey(format!(
-                "注册快捷键 {canonical} 失败（可能已被其他程序占用）: {err}"
-            )));
+        let mut next_cfg = prev_cfg.clone();
+        next_cfg.shortcut = canonical;
+
+        if let Err(err) = reregister_all_shortcuts(&app, &next_cfg) {
+            let _ = reregister_all_shortcuts(&app, &prev_cfg);
+            return Err(err);
         }
 
         let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
-        cfg.shortcut = canonical;
+        cfg.shortcut = next_cfg.shortcut;
+        save_config(&state.paths, &cfg)?;
+        Ok(cfg.clone())
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = (hotkey, app, state);
+        Err(LukitError::InvalidHotkey("当前平台不支持全局快捷键".to_string()))
+    }
+}
+
+#[tauri::command]
+pub fn set_plugin_shortcut(
+    plugin_id: String,
+    hotkey: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<LukitConfig> {
+    validate_plugin_id(&plugin_id)?;
+
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+        let normalized = match hotkey.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(crate::hotkey::parse_hotkey(raw)?),
+            None => None,
+        };
+
+        let prev_cfg = {
+            let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+            if let Some((_, ref canonical)) = normalized {
+                check_shortcut_conflict(&cfg, Some(&plugin_id), canonical)?;
+            }
+            cfg.clone()
+        };
+
+        let mut next_cfg = prev_cfg.clone();
+        if let Some((sc, canonical)) = normalized {
+            next_cfg
+                .plugin_shortcuts
+                .insert(plugin_id.clone(), canonical.clone());
+            // 先试注册目标快捷键确保未被外部应用占用
+            let _ = app.global_shortcut().unregister_all();
+            if let Err(err) = app.global_shortcut().register(sc) {
+                let _ = reregister_all_shortcuts(&app, &prev_cfg);
+                return Err(LukitError::InvalidHotkey(format!(
+                    "注册插件快捷键 {canonical} 失败（可能已被其他程序占用）: {err}"
+                )));
+            }
+            let _ = reregister_all_shortcuts(&app, &next_cfg);
+        } else {
+            next_cfg.plugin_shortcuts.remove(&plugin_id);
+            let _ = reregister_all_shortcuts(&app, &next_cfg);
+        }
+
+        let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        cfg.plugin_shortcuts = next_cfg.plugin_shortcuts;
         save_config(&state.paths, &cfg)?;
         Ok(cfg.clone())
     }
@@ -646,12 +820,10 @@ pub async fn webdav_sync_pull(
     let _ = hot_reload_plugins(&app, &state);
     #[cfg(desktop)]
     {
-        use tauri_plugin_global_shortcut::GlobalShortcutExt;
-        if merged.shortcut != current_cfg.shortcut {
-            if let Ok((new_sc, _)) = crate::hotkey::parse_hotkey(&merged.shortcut) {
-                let _ = app.global_shortcut().unregister_all();
-                let _ = app.global_shortcut().register(new_sc);
-            }
+        if merged.shortcut != current_cfg.shortcut
+            || merged.plugin_shortcuts != current_cfg.plugin_shortcuts
+        {
+            let _ = reregister_all_shortcuts(&app, &merged);
         }
     }
 
@@ -958,6 +1130,12 @@ pub async fn import_local_plugin_package(
         .map(|f| f.code.clone())
         .unwrap_or_else(|| "default".to_string());
 
+    let bound_shortcut = state
+        .config
+        .lock()
+        .ok()
+        .and_then(|c| c.plugin_shortcuts.get(&manifest.id).cloned());
+
     Ok(LocalImportResult {
         canceled: false,
         upgraded,
@@ -975,6 +1153,9 @@ pub async fn import_local_plugin_package(
             default_feature_code,
             settings_schema: manifest.settings_schema,
             has_sidecar: manifest.sidecar.is_some(),
+            window_mode: manifest.window_mode,
+            suggested_shortcut: manifest.suggested_shortcut,
+            bound_shortcut,
         }),
     })
 }
@@ -1065,5 +1246,24 @@ mod auto_sync_tests {
         cfg.auto_sync_enabled = true;
         cfg.protocol = "git".to_string();
         assert!(!is_auto_sync_due(&cfg, 5000));
+    }
+
+    #[test]
+    fn test_shortcut_conflict_detection() {
+        let mut cfg = LukitConfig::default();
+        cfg.shortcut = "Alt+Space".to_string();
+        cfg.plugin_shortcuts
+            .insert("clipboard-dock".to_string(), "Ctrl+Shift+V".to_string());
+
+        // 插件快捷键不能与主快捷键冲突
+        assert!(check_shortcut_conflict(&cfg, Some("snap"), "Alt+Space").is_err());
+        // 插件快捷键不能与其他插件冲突
+        assert!(check_shortcut_conflict(&cfg, Some("snap"), "ctrl+shift+v").is_err());
+        // 插件自身重新绑定同一键允许
+        assert!(check_shortcut_conflict(&cfg, Some("clipboard-dock"), "Ctrl+Shift+V").is_ok());
+        // 主快捷键不能与已有插件快捷键冲突
+        assert!(check_shortcut_conflict(&cfg, None, "Ctrl+Shift+V").is_err());
+        // 不冲突的新快捷键通过
+        assert!(check_shortcut_conflict(&cfg, Some("snap"), "Ctrl+Shift+A").is_ok());
     }
 }
