@@ -7,15 +7,27 @@ use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 
 fn default_color_scheme() -> String {
-    "indigo".to_string()
+    "fluent".to_string()
 }
 
 fn default_theme() -> String {
-    "system".to_string()
+    "dark".to_string()
+}
+
+fn default_material() -> String {
+    "mica".to_string()
 }
 
 fn default_shortcut() -> String {
     "Alt+Space".to_string()
+}
+
+fn default_max_recent_items() -> usize {
+    5
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,9 +41,30 @@ pub struct WindowConfig {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
-            width: 680,
+            width: 660,
             height: 480,
             hide_on_blur: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchConfig {
+    #[serde(default = "default_true")]
+    pub pinyin: bool,
+    #[serde(default = "default_true")]
+    pub frecency: bool,
+    #[serde(default = "default_true")]
+    pub apps_first: bool,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            pinyin: true,
+            frecency: true,
+            apps_first: true,
         }
     }
 }
@@ -43,6 +76,14 @@ pub struct LukitConfig {
     pub shortcut: String,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_material")]
+    pub material: String,
+    #[serde(default = "default_max_recent_items")]
+    pub max_recent_items: usize,
+    #[serde(default)]
+    pub recent_ids: Vec<String>,
+    #[serde(default)]
+    pub search: SearchConfig,
     #[serde(default = "default_color_scheme")]
     pub color_scheme: String,
     #[serde(default)]
@@ -54,9 +95,22 @@ impl Default for LukitConfig {
         Self {
             shortcut: default_shortcut(),
             theme: default_theme(),
+            material: default_material(),
+            max_recent_items: default_max_recent_items(),
+            recent_ids: Vec::new(),
+            search: SearchConfig::default(),
             color_scheme: default_color_scheme(),
             window: WindowConfig::default(),
         }
+    }
+}
+
+/// 将最近打开的条目 ID 记录到 recent_ids 队首（去重并限制最大缓存数）
+pub fn record_recent_id(cfg: &mut LukitConfig, id: &str) {
+    cfg.recent_ids.retain(|existing| existing != id);
+    cfg.recent_ids.insert(0, id.to_string());
+    if cfg.recent_ids.len() > 24 {
+        cfg.recent_ids.truncate(24);
     }
 }
 
@@ -176,8 +230,10 @@ mod tests {
         assert!(paths.plugins_dir.exists());
 
         let cfg = load_config(&paths);
-        assert_eq!(cfg.color_scheme, "indigo");
-        assert_eq!(cfg.theme, "system");
+        assert_eq!(cfg.theme, "dark");
+        assert_eq!(cfg.material, "mica");
+        assert_eq!(cfg.max_recent_items, 5);
+        assert!(cfg.search.apps_first);
 
         let stores = load_stores(&paths).expect("load stores");
         assert_eq!(stores.len(), 1);

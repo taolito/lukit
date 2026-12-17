@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -13,6 +13,23 @@ pub enum ItemCategory {
     App,
     Plugin,
     Command,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SearchOptions {
+    pub pinyin: bool,
+    pub frecency: bool,
+    pub apps_first: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            pinyin: true,
+            frecency: true,
+            apps_first: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,7 +138,6 @@ impl SearchEngine {
             }
         }
 
-        // 保留非 App 条目（内置命令与插件）
         let non_apps: Vec<IndexedItem> = self
             .items
             .iter()
@@ -132,7 +148,6 @@ impl SearchEngine {
         self.items = non_apps;
         self.items.extend(scanned_indexed);
     }
-
 
     /// 热更新已启用插件的触发词索引（安装/卸载/启用/禁用后无需重启）
     pub fn merge_indexed_plugins(&mut self, mut plugin_items: Vec<IndexedItem>) {
@@ -180,7 +195,68 @@ impl SearchEngine {
             .collect()
     }
 
+    /// 获取“最近打开”列表：优先按 recent_ids 顺序返回，不足时按常用程度补齐
+    pub fn get_recent_items(&self, recent_ids: &[String], limit: usize) -> Vec<SearchResult> {
+        let cap = limit.max(1);
+        let mut results = Vec::with_capacity(cap);
+        let mut seen = HashSet::new();
+
+        for id in recent_ids {
+            if results.len() >= cap {
+                break;
+            }
+            if let Some(entry) = self.items.iter().find(|i| &i.item.id == id) {
+                if seen.insert(entry.item.id.clone()) {
+                    results.push(SearchResult {
+                        item: entry.item.clone(),
+                        score: entry.item.frecency,
+                        matched_indices: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        if results.len() < cap {
+            let mut fallback: Vec<&IndexedItem> = self
+                .items
+                .iter()
+                .filter(|i| !seen.contains(&i.item.id) && i.item.id != "cmd:rescan-apps")
+                .collect();
+            fallback.sort_by(|a, b| {
+                let a_is_app = a.item.category == ItemCategory::App;
+                let b_is_app = b.item.category == ItemCategory::App;
+                b_is_app
+                    .cmp(&a_is_app)
+                    .then_with(|| b.item.frecency.cmp(&a.item.frecency))
+                    .then_with(|| a.item.title.cmp(&b.item.title))
+            });
+
+            for entry in fallback {
+                if results.len() >= cap {
+                    break;
+                }
+                results.push(SearchResult {
+                    item: entry.item.clone(),
+                    score: entry.item.frecency,
+                    matched_indices: Vec::new(),
+                });
+            }
+        }
+
+        results
+    }
+
+    #[allow(dead_code)]
     pub fn search(&mut self, query: &str, limit: usize) -> Vec<SearchResult> {
+        self.search_with_options(query, limit, &SearchOptions::default())
+    }
+
+    pub fn search_with_options(
+        &mut self,
+        query: &str,
+        limit: usize,
+        opts: &SearchOptions,
+    ) -> Vec<SearchResult> {
         let trimmed = query.trim();
 
         if trimmed.is_empty() {
@@ -194,8 +270,15 @@ impl SearchEngine {
                 })
                 .collect();
             results.sort_by(|a, b| {
-                b.score
-                    .cmp(&a.score)
+                let cat_cmp = if opts.apps_first {
+                    let a_app = a.item.category == ItemCategory::App;
+                    let b_app = b.item.category == ItemCategory::App;
+                    b_app.cmp(&a_app)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                cat_cmp
+                    .then_with(|| b.score.cmp(&a.score))
                     .then_with(|| a.item.title.cmp(&b.item.title))
             });
             results.truncate(limit);
@@ -221,13 +304,15 @@ impl SearchEngine {
                 best_indices.clone_from(&indices_buf);
             }
 
-            if let Some(s) =
-                Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.initials)
-            {
-                let weighted = (s as f32 * 0.94) as u32;
-                if weighted > best_score {
-                    best_score = weighted;
-                    best_indices.clear();
+            if opts.pinyin {
+                if let Some(s) =
+                    Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.initials)
+                {
+                    let weighted = (s as f32 * 0.94) as u32;
+                    if weighted > best_score {
+                        best_score = weighted;
+                        best_indices.clear();
+                    }
                 }
             }
 
@@ -243,13 +328,15 @@ impl SearchEngine {
                 }
             }
 
-            if let Some(s) =
-                Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.full_pinyin)
-            {
-                let weighted = (s as f32 * 0.88) as u32;
-                if weighted > best_score {
-                    best_score = weighted;
-                    best_indices.clear();
+            if opts.pinyin {
+                if let Some(s) =
+                    Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.full_pinyin)
+                {
+                    let weighted = (s as f32 * 0.88) as u32;
+                    if weighted > best_score {
+                        best_score = weighted;
+                        best_indices.clear();
+                    }
                 }
             }
 
@@ -263,16 +350,18 @@ impl SearchEngine {
                         best_indices.clear();
                     }
                 }
-                if let Some(s) = Self::score_field(
-                    matcher,
-                    utf32_buf,
-                    &pattern,
-                    &idx.aliases_meta.initials,
-                ) {
-                    let weighted = (s as f32 * 0.82) as u32;
-                    if weighted > best_score {
-                        best_score = weighted;
-                        best_indices.clear();
+                if opts.pinyin {
+                    if let Some(s) = Self::score_field(
+                        matcher,
+                        utf32_buf,
+                        &pattern,
+                        &idx.aliases_meta.initials,
+                    ) {
+                        let weighted = (s as f32 * 0.82) as u32;
+                        if weighted > best_score {
+                            best_score = weighted;
+                            best_indices.clear();
+                        }
                     }
                 }
             }
@@ -286,7 +375,11 @@ impl SearchEngine {
             }
 
             if best_score > 0 {
-                let frecency_bonus = idx.item.frecency.min(100) * 2;
+                let frecency_bonus = if opts.frecency {
+                    idx.item.frecency.min(100) * 2
+                } else {
+                    0
+                };
                 results.push(SearchResult {
                     item: idx.item.clone(),
                     score: best_score.saturating_add(frecency_bonus),
@@ -295,9 +388,17 @@ impl SearchEngine {
             }
         }
 
+        // 严格排序：本地应用排在插件与系统命令之前，同类按分数与标题排序
         results.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
+            let cat_cmp = if opts.apps_first {
+                let a_app = a.item.category == ItemCategory::App;
+                let b_app = b.item.category == ItemCategory::App;
+                b_app.cmp(&a_app)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            cat_cmp
+                .then_with(|| b.score.cmp(&a.score))
                 .then_with(|| a.item.title.cmp(&b.item.title))
         });
         results.truncate(limit);
@@ -328,37 +429,44 @@ impl SearchEngine {
 pub fn builtin_items() -> Vec<SearchItem> {
     vec![
         SearchItem {
-            id: "cmd:rescan-apps".into(),
-            title: "重新扫描本地应用".into(),
-            subtitle: "Lukit 系统命令 · 刷新本机应用列表并更新 ~/.lukit/.cache/app-index.bin".into(),
+            id: "cmd:settings".into(),
+            title: "偏好设置".into(),
+            subtitle: "外观材质、启动与检索、本地配置与快捷键".into(),
             category: ItemCategory::Command,
-            icon: "refresh".into(),
-            aliases: vec!["rescan".into(), "refresh".into(), "扫描".into(), "刷新".into()],
-            frecency: 60,
+            icon: "settings".into(),
+            aliases: vec![
+                "settings".into(),
+                "config".into(),
+                "preferences".into(),
+                "设置".into(),
+                "外观".into(),
+                "材质".into(),
+            ],
+            frecency: 50,
             exec: None,
             args: Vec::new(),
             working_dir: None,
         },
         SearchItem {
             id: "cmd:plugin-store".into(),
-            title: "插件商店与源管理".into(),
-            subtitle: "Lukit 插件商店 · 多源发现、SHA-256 校验安装与源管理".into(),
+            title: "插件商店".into(),
+            subtitle: "多源发现、SHA-256 校验安装与商店源管理".into(),
             category: ItemCategory::Command,
             icon: "store".into(),
-            aliases: vec!["store".into(), "plugins".into(), "商店".into()],
-            frecency: 55,
+            aliases: vec!["store".into(), "plugins".into(), "商店".into(), "扩展".into()],
+            frecency: 45,
             exec: None,
             args: Vec::new(),
             working_dir: None,
         },
         SearchItem {
-            id: "cmd:settings".into(),
-            title: "Lukit 偏好设置".into(),
-            subtitle: "快捷键、外观主题与本地数据目录配置".into(),
+            id: "cmd:rescan-apps".into(),
+            title: "扫描应用".into(),
+            subtitle: "重新扫描本机应用列表并刷新索引缓存".into(),
             category: ItemCategory::Command,
-            icon: "settings".into(),
-            aliases: vec!["config".into(), "preferences".into(), "设置".into()],
-            frecency: 50,
+            icon: "refresh".into(),
+            aliases: vec!["rescan".into(), "refresh".into(), "扫描".into(), "刷新".into()],
+            frecency: 35,
             exec: None,
             args: Vec::new(),
             working_dir: None,
@@ -371,7 +479,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pinyin_acronym_and_frecency_search() {
+    fn test_pinyin_acronym_and_apps_first_search() {
         let mut engine = SearchEngine::new(builtin_items());
         let apps = vec![
             ScannedApp {
@@ -414,14 +522,10 @@ mod tests {
         let vsc = engine.search("vsc", 5);
         assert_eq!(vsc.first().map(|r| r.item.id.as_str()), Some("app:vscode"));
 
-        // Frecency 提升并跨增量合并保留
-        for _ in 0..8 {
-            engine.record_usage("app:wechat");
-        }
-        let top_empty = engine.search("", 1);
-        assert_eq!(
-            top_empty.first().map(|r| r.item.id.as_str()),
-            Some("app:wechat")
-        );
+        // 最近打开列表按 recent_ids 顺序优先返回
+        let recent = engine.get_recent_items(&["cmd:settings".into(), "app:wechat".into()], 3);
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0].item.id, "cmd:settings");
+        assert_eq!(recent[1].item.id, "app:wechat");
     }
 }

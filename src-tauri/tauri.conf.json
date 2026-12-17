@@ -15,8 +15,8 @@
       {
         "label": "main",
         "title": "Lukit",
-        "width": 680,
-        "height": 76,
+        "width": 660,
+        "height": 180,
         "resizable": false,
         "decorations": false,
         "transparent": true,

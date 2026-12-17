@@ -74,6 +74,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::search_items,
+            commands::get_recent_items,
             commands::execute_item,
             commands::plugin_invoke,
             commands::hide_window,

@@ -8,8 +8,8 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::cache::{save_app_index, AppIndexCache};
 use crate::config::{
-    load_enabled_plugins, load_stores, save_config, save_enabled_plugins, save_stores,
-    validate_store_url, LukitConfig, StoreSource,
+    load_enabled_plugins, load_stores, record_recent_id, save_config, save_enabled_plugins,
+    save_stores, validate_store_url, LukitConfig, StoreSource,
 };
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
@@ -20,7 +20,7 @@ use crate::plugin::manifest::{
 };
 use crate::plugin::protocol::build_plugin_entry_url;
 use crate::scanner;
-use crate::search::engine::{SearchEngine, SearchResult};
+use crate::search::engine::{SearchEngine, SearchOptions, SearchResult};
 use crate::store::{
     download_and_install_plugin, fetch_aggregated_catalog, StoreCatalogResponse, StorePluginEntry,
 };
@@ -148,11 +148,32 @@ pub fn search_items(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<SearchResult>> {
+    let opts = {
+        let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        SearchOptions {
+            pinyin: cfg.search.pinyin,
+            frecency: cfg.search.frecency,
+            apps_first: cfg.search.apps_first,
+        }
+    };
     let mut engine = state
         .search_engine
         .lock()
         .map_err(|_| LukitError::StateLock)?;
-    Ok(engine.search(&query, limit.unwrap_or(12)))
+    Ok(engine.search_with_options(&query, limit.unwrap_or(24), &opts))
+}
+
+#[tauri::command]
+pub fn get_recent_items(state: State<'_, AppState>) -> LukitResult<Vec<SearchResult>> {
+    let (recent_ids, limit) = {
+        let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        (cfg.recent_ids.clone(), cfg.max_recent_items.clamp(1, 20))
+    };
+    let engine = state
+        .search_engine
+        .lock()
+        .map_err(|_| LukitError::StateLock)?;
+    Ok(engine.get_recent_items(&recent_ids, limit))
 }
 
 #[tauri::command]
@@ -208,6 +229,14 @@ pub async fn execute_item(
         let snapshot = engine.export_indexed_apps();
         (item, snapshot)
     };
+
+    // 记录至最近打开列表（排除扫描动作本身）
+    if item.id != "cmd:rescan-apps" {
+        if let Ok(mut cfg) = state.config.lock() {
+            record_recent_id(&mut cfg, &item.id);
+            let _ = save_config(&state.paths, &cfg);
+        }
+    }
 
     let cache_path = state.paths.app_index_cache_path();
     std::thread::spawn(move || {
@@ -306,9 +335,9 @@ pub async fn get_app_icon(exec: String, state: State<'_, AppState>) -> LukitResu
 
 #[tauri::command]
 pub fn resize_window(height: f64, app: AppHandle) -> LukitResult<()> {
-    let clamped = height.clamp(68.0, 520.0);
+    let clamped = height.clamp(62.0, 540.0);
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(680.0, clamped)));
+        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(660.0, clamped)));
     }
     Ok(())
 }

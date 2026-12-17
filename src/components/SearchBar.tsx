@@ -1,57 +1,89 @@
 import React from "react";
-import { Search, Settings, Store } from "lucide-react";
+import { X } from "lucide-react";
+import { FluentIcon, type FluentIconKind } from "./FluentIcons";
+
+export interface DockedPluginInfo {
+  id: string;
+  name: string;
+  iconKind: FluentIconKind;
+  placeholder: string;
+}
 
 interface SearchBarProps {
-  query: string;
-  compact?: boolean;
+  value: string;
+  dockedPlugin: DockedPluginInfo | null;
+  solo?: boolean;
   inputRef: React.RefObject<HTMLInputElement>;
   onChange: (value: string) => void;
-  onOpenStore: () => void;
-  onOpenSettings: () => void;
+  onExitPlugin: () => void;
 }
 
 export const SearchBar: React.FC<SearchBarProps> = ({
-  query,
-  compact = false,
+  value,
+  dockedPlugin,
+  solo = false,
   inputRef,
   onChange,
-  onOpenStore,
-  onOpenSettings,
+  onExitPlugin,
 }) => {
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Backspace" && dockedPlugin && value.length === 0) {
+      e.preventDefault();
+      onExitPlugin();
+    }
+  };
+
   return (
-    <header
-      className={`search-bar-wrap ${compact ? "is-compact" : ""}`}
+    <div
+      className={`search-bar ${solo ? "is-solo" : ""}`}
       data-tauri-drag-region
     >
-      <div className="search-bar">
-        <Search size={20} strokeWidth={2.2} className="search-icon" />
-        <input
-          ref={inputRef}
-          type="text"
-          className="search-input"
-          value={query}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder="搜索应用、插件或命令（支持全拼 / 首字母）..."
-          autoFocus
-          spellCheck={false}
-          autoComplete="off"
-        />
-        {!query && <span className="kbd-hint">Alt + Space</span>}
-      </div>
-      <button
-        className="icon-btn round"
-        onClick={onOpenStore}
-        title="插件商店"
-      >
-        <Store size={18} />
-      </button>
-      <button
-        className="icon-btn round"
-        onClick={onOpenSettings}
-        title="偏好设置与 MD3 配色方案"
-      >
-        <Settings size={18} />
-      </button>
-    </header>
+      {dockedPlugin && (
+        <button
+          type="button"
+          className="docked-plugin-badge"
+          onClick={onExitPlugin}
+          title={`退出 ${dockedPlugin.name} (Esc / Backspace)`}
+        >
+          <FluentIcon kind={dockedPlugin.iconKind} size={22} />
+          <span className="docked-plugin-name">{dockedPlugin.name}</span>
+          <span className="docked-plugin-close" aria-hidden="true">
+            <X size={13} />
+          </span>
+        </button>
+      )}
+
+      <input
+        ref={inputRef}
+        type="text"
+        className="search-input"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={handleInputKeyDown}
+        placeholder={
+          dockedPlugin
+            ? dockedPlugin.placeholder
+            : "搜索应用、插件或命令..."
+        }
+        autoFocus
+        spellCheck={false}
+        autoComplete="off"
+      />
+
+      {value.length > 0 && (
+        <button
+          type="button"
+          className="search-clear-btn"
+          onClick={() => {
+            onChange("");
+            inputRef.current?.focus();
+          }}
+          title="清空输入"
+          aria-label="清空输入"
+        >
+          <X size={15} />
+        </button>
+      )}
+    </div>
   );
 };

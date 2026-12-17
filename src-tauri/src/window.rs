@@ -7,7 +7,7 @@ pub const EVENT_WINDOW_SHOWN: &str = "lukit://window-shown";
 pub const EVENT_INDEX_UPDATED: &str = "lukit://index-updated";
 pub const EVENT_OPEN_VIEW: &str = "lukit://open-view";
 
-const WINDOW_LOGICAL_WIDTH: f64 = 680.0;
+const WINDOW_LOGICAL_WIDTH: f64 = 660.0;
 
 /// 将主窗口定位到当前鼠标所在屏幕的水平居中、垂直靠上（顶部 20%）位置
 pub fn position_on_cursor_monitor(window: &WebviewWindow) {

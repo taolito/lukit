@@ -1,7 +1,6 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  ArrowLeft,
   Check,
   Download,
   Globe,
@@ -20,10 +19,12 @@ import type {
 type StoreTab = "discover" | "installed" | "sources";
 
 interface PluginStoreViewProps {
-  onBack: () => void;
+  filterQuery: string;
 }
 
-export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
+export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
+  filterQuery,
+}) => {
   const [tab, setTab] = useState<StoreTab>("discover");
   const [catalog, setCatalog] = useState<StoreCatalogResponse>({
     plugins: [],
@@ -61,6 +62,28 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
     loadAll();
   }, [loadAll]);
 
+  const keyword = filterQuery.trim().toLowerCase();
+
+  const filteredCatalog = useMemo(() => {
+    if (!keyword) return catalog.plugins;
+    return catalog.plugins.filter(
+      (p) =>
+        p.name.toLowerCase().includes(keyword) ||
+        p.description.toLowerCase().includes(keyword) ||
+        p.id.toLowerCase().includes(keyword)
+    );
+  }, [catalog.plugins, keyword]);
+
+  const filteredInstalled = useMemo(() => {
+    if (!keyword) return installed;
+    return installed.filter(
+      (p) =>
+        p.name.toLowerCase().includes(keyword) ||
+        p.description.toLowerCase().includes(keyword) ||
+        p.id.toLowerCase().includes(keyword)
+    );
+  }, [installed, keyword]);
+
   const handleInstall = async (plugin: StorePluginView) => {
     setInstallingId(plugin.id);
     setNotice(`正在下载并校验 ${plugin.name} 的 SHA-256...`);
@@ -77,7 +100,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
           permissions: plugin.permissions,
         },
       });
-      setNotice(`已校验并安装 ${plugin.name}（索引已热更新）`);
+      setNotice(`已校验并安装 ${plugin.name}`);
       await loadAll();
     } catch (err) {
       setNotice(`安装失败：${String(err)}`);
@@ -156,27 +179,25 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
 
   return (
     <div className="store-view">
-      <header className="store-header" data-tauri-drag-region>
-        <button className="icon-btn" onClick={onBack} title="返回搜索 (Esc)">
-          <ArrowLeft size={16} />
-          <span>返回</span>
-        </button>
-
-        <div className="store-tabs">
+      <div className="store-subbar">
+        <div className="segmented-group">
           <button
-            className={`store-tab ${tab === "discover" ? "is-active" : ""}`}
+            type="button"
+            className={`segmented-btn ${tab === "discover" ? "is-active" : ""}`}
             onClick={() => setTab("discover")}
           >
-            发现插件 ({catalog.plugins.length})
+            发现插件 ({filteredCatalog.length})
           </button>
           <button
-            className={`store-tab ${tab === "installed" ? "is-active" : ""}`}
+            type="button"
+            className={`segmented-btn ${tab === "installed" ? "is-active" : ""}`}
             onClick={() => setTab("installed")}
           >
-            已安装 ({installed.length})
+            已安装 ({filteredInstalled.length})
           </button>
           <button
-            className={`store-tab ${tab === "sources" ? "is-active" : ""}`}
+            type="button"
+            className={`segmented-btn ${tab === "sources" ? "is-active" : ""}`}
             onClick={() => setTab("sources")}
           >
             商店源 ({sources.length})
@@ -184,14 +205,16 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
         </div>
 
         <button
-          className="icon-btn"
+          type="button"
+          className="fluent-btn"
           onClick={loadAll}
           disabled={loading}
           title="刷新全部源"
         >
-          <RefreshCw size={15} className={loading ? "spin" : ""} />
+          <RefreshCw size={13} className={loading ? "spin" : ""} />
+          <span>刷新</span>
         </button>
-      </header>
+      </div>
 
       {notice && <div className="store-notice">{notice}</div>}
 
@@ -207,24 +230,21 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
                 ))}
               </div>
             )}
-            {catalog.plugins.length === 0 ? (
+            {filteredCatalog.length === 0 ? (
               <div className="empty-state">
-                <span>暂无可用插件</span>
-                <span style={{ fontSize: 12, opacity: 0.7 }}>
-                  可在「商店源」中添加自定义静态 store.json 地址
-                </span>
+                <span>{keyword ? "未找到匹配的插件" : "暂无可用插件"}</span>
               </div>
             ) : (
               <div className="store-list">
-                {catalog.plugins.map((p) => (
+                {filteredCatalog.map((p) => (
                   <div key={p.id} className="store-card">
                     <div className="store-card-info">
                       <div className="store-card-title">
                         <span>{p.name}</span>
-                        <span className="pill-badge">v{p.version}</span>
-                        <span className="pill-badge">{p.sourceName}</span>
+                        <span className="store-pill">v{p.version}</span>
+                        <span className="store-pill">{p.sourceName}</span>
                       </div>
-                      <div className="item-subtitle">{p.description}</div>
+                      <div className="store-desc">{p.description}</div>
                       {p.permissions.length > 0 && (
                         <div className="perm-row">
                           <ShieldCheck size={12} />
@@ -233,19 +253,22 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
                       )}
                     </div>
                     <button
-                      className={`action-btn ${p.installed ? "is-installed" : ""}`}
+                      type="button"
+                      className={`fluent-btn ${p.installed ? "" : "primary"}`}
                       disabled={installingId === p.id}
                       onClick={() => handleInstall(p)}
                     >
                       {p.installed ? (
                         <>
-                          <Check size={14} />
+                          <Check size={13} />
                           <span>重装</span>
                         </>
                       ) : (
                         <>
-                          <Download size={14} />
-                          <span>{installingId === p.id ? "校验中..." : "安装"}</span>
+                          <Download size={13} />
+                          <span>
+                            {installingId === p.id ? "校验中..." : "安装"}
+                          </span>
                         </>
                       )}
                     </button>
@@ -258,37 +281,36 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
 
         {tab === "installed" && (
           <div className="store-list">
-            {installed.length === 0 ? (
+            {filteredInstalled.length === 0 ? (
               <div className="empty-state">
-                <span>尚未安装社区插件</span>
-                <span style={{ fontSize: 12, opacity: 0.7 }}>
-                  插件将解压至 ~/.lukit/plugins/&lt;plugin-id&gt;/
-                </span>
+                <span>{keyword ? "未找到匹配的已安装插件" : "尚未安装插件"}</span>
               </div>
             ) : (
-              installed.map((p) => (
+              filteredInstalled.map((p) => (
                 <div key={p.id} className="store-card">
                   <div className="store-card-info">
                     <div className="store-card-title">
                       <span>{p.name}</span>
-                      <span className="pill-badge">v{p.version}</span>
-                      <span className="pill-badge">{p.featureCount} 触发词</span>
+                      <span className="store-pill">v{p.version}</span>
+                      <span className="store-pill">{p.featureCount} 触发词</span>
                     </div>
-                    <div className="item-subtitle">{p.description || p.id}</div>
+                    <div className="store-desc">{p.description || p.id}</div>
                   </div>
                   <div className="store-actions">
                     <button
-                      className={`action-btn ${p.enabled ? "is-installed" : ""}`}
+                      type="button"
+                      className={`fluent-btn ${p.enabled ? "primary" : ""}`}
                       onClick={() => handleToggleInstalled(p.id, !p.enabled)}
                     >
                       {p.enabled ? "已启用" : "已禁用"}
                     </button>
                     <button
-                      className="icon-btn danger"
+                      type="button"
+                      className="fluent-btn danger"
                       onClick={() => handleUninstall(p.id)}
                       title="卸载插件"
                     >
-                      <Trash2 size={14} />
+                      <Trash2 size={13} />
                     </button>
                   </div>
                 </div>
@@ -303,7 +325,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
               <input
                 type="text"
                 className="source-input"
-                placeholder="源名称（如：团队内部插件源）"
+                placeholder="源名称"
                 value={newSourceName}
                 onChange={(e) => setNewSourceName(e.target.value)}
               />
@@ -315,8 +337,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
                 onChange={(e) => setNewSourceUrl(e.target.value)}
                 required
               />
-              <button type="submit" className="action-btn">
-                <Plus size={14} />
+              <button type="submit" className="fluent-btn primary">
+                <Plus size={13} />
                 <span>添加</span>
               </button>
             </form>
@@ -325,24 +347,26 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({ onBack }) => {
               <div key={s.id} className="store-card">
                 <div className="store-card-info">
                   <div className="store-card-title">
-                    <Globe size={14} />
+                    <Globe size={13} />
                     <span>{s.name}</span>
                   </div>
-                  <div className="item-subtitle">{s.url}</div>
+                  <div className="store-desc">{s.url}</div>
                 </div>
                 <div className="store-actions">
                   <button
-                    className={`action-btn ${s.enabled ? "is-installed" : ""}`}
+                    type="button"
+                    className={`fluent-btn ${s.enabled ? "primary" : ""}`}
                     onClick={() => handleToggleSource(s.id, !s.enabled)}
                   >
                     {s.enabled ? "启用中" : "已停用"}
                   </button>
                   <button
-                    className="icon-btn danger"
+                    type="button"
+                    className="fluent-btn danger"
                     onClick={() => handleRemoveSource(s.id)}
                     title="删除源"
                   >
-                    <Trash2 size={14} />
+                    <Trash2 size={13} />
                   </button>
                 </div>
               </div>
