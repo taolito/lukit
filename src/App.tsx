@@ -93,7 +93,7 @@ export function App() {
   const queryRef = useRef(query);
   const modeRef = useRef<ActiveMode>(mode);
   const configRef = useRef<LukitConfig>(config);
-  const executeItemRef = useRef<(id: string, matchedByRegex?: boolean) => Promise<void>>(async () => {});
+  const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
   const noticeTimerRef = useRef<number | null>(null);
   const lastHeightRef = useRef<number>(0);
 
@@ -380,13 +380,13 @@ export function App() {
   }, [loadRecent, runSearch]);
 
   const executeItem = useCallback(
-    async (id: string, matchedByRegex = false) => {
+    async (id: string, matchedByRegex = false, asAdmin = false) => {
       if (id === "cmd:rescan-apps") {
         setStatusMessage("正在扫描本地应用...");
       }
       const carryInput = matchedByRegex ? queryRef.current : "";
       try {
-        const resp = await invoke<ExecuteResponse>("execute_item", { id });
+        const resp = await invoke<ExecuteResponse>("execute_item", { id, asAdmin });
         if (resp.openView === "store") {
           setMode("store");
           setActivePlugin(null);
@@ -479,7 +479,11 @@ export function App() {
         e.preventDefault();
         const target = displayedItems[selectedIndex];
         if (target) {
-          await executeItem(target.item.id, Boolean(target.matchedByRegex));
+          await executeItem(
+            target.item.id,
+            Boolean(target.matchedByRegex),
+            e.ctrlKey || e.metaKey
+          );
         }
       }
     };

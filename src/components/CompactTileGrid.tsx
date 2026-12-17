@@ -10,7 +10,7 @@ interface CompactTileGridProps {
   emptyText?: string;
   scrollable?: boolean;
   onSelect: (index: number) => void;
-  onExecute: (id: string, matchedByRegex?: boolean) => void;
+  onExecute: (id: string, matchedByRegex?: boolean, asAdmin?: boolean) => void;
 }
 
 const iconCache = new Map<string, string | null>();
@@ -126,10 +126,20 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
               type="button"
               role="option"
               aria-selected={isSelected}
-              title={entry.item.title}
+              title={
+                entry.item.category === "app"
+                  ? `${entry.item.title}（Ctrl+单击 / Ctrl+Enter 以管理员权限打开）`
+                  : entry.item.title
+              }
               className={`compact-tile ${isSelected ? "is-selected" : ""}`}
               onMouseEnter={() => onSelect(idx)}
-              onClick={() => onExecute(entry.item.id, entry.matchedByRegex)}
+              onClick={(e) =>
+                onExecute(
+                  entry.item.id,
+                  entry.matchedByRegex,
+                  e.ctrlKey || e.metaKey
+                )
+              }
             >
               <TileIcon item={entry.item} />
               <span className="tile-label">{entry.item.title}</span>

@@ -311,6 +311,11 @@ pub fn run() {
                     .lock()
                     .map(|c| c.clone())
                     .unwrap_or_default();
+                if startup_cfg.launch_at_login && !autostart::is_autostart_enabled() {
+                    if let Err(err) = autostart::set_autostart_enabled(true) {
+                        eprintln!("[lukit] failed to enable default autostart: {err}");
+                    }
+                }
                 if let Err(err) = commands::reregister_all_shortcuts(app.handle(), &startup_cfg) {
                     eprintln!("[lukit] failed to register global shortcuts: {err}");
                 }
