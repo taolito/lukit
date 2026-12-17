@@ -1,12 +1,15 @@
 mod cache;
 mod commands;
 mod config;
+mod crypto;
 mod error;
+mod hotkey;
 mod paths;
 mod plugin;
 mod scanner;
 mod search;
 mod store;
+mod sync;
 mod window;
 
 use std::sync::Mutex;
@@ -42,6 +45,7 @@ pub fn run() {
     }
 
     let initial_config = load_config(&paths);
+    let startup_hotkey_str = initial_config.shortcut.clone();
 
     let mut initial_indexed: Vec<IndexedItem> = builtin_items()
         .into_iter()
@@ -84,6 +88,14 @@ pub fn run() {
             commands::rescan_apps,
             commands::get_config,
             commands::update_config,
+            commands::update_hotkey,
+            commands::test_webdav_connection,
+            commands::webdav_sync_push,
+            commands::webdav_sync_pull,
+            commands::get_sync_encryption_status,
+            commands::set_sync_encryption_key,
+            commands::encrypt_sync_secret,
+            commands::decrypt_sync_secret,
             commands::get_stores,
             commands::add_store,
             commands::remove_store,
@@ -104,6 +116,7 @@ pub fn run() {
                     .map(|c| c.window.hide_on_blur)
                     .unwrap_or(true);
                 if hide_on_blur {
+                    window::mark_window_hidden();
                     let _ = win.hide();
                 }
             }
@@ -115,15 +128,15 @@ pub fn run() {
             Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
         };
 
-        let toggle_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::Space);
+        let toggle_shortcut = hotkey::parse_hotkey(&startup_hotkey_str)
+            .map(|(s, _)| s)
+            .unwrap_or_else(|_| Shortcut::new(Some(Modifiers::ALT), Code::Space));
 
         builder = builder
             .plugin(
                 tauri_plugin_global_shortcut::Builder::new()
-                    .with_handler(move |app, shortcut, event| {
-                        if shortcut == &toggle_shortcut
-                            && event.state() == ShortcutState::Pressed
-                        {
+                    .with_handler(move |app, _shortcut, event| {
+                        if event.state() == ShortcutState::Pressed {
                             let _ = window::toggle_launcher(app);
                         }
                     })
@@ -143,8 +156,9 @@ pub fn run() {
                 }
 
                 // 注册系统托盘图标与右键菜单，方便后台常驻时快速唤起、打开设置或退出
+                let toggle_label = format!("显示 / 隐藏 Lukit ({startup_hotkey_str})");
                 if let Ok(toggle_item) =
-                    MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏 Lukit (Alt+Space)", true, None::<&str>)
+                    MenuItem::with_id(app, "tray_toggle", &toggle_label, true, None::<&str>)
                 {
                     if let (Ok(settings_item), Ok(rescan_item), Ok(quit_item)) = (
                         MenuItem::with_id(app, "tray_settings", "偏好设置", true, None::<&str>),
@@ -156,7 +170,7 @@ pub fn run() {
                             &[&toggle_item, &settings_item, &rescan_item, &quit_item],
                         ) {
                             let mut tray_builder = TrayIconBuilder::with_id("lukit-tray")
-                                .tooltip("Lukit · Alt+Space 快速唤起")
+                                .tooltip("Lukit · 快速唤起")
                                 .menu(&menu)
                                 .show_menu_on_left_click(false)
                                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -201,7 +215,7 @@ pub fn run() {
                 }
 
                 if let Err(err) = app.global_shortcut().register(toggle_shortcut) {
-                    eprintln!("[lukit] failed to register Alt+Space shortcut: {err}");
+                    eprintln!("[lukit] failed to register global shortcut: {err}");
                 }
                 spawn_background_app_scan(app.handle().clone());
                 Ok(())

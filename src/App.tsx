@@ -67,10 +67,9 @@ function computeWindowHeight(
   }
   const rows = Math.min(MAX_VISIBLE_ROWS, Math.ceil(itemCount / GRID_COLUMNS));
   const sectionPadding = 26;
-  const headerHeight = hasQuery ? 0 : 28;
   // 760px 宽下 7 列 8px 间距，每格严格 1:1 正方形约为 97px × 97px
   const gridHeight = rows * 97 + Math.max(0, rows - 1) * 8;
-  return BAR_HEIGHT + sectionPadding + headerHeight + gridHeight + statusExtra;
+  return BAR_HEIGHT + sectionPadding + gridHeight + statusExtra;
 }
 
 export function App() {
@@ -92,9 +91,14 @@ export function App() {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const queryRef = useRef(query);
+  const modeRef = useRef<ActiveMode>(mode);
+  const configRef = useRef<LukitConfig>(config);
   const noticeTimerRef = useRef<number | null>(null);
   const lastHeightRef = useRef<number>(0);
+
   queryRef.current = query;
+  modeRef.current = mode;
+  configRef.current = config;
 
   const isGlobalSearch = mode === "search";
   const hasQuery = query.trim().length > 0;
@@ -106,7 +110,7 @@ export function App() {
         id: "cmd:settings",
         name: "偏好设置",
         iconKind: "settings",
-        placeholder: "搜索设置项（外观、最近、配置、快捷键）...",
+        placeholder: "搜索设置项（外观、同步、加密、快捷键）...",
       };
     }
     if (mode === "store") {
@@ -243,6 +247,15 @@ export function App() {
     [flashStatus, loadRecent]
   );
 
+  const handleApplyRemoteConfig = useCallback(
+    (synced: LukitConfig) => {
+      setConfig(synced);
+      setResolvedTheme(applyAppearanceToRoot(synced));
+      loadRecent();
+    },
+    [loadRecent]
+  );
+
   useEffect(() => {
     if (mode === "search") {
       runSearch(query);
@@ -266,7 +279,18 @@ export function App() {
     let unlistenIndex: (() => void) | undefined;
     let unlistenOpenView: (() => void) | undefined;
 
-    listen("lukit://window-shown", () => {
+    listen<number>("lukit://window-shown", (event) => {
+      const elapsedMs = typeof event.payload === "number" ? event.payload : Number.MAX_SAFE_INTEGER;
+      const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 180;
+      const retentionMs = retentionSec * 1000;
+
+      // 在保留时长内重新唤起，维持当前打开的插件 / 设置 / 商店页面；超时后恢复默认搜索框
+      if (modeRef.current !== "search" && retentionMs > 0 && elapsedMs < retentionMs) {
+        setMenuOpen(false);
+        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+        return;
+      }
+
       setMode("search");
       setActivePlugin(null);
       setStatusMessage(null);
@@ -380,8 +404,13 @@ export function App() {
     [flashStatus, loadRecent, runSearch]
   );
 
-  const handleKeyDown = useCallback(
-    async (e: React.KeyboardEvent) => {
+  // 全局 window 键盘监听：确保点击设置/商店下方任意非输入区域后，按 Esc 依然能立即退出
+  useEffect(() => {
+    const onGlobalKeyDown = async (e: KeyboardEvent) => {
+      if (document.body.dataset.recordingHotkey === "true") {
+        return;
+      }
+
       if (e.key === "Escape") {
         e.preventDefault();
         if (menuOpen) {
@@ -428,9 +457,11 @@ export function App() {
           await executeItem(target.item.id, Boolean(target.matchedByRegex));
         }
       }
-    },
-    [mode, menuOpen, displayedItems, selectedIndex, query, executeItem, exitPluginMode]
-  );
+    };
+
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [mode, menuOpen, displayedItems, selectedIndex, query, executeItem, exitPluginMode]);
 
   const isSoloBar =
     isGlobalSearch && !hasQuery && recentItems.length === 0 && !statusMessage;
@@ -438,7 +469,6 @@ export function App() {
   return (
     <div
       className={`lukit-shell ${isGlobalSearch ? "is-adaptive" : "is-expanded"}`}
-      onKeyDown={handleKeyDown}
     >
       <SearchBar
         value={isGlobalSearch ? query : pluginInput}
@@ -475,6 +505,7 @@ export function App() {
           dataRoot={dataRoot}
           filterQuery={pluginInput}
           onUpdateConfig={handleUpdateConfig}
+          onApplyRemoteConfig={handleApplyRemoteConfig}
           onRescanned={(count) => {
             setAppCount(count);
             loadRecent();
@@ -495,7 +526,6 @@ export function App() {
             <CompactTileGrid
               items={displayedItems}
               selectedIndex={selectedIndex}
-              sectionLabel={hasQuery ? undefined : "最近打开"}
               scrollable={Math.ceil(displayedItems.length / GRID_COLUMNS) > MAX_VISIBLE_ROWS}
               onSelect={setSelectedIndex}
               onExecute={executeItem}

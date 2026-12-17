@@ -5,12 +5,23 @@ export interface WindowConfig {
   width: number;
   height: number;
   hideOnBlur: boolean;
+  viewRetentionSeconds: number;
 }
 
 export interface SearchConfig {
   pinyin: boolean;
   frecency: boolean;
   appsFirst: boolean;
+}
+
+export interface WebDavConfig {
+  enabled: boolean;
+  url: string;
+  username: string;
+  password: string;
+  remotePath: string;
+  maxPluginSyncKb: number;
+  lastSyncAt: number | null;
 }
 
 export interface LukitConfig {
@@ -22,6 +33,7 @@ export interface LukitConfig {
   search: SearchConfig;
   colorScheme: string;
   window: WindowConfig;
+  webdav: WebDavConfig;
 }
 
 export const DEFAULT_CONFIG: LukitConfig = {
@@ -40,5 +52,15 @@ export const DEFAULT_CONFIG: LukitConfig = {
     width: 760,
     height: 480,
     hideOnBlur: true,
+    viewRetentionSeconds: 180,
+  },
+  webdav: {
+    enabled: false,
+    url: "",
+    username: "",
+    password: "",
+    remotePath: "lukit-sync.json",
+    maxPluginSyncKb: 64,
+    lastSyncAt: null,
   },
 };

@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, WebviewWindow};
 
 use crate::error::{LukitError, LukitResult};
@@ -8,6 +11,27 @@ pub const EVENT_INDEX_UPDATED: &str = "lukit://index-updated";
 pub const EVENT_OPEN_VIEW: &str = "lukit://open-view";
 
 const WINDOW_LOGICAL_WIDTH: f64 = 760.0;
+
+static LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn mark_window_hidden() {
+    LAST_HIDDEN_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+fn elapsed_since_hidden_ms() -> u64 {
+    let last = LAST_HIDDEN_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return u64::MAX;
+    }
+    now_ms().saturating_sub(last)
+}
 
 /// 将主窗口定位到当前鼠标所在屏幕的水平居中、垂直靠上（顶部 20%）位置
 pub fn position_on_cursor_monitor(window: &WebviewWindow) {
@@ -54,10 +78,11 @@ pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
+    let elapsed_ms = elapsed_since_hidden_ms();
     position_on_cursor_monitor(&window);
     window.show()?;
     window.set_focus()?;
-    let _ = window.emit(EVENT_WINDOW_SHOWN, ());
+    let _ = window.emit(EVENT_WINDOW_SHOWN, elapsed_ms);
     Ok(())
 }
 
@@ -79,6 +104,7 @@ pub fn toggle_launcher(app: &AppHandle) -> LukitResult<()> {
         .ok_or(LukitError::WindowNotFound)?;
 
     if window.is_visible()? {
+        mark_window_hidden();
         window.hide()?;
     } else {
         show_launcher(app)?;
@@ -92,6 +118,7 @@ pub fn hide_launcher(app: &AppHandle) -> LukitResult<()> {
         .ok_or(LukitError::WindowNotFound)?;
 
     if window.is_visible()? {
+        mark_window_hidden();
         window.hide()?;
     }
     Ok(())

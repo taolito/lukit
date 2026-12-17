@@ -50,8 +50,18 @@ impl LukitPaths {
         self.root.join("community-plugins.json")
     }
 
+    /// 本地专用的统一同步加密主密钥文件（永不上传到 WebDAV）
+    pub fn sync_key_path(&self) -> PathBuf {
+        self.root.join("sync-key.json")
+    }
+
     pub fn plugin_dir(&self, plugin_id: &str) -> PathBuf {
         self.plugins_dir.join(plugin_id)
+    }
+
+    /// 插件可同步配置数据文件（与仅本地的 data.json 隔离）
+    pub fn plugin_sync_data_path(&self, plugin_id: &str) -> PathBuf {
+        self.plugin_dir(plugin_id).join("sync-data.json")
     }
 
     pub fn app_index_cache_path(&self) -> PathBuf {
