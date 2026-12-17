@@ -1022,6 +1022,23 @@ pub fn delete_plugin_secret_from_host(
 }
 
 #[tauri::command]
+pub fn get_autostart_status() -> bool {
+    crate::autostart::is_autostart_enabled()
+}
+
+#[tauri::command]
+pub fn set_autostart(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> LukitResult<LukitConfig> {
+    let actual = crate::autostart::set_autostart_enabled(enabled)?;
+    let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+    cfg.launch_at_login = actual;
+    save_config(&state.paths, &cfg)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
 pub fn open_data_dir(state: State<'_, AppState>) -> LukitResult<()> {
     let dir = &state.paths.root;
     std::fs::create_dir_all(dir)?;

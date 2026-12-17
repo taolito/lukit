@@ -17,6 +17,7 @@ import {
   Layers,
   Lock,
   Palette,
+  Power,
   RefreshCw,
   RotateCcw,
   Save,
@@ -99,6 +100,11 @@ const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[] }> = 
       "最近",
       "上限",
       "启动",
+      "开机",
+      "自启",
+      "自启动",
+      "autostart",
+      "startup",
       "检索",
       "拼音",
       "正则",
@@ -232,6 +238,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [rescanning, setRescanning] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [autostartEnabled, setAutostartEnabled] = useState<boolean>(Boolean(config.launchAtLogin));
+  const [togglingAutostart, setTogglingAutostart] = useState(false);
+  const [autostartNotice, setAutostartNotice] = useState<string | null>(null);
 
   // 快捷键录制
   const [recordingHotkey, setRecordingHotkey] = useState(false);
@@ -584,6 +593,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  useEffect(() => {
+    invoke<boolean>("get_autostart_status")
+      .then((enabled) => setAutostartEnabled(Boolean(enabled)))
+      .catch(() => setAutostartEnabled(Boolean(config.launchAtLogin)));
+  }, [config.launchAtLogin]);
+
+  const handleToggleAutostart = async (next: boolean) => {
+    if (togglingAutostart) return;
+    setTogglingAutostart(true);
+    setAutostartNotice(null);
+    setAutostartEnabled(next);
+    try {
+      const updated = await invoke<LukitConfig>("set_autostart", {
+        enabled: next,
+      });
+      setAutostartEnabled(Boolean(updated.launchAtLogin));
+      onApplyRemoteConfig(updated);
+    } catch (err) {
+      setAutostartEnabled(!next);
+      setAutostartNotice(`设置开机自启动失败：${String(err)}`);
+    } finally {
+      setTogglingAutostart(false);
+    }
+  };
+
   const handleOpenDataDir = async () => {
     try {
       await invoke("open_data_dir");
@@ -753,10 +787,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="win-pane-header-text">
                 <h2 className="win-pane-title">启动与检索</h2>
                 <p className="win-pane-subtitle">
-                  控制最近打开磁贴数量、中文拼音检索、插件正则直达与本地应用索引
+                  控制开机静默自启动、最近打开磁贴数量、中文拼音检索、插件正则直达与本地应用索引
                 </p>
               </div>
             </header>
+
+            <SettingsCard
+              icon={<Power size={16} />}
+              title="开机自动启动"
+              description={
+                autostartNotice ||
+                "登录系统时自动在后台静默启动 Lukit 并驻留系统托盘，随时响应全局快捷键"
+              }
+              action={
+                <WinToggleSwitch
+                  checked={autostartEnabled}
+                  disabled={togglingAutostart}
+                  onChange={handleToggleAutostart}
+                  ariaLabel="开机自动启动"
+                />
+              }
+            />
 
             <SettingsCard
               icon={<History size={16} />}

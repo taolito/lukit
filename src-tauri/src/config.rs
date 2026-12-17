@@ -205,6 +205,9 @@ pub struct LukitConfig {
     pub window: WindowConfig,
     #[serde(default)]
     pub webdav: WebDavConfig,
+    /// 是否开启系统登录时自动静默启动
+    #[serde(default)]
+    pub launch_at_login: bool,
     /// 插件专属全局快捷键映射：plugin_id -> 规范化快捷键（如 "Ctrl+Shift+V"）
     #[serde(default)]
     pub plugin_shortcuts: HashMap<String, String>,
@@ -222,6 +225,7 @@ impl Default for LukitConfig {
             color_scheme: default_color_scheme(),
             window: WindowConfig::default(),
             webdav: WebDavConfig::default(),
+            launch_at_login: false,
             plugin_shortcuts: HashMap::new(),
         }
     }
