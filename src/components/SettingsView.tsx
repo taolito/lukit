@@ -6,21 +6,41 @@ import {
   CloudDownload,
   CloudUpload,
   Copy,
-  FileJson,
+  EyeOff,
+  FileCode2,
+  FolderOpen,
+  HardDrive,
+  History,
   Keyboard,
+  Languages,
+  Layers,
   Lock,
-  Monitor,
-  Moon,
   Palette,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
-  Sun,
+  Sparkles,
 } from "lucide-react";
-import type { LukitConfig, MaterialMode, ThemeMode } from "../types/config";
+import type {
+  LukitConfig,
+  MaterialMode,
+  SyncProtocol,
+  ThemeMode,
+} from "../types/config";
+import {
+  SegmentedControl,
+  SettingsCard,
+  ThemeThumbCard,
+  WinToggleSwitch,
+} from "./settings/FluentControls";
 
-type SettingsSection = "appearance" | "behavior" | "sync" | "config" | "shortcuts";
+type SettingsSection =
+  | "appearance"
+  | "behavior"
+  | "sync"
+  | "config"
+  | "shortcuts";
 
 interface SyncReport {
   syncedAt: number;
@@ -50,39 +70,87 @@ interface SettingsViewProps {
   onRescanned: (count: number) => void;
 }
 
-const DEFAULT_STORE_URL =
-  "https://raw.githubusercontent.com/taolito/lukit-store/main/store.json";
-
-const RETENTION_OPTIONS: Array<{ seconds: number; label: string }> = [
-  { seconds: 0, label: "立即重置" },
-  { seconds: 60, label: "1 分钟" },
-  { seconds: 180, label: "3 分钟" },
-  { seconds: 300, label: "5 分钟" },
-  { seconds: 600, label: "10 分钟" },
-];
-
 const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[] }> = [
   {
     section: "appearance",
-    keywords: ["外观", "材质", "主题", "深色", "浅色", "mica", "acrylic", "亚克力", "柔雾", "dark", "light"],
+    keywords: [
+      "外观",
+      "材质",
+      "主题",
+      "深色",
+      "浅色",
+      "色彩",
+      "mica",
+      "acrylic",
+      "亚克力",
+      "柔雾",
+      "冰霜",
+      "失焦",
+      "隐藏",
+      "dark",
+      "light",
+    ],
   },
   {
     section: "behavior",
-    keywords: ["最近", "数量", "启动", "检索", "拼音", "扫描", "失焦", "隐藏", "保留", "recent", "pinyin", "scan"],
+    keywords: [
+      "最近",
+      "上限",
+      "启动",
+      "检索",
+      "拼音",
+      "正则",
+      "扫描",
+      "索引",
+      "uwp",
+      "recent",
+      "pinyin",
+      "regex",
+      "scan",
+    ],
   },
   {
     section: "sync",
-    keywords: ["同步", "webdav", "云", "加密", "解密", "密钥", "隐私", "密码", "配额", "sync", "crypto"],
+    keywords: [
+      "同步",
+      "webdav",
+      "git",
+      "s3",
+      "云",
+      "加密",
+      "解密",
+      "密钥",
+      "隐私",
+      "aes",
+      "sync",
+      "crypto",
+    ],
   },
   {
     section: "config",
-    keywords: ["配置", "本地", "json", "路径", "数据", "商店", "store", "config"],
+    keywords: ["配置", "本地", "json", "路径", "目录", "数据", "config"],
   },
   {
     section: "shortcuts",
-    keywords: ["快捷", "按键", "热键", "hotkey", "shortcut", "alt", "esc", "backspace"],
+    keywords: [
+      "快捷",
+      "按键",
+      "热键",
+      "hotkey",
+      "shortcut",
+      "alt",
+      "esc",
+      "backspace",
+      "网格",
+    ],
   },
 ];
+
+const PROTOCOL_PLACEHOLDERS: Record<SyncProtocol, string> = {
+  webdav: "https://dav.example.com/dav/",
+  git: "https://github.com/yourname/lukit-sync.git",
+  s3: "s3://your-bucket/lukit-sync/",
+};
 
 function formatKeyEventToHotkey(e: KeyboardEvent): string | null {
   if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) {
@@ -123,11 +191,11 @@ function formatKeyEventToHotkey(e: KeyboardEvent): string | null {
 }
 
 function formatTimestamp(unixSecs: number | null): string {
-  if (!unixSecs) return "尚未同步";
+  if (!unixSecs) return "尚未执行云端同步";
   try {
-    return new Date(unixSecs * 1000).toLocaleString();
+    return `最近同步：${new Date(unixSecs * 1000).toLocaleString()}`;
   } catch {
-    return "已同步";
+    return "最近同步：已完成";
   }
 }
 
@@ -144,17 +212,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [rescanning, setRescanning] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  // 快捷键录制状态
+  // 快捷键录制
   const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [hotkeyFeedback, setHotkeyFeedback] = useState<string | null>(null);
 
-  // WebDAV & 统一加密状态
+  // 云同步与加密
+  const protocol: SyncProtocol =
+    config.webdav?.protocol === "git" || config.webdav?.protocol === "s3"
+      ? config.webdav.protocol
+      : "webdav";
   const [davUrl, setDavUrl] = useState(config.webdav?.url ?? "");
-  const [davFolder, setDavFolder] = useState(config.webdav?.syncFolder || "lukit");
   const [davUser, setDavUser] = useState(config.webdav?.username ?? "");
   const [davPass, setDavPass] = useState(config.webdav?.password ?? "");
-  const [syncBusy, setSyncBusy] = useState<"test" | "push" | "pull" | null>(null);
+  const [syncBusy, setSyncBusy] = useState<"push" | "pull" | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [showAdvancedSync, setShowAdvancedSync] = useState(false);
 
   const [encStatus, setEncStatus] = useState<SyncEncryptionStatus | null>(null);
   const [masterKeyInput, setMasterKeyInput] = useState("");
@@ -162,7 +234,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     setDavUrl(config.webdav?.url ?? "");
-    setDavFolder(config.webdav?.syncFolder || "lukit");
     setDavUser(config.webdav?.username ?? "");
     setDavPass(config.webdav?.password ?? "");
   }, [config.webdav]);
@@ -173,7 +244,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       .catch(() => {});
   }, []);
 
-  // 顶部输入框在设置模式下输入关键字时，自动切换至对应左侧导航分区
+  // 顶部搜索框关键词自动跳转对应设置分区
   useEffect(() => {
     const q = filterQuery.trim().toLowerCase();
     if (!q) return;
@@ -185,7 +256,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   }, [filterQuery]);
 
-  // 快捷键录制全局捕获
+  // 快捷键录制捕获
   useEffect(() => {
     if (!recordingHotkey) {
       delete document.body.dataset.recordingHotkey;
@@ -239,6 +310,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return JSON.stringify(redacted, null, 2);
   }, [config]);
 
+  const shortcutKeys = useMemo(() => {
+    const raw = (config.shortcut || "Alt+Space").trim();
+    return raw
+      .split("+")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }, [config.shortcut]);
+
   const handleThemeChange = (theme: ThemeMode) => {
     onUpdateConfig({ ...config, theme });
   };
@@ -247,28 +326,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onUpdateConfig({ ...config, material });
   };
 
+  const handleHideOnBlurChange = (hideOnBlur: boolean) => {
+    onUpdateConfig({
+      ...config,
+      window: { ...config.window, hideOnBlur },
+    });
+  };
+
   const handleMaxRecentChange = (maxRecentItems: number) => {
     onUpdateConfig({ ...config, maxRecentItems });
   };
 
-  const handleRetentionChange = (viewRetentionSeconds: number) => {
+  const handlePinyinChange = (pinyin: boolean) => {
     onUpdateConfig({
       ...config,
-      window: { ...config.window, viewRetentionSeconds },
+      search: { ...config.search, pinyin },
     });
   };
 
-  const handleTogglePinyin = () => {
+  const handleRegexMatchChange = (regexMatch: boolean) => {
     onUpdateConfig({
       ...config,
-      search: { ...config.search, pinyin: !config.search.pinyin },
-    });
-  };
-
-  const handleToggleHideOnBlur = () => {
-    onUpdateConfig({
-      ...config,
-      window: { ...config.window, hideOnBlur: !config.window.hideOnBlur },
+      search: { ...config.search, regexMatch },
     });
   };
 
@@ -279,6 +358,146 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onRescanned(count);
     } finally {
       setRescanning(false);
+    }
+  };
+
+  const handleToggleSyncEnabled = (enabled: boolean) => {
+    onUpdateConfig({
+      ...config,
+      webdav: {
+        ...config.webdav,
+        protocol,
+        url: davUrl.trim(),
+        username: davUser.trim(),
+        password: davPass,
+        enabled,
+        encryptEnabled: enabled ? true : config.webdav.encryptEnabled,
+      },
+    });
+  };
+
+  const handleProtocolChange = (nextProtocol: SyncProtocol) => {
+    setSyncNotice(null);
+    onUpdateConfig({
+      ...config,
+      webdav: {
+        ...config.webdav,
+        protocol: nextProtocol,
+        url: davUrl.trim(),
+        username: davUser.trim(),
+        password: davPass,
+      },
+    });
+  };
+
+  const handleSyncNow = async () => {
+    const trimmedUrl = davUrl.trim();
+    const nextWebdav = {
+      ...config.webdav,
+      enabled: true,
+      protocol,
+      url: trimmedUrl,
+      username: davUser.trim(),
+      password: davPass,
+      syncFolder: config.webdav?.syncFolder || "lukit",
+      remotePath: config.webdav?.remotePath || "lukit-sync.json",
+    };
+
+    await onUpdateConfig({ ...config, webdav: nextWebdav });
+
+    if (protocol !== "webdav") {
+      setSyncNotice(
+        `已保存 ${protocol === "git" ? "Git 仓库" : "S3 对象存储"} 同步配置，当前版本原生直连仅支持 WebDAV 协议。`
+      );
+      return;
+    }
+
+    if (!trimmedUrl) {
+      setSyncNotice("请先输入有效的 WebDAV 远端地址");
+      return;
+    }
+
+    setSyncBusy("push");
+    setSyncNotice(null);
+    try {
+      const report = await invoke<SyncReport>("webdav_sync_push");
+      const refreshed = await invoke<LukitConfig>("get_config");
+      onApplyRemoteConfig(refreshed);
+      setSyncNotice(
+        `同步成功：已上传配置与 ${report.pluginCount} 个插件数据（${(report.totalBytes / 1024).toFixed(1)} KB）`
+      );
+    } catch (err) {
+      setSyncNotice(String(err));
+    } finally {
+      setSyncBusy(null);
+    }
+  };
+
+  const handlePullSync = async () => {
+    if (protocol !== "webdav" || !davUrl.trim()) {
+      setSyncNotice("拉取恢复需要已配置的 WebDAV 远端地址");
+      return;
+    }
+    setSyncBusy("pull");
+    setSyncNotice(null);
+    try {
+      await onUpdateConfig({
+        ...config,
+        webdav: {
+          ...config.webdav,
+          enabled: true,
+          protocol,
+          url: davUrl.trim(),
+          username: davUser.trim(),
+          password: davPass,
+        },
+      });
+      const resp = await invoke<PullSyncResponse>("webdav_sync_pull");
+      onApplyRemoteConfig(resp.config);
+      setSyncNotice(
+        `拉取成功：已恢复软件配置及 ${resp.report.pluginCount} 个插件同步数据`
+      );
+    } catch (err) {
+      setSyncNotice(String(err));
+    } finally {
+      setSyncBusy(null);
+    }
+  };
+
+  const handleSaveMasterKey = async () => {
+    setCryptoNotice(null);
+    try {
+      const configured = await invoke<boolean>("set_sync_encryption_key", {
+        passphrase: masterKeyInput,
+      });
+      setMasterKeyInput("");
+      const status = await invoke<SyncEncryptionStatus>(
+        "get_sync_encryption_status"
+      );
+      setEncStatus(status);
+      setCryptoNotice(
+        configured ? "端到端加密主密钥已更新（仅存本机）" : "已清除本机加密主密钥"
+      );
+    } catch (err) {
+      setCryptoNotice(String(err));
+    }
+  };
+
+  const handleOpenDataDir = async () => {
+    try {
+      await invoke("open_data_dir");
+    } catch (err) {
+      console.error("[lukit] open_data_dir failed:", err);
+    }
+  };
+
+  const handleCopyConfig = async () => {
+    try {
+      await navigator.clipboard.writeText(configJsonText);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopied(false);
     }
   };
 
@@ -294,139 +513,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const buildNextWebDavConfig = () => ({
-    ...config.webdav,
-    enabled: Boolean(davUrl.trim()),
-    url: davUrl.trim(),
-    syncFolder: davFolder.trim().replace(/^\/+|\/+$/g, "") || "lukit",
-    username: davUser.trim(),
-    password: davPass,
-    remotePath: config.webdav?.remotePath || "lukit-sync.json",
-  });
-
-  const handleSaveWebDav = async () => {
-    const nextWebdav = buildNextWebDavConfig();
-    await onUpdateConfig({ ...config, webdav: nextWebdav });
-    setSyncNotice("WebDAV 配置已保存");
-  };
-
-  const handleTestWebDav = async () => {
-    setSyncBusy("test");
-    setSyncNotice(null);
-    try {
-      const nextWebdav = buildNextWebDavConfig();
-      await onUpdateConfig({ ...config, webdav: nextWebdav });
-      const msg = await invoke<string>("test_webdav_connection", {
-        webdav: nextWebdav,
-      });
-      setSyncNotice(msg);
-    } catch (err) {
-      setSyncNotice(String(err));
-    } finally {
-      setSyncBusy(null);
-    }
-  };
-
-  const handlePushSync = async () => {
-    setSyncBusy("push");
-    setSyncNotice(null);
-    try {
-      const nextWebdav = buildNextWebDavConfig();
-      await onUpdateConfig({ ...config, webdav: nextWebdav });
-      const report = await invoke<SyncReport>("webdav_sync_push");
-      const refreshed = await invoke<LukitConfig>("get_config");
-      onApplyRemoteConfig(refreshed);
-      setSyncNotice(
-        `上传成功：含 ${report.pluginCount} 个插件可同步配置（共 ${(report.totalBytes / 1024).toFixed(1)} KB）`
-      );
-    } catch (err) {
-      setSyncNotice(String(err));
-    } finally {
-      setSyncBusy(null);
-    }
-  };
-
-  const handlePullSync = async () => {
-    setSyncBusy("pull");
-    setSyncNotice(null);
-    try {
-      const nextWebdav = buildNextWebDavConfig();
-      await onUpdateConfig({ ...config, webdav: nextWebdav });
-      const resp = await invoke<PullSyncResponse>("webdav_sync_pull");
-      onApplyRemoteConfig(resp.config);
-      setSyncNotice(
-        `拉取恢复成功：已还原软件配置及 ${resp.report.pluginCount} 个插件配置`
-      );
-    } catch (err) {
-      setSyncNotice(String(err));
-    } finally {
-      setSyncBusy(null);
-    }
-  };
-
-  const handleMaxPluginQuotaChange = (kb: number) => {
-    onUpdateConfig({
-      ...config,
-      webdav: { ...buildNextWebDavConfig(), maxPluginSyncKb: kb },
-    });
-  };
-
-  const handleToggleEncrypt = async () => {
-    const nextEnabled = !config.webdav?.encryptEnabled;
-    if (nextEnabled && !encStatus?.configured && !masterKeyInput.trim()) {
-      setCryptoNotice("请先在下方设置加密密码，系统将自动完成所有隐私字段加解密");
-    } else {
-      setCryptoNotice(null);
-    }
-    await onUpdateConfig({
-      ...config,
-      webdav: { ...buildNextWebDavConfig(), encryptEnabled: nextEnabled },
-    });
-  };
-
-  const handleSaveMasterKey = async () => {
-    setCryptoNotice(null);
-    try {
-      const configured = await invoke<boolean>("set_sync_encryption_key", {
-        passphrase: masterKeyInput,
-      });
-      setMasterKeyInput("");
-      const status = await invoke<SyncEncryptionStatus>("get_sync_encryption_status");
-      setEncStatus(status);
-      if (configured && !config.webdav?.encryptEnabled) {
-        await onUpdateConfig({
-          ...config,
-          webdav: { ...buildNextWebDavConfig(), encryptEnabled: true },
-        });
-      }
-      setCryptoNotice(
-        configured
-          ? "加密密码已保存（仅存本机，绝不上传），同步时将自动加解密隐私字段"
-          : "已清除本地加密密码"
-      );
-    } catch (err) {
-      setCryptoNotice(String(err));
-    }
-  };
-
-  const handleCopyConfig = async () => {
-    try {
-      await navigator.clipboard.writeText(configJsonText);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
+  const syncEnabled = Boolean(config.webdav?.enabled);
 
   return (
-    <div className="settings-nav-layout">
-      <aside className="settings-sidebar" aria-label="设置导航">
-        <div className="nav-group">
-          <div className="nav-group-label">常规</div>
+    <div className="win-settings-layout">
+      {/* 左侧 3 列 Fluent NavigationView */}
+      <aside className="win-settings-sidebar" aria-label="设置导航">
+        <div className="win-nav-group">
           <button
             type="button"
-            className={`nav-item ${section === "appearance" ? "is-active" : ""}`}
+            className={`win-nav-item ${section === "appearance" ? "is-active" : ""}`}
             onClick={() => setSection("appearance")}
           >
             <Palette size={15} />
@@ -434,7 +530,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
           <button
             type="button"
-            className={`nav-item ${section === "behavior" ? "is-active" : ""}`}
+            className={`win-nav-item ${section === "behavior" ? "is-active" : ""}`}
             onClick={() => setSection("behavior")}
           >
             <SlidersHorizontal size={15} />
@@ -442,11 +538,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
 
-        <div className="nav-group">
-          <div className="nav-group-label">系统与数据</div>
+        <div className="win-nav-group">
+          <div className="win-nav-group-label">系统与数据</div>
           <button
             type="button"
-            className={`nav-item ${section === "sync" ? "is-active" : ""}`}
+            className={`win-nav-item ${section === "sync" ? "is-active" : ""}`}
             onClick={() => setSection("sync")}
           >
             <Cloud size={15} />
@@ -454,15 +550,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
           <button
             type="button"
-            className={`nav-item ${section === "config" ? "is-active" : ""}`}
+            className={`win-nav-item ${section === "config" ? "is-active" : ""}`}
             onClick={() => setSection("config")}
           >
-            <FileJson size={15} />
+            <FileCode2 size={15} />
             <span>本地配置</span>
           </button>
           <button
             type="button"
-            className={`nav-item ${section === "shortcuts" ? "is-active" : ""}`}
+            className={`win-nav-item ${section === "shortcuts" ? "is-active" : ""}`}
             onClick={() => setSection("shortcuts")}
           >
             <Keyboard size={15} />
@@ -471,453 +567,413 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </aside>
 
-      <section className="settings-content">
+      {/* 右侧 9 列 WinUI 3 内容区 */}
+      <section className="win-settings-content">
         {section === "appearance" && (
           <>
-            <div className="settings-pane-title">外观与材质</div>
+            <header className="win-pane-header">
+              <div className="win-pane-header-text">
+                <h2 className="win-pane-title">外观与材质</h2>
+                <p className="win-pane-subtitle">
+                  自定义色彩主题、窗口柔雾表面材质与失焦隐藏行为，变更实时生效
+                </p>
+              </div>
+            </header>
 
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">色彩模式</div>
-                  <div className="fluent-row-desc">
-                    深色柔雾与浅色冰霜两种 Fluent 2 配色
-                  </div>
-                </div>
-                <div className="segmented-group">
-                  <button
-                    type="button"
-                    className={`segmented-btn ${config.theme === "dark" ? "is-active" : ""}`}
-                    onClick={() => handleThemeChange("dark")}
-                  >
-                    <Moon size={12} />
-                    <span>深色</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`segmented-btn ${config.theme === "light" ? "is-active" : ""}`}
-                    onClick={() => handleThemeChange("light")}
-                  >
-                    <Sun size={12} />
-                    <span>浅色</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`segmented-btn ${config.theme === "system" ? "is-active" : ""}`}
-                    onClick={() => handleThemeChange("system")}
-                  >
-                    <Monitor size={12} />
-                    <span>跟随系统</span>
-                  </button>
-                </div>
+            <div className="win-section-block">
+              <div className="win-block-label">色彩模式</div>
+              <div className="win-theme-grid">
+                <ThemeThumbCard
+                  mode="dark"
+                  label="深色柔雾"
+                  active={config.theme === "dark"}
+                  onSelect={handleThemeChange}
+                />
+                <ThemeThumbCard
+                  mode="light"
+                  label="浅色冰霜"
+                  active={config.theme === "light"}
+                  onSelect={handleThemeChange}
+                />
+                <ThemeThumbCard
+                  mode="system"
+                  label="跟随系统"
+                  active={config.theme === "system"}
+                  onSelect={handleThemeChange}
+                />
               </div>
             </div>
 
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">窗口材质</div>
-                  <div className="fluent-row-desc">
-                    Mica 高不透明柔雾（默认）或 Acrylic 亚克力通透模糊
-                  </div>
-                </div>
-                <div className="segmented-group">
-                  <button
-                    type="button"
-                    className={`segmented-btn ${config.material === "mica" ? "is-active" : ""}`}
-                    onClick={() => handleMaterialChange("mica")}
-                  >
-                    Mica 柔雾
-                  </button>
-                  <button
-                    type="button"
-                    className={`segmented-btn ${config.material === "acrylic" ? "is-active" : ""}`}
-                    onClick={() => handleMaterialChange("acrylic")}
-                  >
-                    Acrylic 亚克力
-                  </button>
-                </div>
-              </div>
-            </div>
+            <SettingsCard
+              icon={<Layers size={16} />}
+              title="窗口表面材质"
+              description="默认使用高不透明 Mica 柔雾，彻底避免底层窗口文字透出干扰"
+              action={
+                <SegmentedControl<MaterialMode>
+                  value={config.material || "mica"}
+                  onChange={handleMaterialChange}
+                  options={[
+                    { value: "mica", label: "Mica 柔雾" },
+                    { value: "acrylic", label: "Acrylic" },
+                  ]}
+                />
+              }
+            />
+
+            <SettingsCard
+              icon={<EyeOff size={16} />}
+              title="失焦时自动隐藏窗口"
+              description="切换到其他桌面应用时自动收起 Lukit 悬浮主窗"
+              action={
+                <WinToggleSwitch
+                  checked={config.window.hideOnBlur}
+                  onChange={handleHideOnBlurChange}
+                  ariaLabel="失焦时自动隐藏窗口"
+                />
+              }
+            />
           </>
         )}
 
         {section === "behavior" && (
           <>
-            <div className="settings-pane-title">启动与检索</div>
-
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">常用条目显示上限</div>
-                  <div className="fluent-row-desc">
-                    控制空输入状态下展示的快捷条目数量，调整后立即生效
-                  </div>
-                </div>
-                <div className="segmented-group">
-                  {[5, 7, 14].map((num) => (
-                    <button
-                      key={num}
-                      type="button"
-                      className={`segmented-btn ${
-                        config.maxRecentItems === num ? "is-active" : ""
-                      }`}
-                      onClick={() => handleMaxRecentChange(num)}
-                    >
-                      {num}
-                    </button>
-                  ))}
-                </div>
+            <header className="win-pane-header">
+              <div className="win-pane-header-text">
+                <h2 className="win-pane-title">启动与检索</h2>
+                <p className="win-pane-subtitle">
+                  控制最近打开磁贴数量、中文拼音检索、插件正则直达与本地应用索引
+                </p>
               </div>
-            </div>
+            </header>
 
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">页面状态保留时长</div>
-                  <div className="fluent-row-desc">
-                    打开插件或设置后隐藏窗口，在此时间内重新唤起仍保持原页面，超时后回到默认搜索框
-                  </div>
-                </div>
-                <div className="segmented-group">
-                  {RETENTION_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.seconds}
-                      type="button"
-                      className={`segmented-btn ${
-                        (config.window?.viewRetentionSeconds ?? 180) === opt.seconds
-                          ? "is-active"
-                          : ""
-                      }`}
-                      onClick={() => handleRetentionChange(opt.seconds)}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">拼音与首字母模糊匹配</div>
-                  <div className="fluent-row-desc">
-                    支持中文全拼与拼音首字母快速检索本地应用与插件
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={config.search.pinyin}
-                  className={`fluent-switch ${config.search.pinyin ? "is-on" : ""}`}
-                  onClick={handleTogglePinyin}
+            <SettingsCard
+              icon={<History size={16} />}
+              title="最近打开显示上限"
+              description="空输入状态下 7 列正方形瓷贴展示的最近使用项数量"
+              action={
+                <SegmentedControl<number>
+                  value={
+                    [5, 8, 10].includes(config.maxRecentItems)
+                      ? config.maxRecentItems
+                      : 5
+                  }
+                  onChange={handleMaxRecentChange}
+                  options={[
+                    { value: 5, label: "5 项" },
+                    { value: 8, label: "8 项" },
+                    { value: 10, label: "10 项" },
+                  ]}
                 />
-              </div>
-            </div>
+              }
+            />
 
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">失焦自动隐藏</div>
-                  <div className="fluent-row-desc">
-                    点击窗口外部区域时自动隐藏启动器
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={config.window.hideOnBlur}
-                  className={`fluent-switch ${
-                    config.window.hideOnBlur ? "is-on" : ""
-                  }`}
-                  onClick={handleToggleHideOnBlur}
+            <SettingsCard
+              icon={<Languages size={16} />}
+              title="中文全拼与首字母检索"
+              description="使用 nucleo-matcher 索引，应用始终优先于插件"
+              action={
+                <WinToggleSwitch
+                  checked={config.search.pinyin}
+                  onChange={handlePinyinChange}
+                  ariaLabel="中文全拼与首字母检索"
                 />
-              </div>
-            </div>
+              }
+            />
 
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">本地应用索引</div>
-                  <div className="fluent-row-desc">
-                    当前已索引 {appCount} 个本地应用（含 Microsoft Store 应用）
-                  </div>
-                </div>
+            <SettingsCard
+              icon={<Sparkles size={16} />}
+              title="插件正则自动识别"
+              description="粘贴 JSON、色值或输入算式时自动置顶匹配插件"
+              action={
+                <WinToggleSwitch
+                  checked={config.search.regexMatch ?? true}
+                  onChange={handleRegexMatchChange}
+                  ariaLabel="插件正则自动识别"
+                />
+              }
+            />
+
+            <SettingsCard
+              icon={<HardDrive size={16} />}
+              title="本地应用与 UWP 索引"
+              description={`当前已索引 ${appCount} 个应用（含系统工具与 Microsoft Store 应用）`}
+              action={
                 <button
                   type="button"
-                  className="fluent-btn primary"
-                  onClick={handleRescan}
+                  className="win-btn-secondary"
                   disabled={rescanning}
+                  onClick={handleRescan}
                 >
-                  <RefreshCw size={13} className={rescanning ? "spin" : ""} />
+                  <RefreshCw
+                    size={13}
+                    className={rescanning ? "is-spinning" : ""}
+                  />
                   <span>{rescanning ? "扫描中..." : "重新扫描"}</span>
                 </button>
-              </div>
-            </div>
+              }
+            />
           </>
         )}
 
         {section === "sync" && (
           <>
-            <div className="settings-pane-title">云同步与加密</div>
+            <header className="win-pane-header">
+              <div className="win-pane-header-text">
+                <h2 className="win-pane-title">云同步与加密</h2>
+                <p className="win-pane-subtitle">
+                  跨设备加密同步本地配置与插件清单，主密钥仅保留在本机
+                </p>
+              </div>
+              <span className="win-security-badge">
+                <ShieldCheck size={13} />
+                <span>AES-256-GCM</span>
+              </span>
+            </header>
 
-            <div className="fluent-card">
-              <div className="fluent-row" style={{ marginBottom: 10 }}>
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">WebDAV 配置同步</div>
-                  <div className="fluent-row-desc">
-                    同步文件自动存放在专用目录（{davFolder.trim() || "lukit"}/lukit-sync.json），云同步连接配置与加密密码仅存本机、绝不上传 · 上次同步：{formatTimestamp(config.webdav?.lastSyncAt ?? null)}
-                  </div>
-                </div>
+            <SettingsCard
+              icon={<Cloud size={16} />}
+              title="启用端到端加密同步"
+              description={formatTimestamp(config.webdav?.lastSyncAt ?? null)}
+              action={
+                <WinToggleSwitch
+                  checked={syncEnabled}
+                  onChange={handleToggleSyncEnabled}
+                  ariaLabel="启用端到端加密同步"
+                />
+              }
+            />
+
+            <div
+              className={`win-sync-panel ${syncEnabled ? "" : "is-dimmed"}`}
+              aria-disabled={!syncEnabled}
+            >
+              <div className="win-sync-row">
+                <span className="win-sync-label">同步后端协议</span>
+                <SegmentedControl<SyncProtocol>
+                  value={protocol}
+                  onChange={handleProtocolChange}
+                  options={[
+                    { value: "webdav", label: "WebDAV" },
+                    { value: "git", label: "Git 仓库" },
+                    { value: "s3", label: "S3 对象存储" },
+                  ]}
+                />
               </div>
 
-              <div className="sync-form-grid">
-                <label className="sync-field">
-                  <span>WebDAV 服务器地址</span>
-                  <input
-                    type="text"
-                    className="fluent-input"
-                    placeholder="https://dav.jianguoyun.com/dav/"
-                    value={davUrl}
-                    onChange={(e) => setDavUrl(e.target.value)}
-                    onBlur={handleSaveWebDav}
-                  />
-                </label>
-                <label className="sync-field">
-                  <span>专用同步文件夹</span>
-                  <input
-                    type="text"
-                    className="fluent-input"
-                    placeholder="lukit"
-                    value={davFolder}
-                    onChange={(e) => setDavFolder(e.target.value)}
-                    onBlur={handleSaveWebDav}
-                  />
-                </label>
-                <label className="sync-field">
-                  <span>用户名</span>
-                  <input
-                    type="text"
-                    className="fluent-input"
-                    placeholder="account@example.com"
-                    value={davUser}
-                    onChange={(e) => setDavUser(e.target.value)}
-                    onBlur={handleSaveWebDav}
-                  />
-                </label>
-                <label className="sync-field">
-                  <span>应用专用密码</span>
-                  <input
-                    type="password"
-                    className="fluent-input"
-                    placeholder="输入 WebDAV 密码（仅存本机）"
-                    value={davPass}
-                    onChange={(e) => setDavPass(e.target.value)}
-                    onBlur={handleSaveWebDav}
-                  />
-                </label>
-              </div>
-
-              <div className="sync-actions-row">
+              <div className="win-sync-url-row">
+                <input
+                  type="text"
+                  className="win-mono-input"
+                  value={davUrl}
+                  onChange={(e) => setDavUrl(e.target.value)}
+                  placeholder={PROTOCOL_PLACEHOLDERS[protocol]}
+                  spellCheck={false}
+                />
                 <button
                   type="button"
-                  className="fluent-btn"
-                  onClick={handleTestWebDav}
+                  className="win-btn-primary"
                   disabled={syncBusy !== null}
-                >
-                  <span>{syncBusy === "test" ? "测试中..." : "测试连接"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="fluent-btn primary"
-                  onClick={handlePushSync}
-                  disabled={syncBusy !== null}
+                  onClick={handleSyncNow}
                 >
                   <CloudUpload size={13} />
-                  <span>{syncBusy === "push" ? "上传中..." : "上传同步"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="fluent-btn"
-                  onClick={handlePullSync}
-                  disabled={syncBusy !== null}
-                >
-                  <CloudDownload size={13} />
-                  <span>{syncBusy === "pull" ? "拉取中..." : "拉取恢复"}</span>
+                  <span>{syncBusy === "push" ? "同步中..." : "立即同步"}</span>
                 </button>
               </div>
 
-              {syncNotice && <div className="sync-notice">{syncNotice}</div>}
-            </div>
-
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">单插件同步配置上限</div>
-                  <div className="fluent-row-desc">
-                    插件调用 sync.write 写入可同步配置时的最大数据量（超出将拒绝写入；仅本地数据请走 fs.write）
-                  </div>
+              <div className="win-sync-footer">
+                <div className="win-sync-scope">
+                  <span className="win-sync-scope-label">同步范围</span>
+                  <kbd className="win-kbd-pill">config.json</kbd>
+                  <kbd className="win-kbd-pill">stores.json</kbd>
+                  <kbd className="win-kbd-pill">community-plugins.json</kbd>
                 </div>
-                <div className="segmented-group">
-                  {[32, 64, 128, 256].map((kb) => (
+                <button
+                  type="button"
+                  className="win-link-btn"
+                  onClick={() => setShowAdvancedSync((v) => !v)}
+                >
+                  {showAdvancedSync ? "收起凭据与密钥" : "凭据 / 拉取 / 主密钥"}
+                </button>
+              </div>
+
+              {showAdvancedSync && (
+                <div className="win-sync-advanced">
+                  <div className="win-sync-cred-grid">
+                    <input
+                      type="text"
+                      className="win-mono-input"
+                      value={davUser}
+                      onChange={(e) => setDavUser(e.target.value)}
+                      placeholder="账号 / Access Key"
+                      spellCheck={false}
+                    />
+                    <input
+                      type="password"
+                      className="win-mono-input"
+                      value={davPass}
+                      onChange={(e) => setDavPass(e.target.value)}
+                      placeholder="应用密码 / Secret Key"
+                    />
                     <button
-                      key={kb}
                       type="button"
-                      className={`segmented-btn ${
-                        (config.webdav?.maxPluginSyncKb ?? 64) === kb ? "is-active" : ""
-                      }`}
-                      onClick={() => handleMaxPluginQuotaChange(kb)}
+                      className="win-btn-secondary"
+                      disabled={syncBusy !== null}
+                      onClick={handlePullSync}
                     >
-                      {kb} KB
+                      <CloudDownload size={13} />
+                      <span>{syncBusy === "pull" ? "拉取中..." : "拉取恢复"}</span>
                     </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="fluent-card">
-              <div className="fluent-row" style={{ marginBottom: 10 }}>
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">
-                    隐私信息自动加密（AES-256-GCM）
                   </div>
-                  <div className="fluent-row-desc">
-                    开启并设置密码后，同步内容中的隐私字段（密码、Token 等）将由系统自动加密上传、拉取时自动解密，密码仅存本机、多设备保持一致即可
+
+                  <div className="win-sync-key-row">
+                    <Lock size={13} className="win-muted-icon" />
+                    <input
+                      type="password"
+                      className="win-mono-input"
+                      value={masterKeyInput}
+                      onChange={(e) => setMasterKeyInput(e.target.value)}
+                      placeholder={
+                        encStatus?.configured
+                          ? "已配置本机主密钥（输入新密码可更新）"
+                          : "设置端到端加密主密钥（仅存本机）"
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="win-btn-secondary"
+                      onClick={handleSaveMasterKey}
+                    >
+                      保存密钥
+                    </button>
                   </div>
+                  {cryptoNotice && (
+                    <div className="win-inline-notice">{cryptoNotice}</div>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={Boolean(config.webdav?.encryptEnabled)}
-                  className={`fluent-switch ${config.webdav?.encryptEnabled ? "is-on" : ""}`}
-                  onClick={handleToggleEncrypt}
-                />
-              </div>
+              )}
 
-              <div className="sync-key-row" style={{ marginBottom: 0 }}>
-                <input
-                  type="password"
-                  className="fluent-input"
-                  placeholder={
-                    encStatus?.configured
-                      ? "已设置加密密码（输入新密码可更换，留空保存可清除）"
-                      : "设置同步加密密码（至少 4 位，仅存本机）"
-                  }
-                  value={masterKeyInput}
-                  onChange={(e) => setMasterKeyInput(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="fluent-btn primary"
-                  onClick={handleSaveMasterKey}
-                >
-                  <Lock size={12} />
-                  <span>保存密码</span>
-                </button>
-                <span className={`enc-badge ${encStatus?.configured && config.webdav?.encryptEnabled ? "is-ready" : ""}`}>
-                  <ShieldCheck size={12} />
-                  <span>
-                    {encStatus?.configured && config.webdav?.encryptEnabled
-                      ? "自动加密中"
-                      : encStatus?.configured
-                      ? "已设密码"
-                      : "未配置"}
-                  </span>
-                </span>
-              </div>
-
-              {cryptoNotice && <div className="sync-notice">{cryptoNotice}</div>}
+              {syncNotice && (
+                <div className="win-inline-notice">{syncNotice}</div>
+              )}
             </div>
           </>
         )}
 
         {section === "config" && (
           <>
-            <div className="settings-pane-title">本地配置</div>
+            <header className="win-pane-header">
+              <div className="win-pane-header-text">
+                <h2 className="win-pane-title">本地配置</h2>
+                <p className="win-pane-subtitle">
+                  所有设置实时持久化为明文 JSON 文件，便于 Git 版本管理与手动微调
+                </p>
+              </div>
+              <button
+                type="button"
+                className="win-btn-secondary"
+                onClick={handleOpenDataDir}
+              >
+                <FolderOpen size={13} />
+                <span>打开目录</span>
+              </button>
+            </header>
 
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">配置文件实时预览</div>
-                  <div className="fluent-row-desc">
-                    {dataRoot}/config.json
-                  </div>
-                </div>
+            <div className="win-code-card">
+              <div className="win-code-card-head">
+                <span className="win-code-path" title={dataRoot}>
+                  ~/.lukit/config.json
+                </span>
                 <button
                   type="button"
-                  className="fluent-btn"
+                  className="win-btn-primary"
                   onClick={handleCopyConfig}
                 >
                   {copied ? <Check size={13} /> : <Copy size={13} />}
-                  <span>{copied ? "已复制" : "复制配置"}</span>
+                  <span>{copied ? "已复制" : "复制 JSON"}</span>
                 </button>
               </div>
-              <pre className="config-preview">{configJsonText}</pre>
-            </div>
-
-            <div className="fluent-card">
-              <div className="fluent-row-info">
-                <div className="fluent-row-title">默认插件商店源</div>
-                <div className="mono-url" style={{ marginTop: 4 }}>
-                  {DEFAULT_STORE_URL}
-                </div>
-              </div>
+              <pre className="win-code-preview">{configJsonText}</pre>
             </div>
           </>
         )}
 
         {section === "shortcuts" && (
           <>
-            <div className="settings-pane-title">快捷键</div>
+            <header className="win-pane-header">
+              <div className="win-pane-header-text">
+                <h2 className="win-pane-title">快捷键</h2>
+                <p className="win-pane-subtitle">
+                  全局唤起热键与纯键盘导航操作，点击唤起键帽可重新录制
+                </p>
+              </div>
+              {config.shortcut !== "Alt+Space" && (
+                <button
+                  type="button"
+                  className="win-btn-secondary"
+                  onClick={handleResetHotkey}
+                >
+                  <RotateCcw size={13} />
+                  <span>恢复默认</span>
+                </button>
+              )}
+            </header>
 
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">全局唤起 / 隐藏</div>
-                  <div className="fluent-row-desc">
-                    点击右侧按键框后直接按下新的组合键即可即时更换（Esc 取消录制）
-                  </div>
-                </div>
-                <div className="hotkey-control-group">
-                  <button
-                    type="button"
-                    className={`hotkey-recorder-btn ${recordingHotkey ? "is-recording" : ""}`}
-                    onClick={() => {
-                      setHotkeyFeedback(null);
-                      setRecordingHotkey((prev) => !prev);
-                    }}
-                  >
-                    {recordingHotkey
-                      ? "请按下组合键..."
-                      : config.shortcut || "Alt+Space"}
-                  </button>
-                  {config.shortcut !== "Alt+Space" && (
-                    <button
-                      type="button"
-                      className="fluent-btn"
-                      title="恢复默认 Alt+Space"
-                      onClick={handleResetHotkey}
-                    >
-                      <RotateCcw size={12} />
-                    </button>
+            <SettingsCard
+              icon={<Keyboard size={16} />}
+              title="唤起 / 隐藏主搜索框"
+              description={
+                recordingHotkey
+                  ? "请按下新的组合键（如 Ctrl+Space），按 Esc 取消"
+                  : hotkeyFeedback || "点击右侧键帽可自定义全局唤起快捷键"
+              }
+              action={
+                <button
+                  type="button"
+                  className={`win-kbd-trigger ${recordingHotkey ? "is-recording" : ""}`}
+                  onClick={() => {
+                    setHotkeyFeedback(null);
+                    setRecordingHotkey((v) => !v);
+                  }}
+                >
+                  {recordingHotkey ? (
+                    <kbd className="win-kbd is-accent">等待按键...</kbd>
+                  ) : (
+                    shortcutKeys.map((k) => (
+                      <kbd key={k} className="win-kbd">
+                        {k}
+                      </kbd>
+                    ))
                   )}
-                </div>
-              </div>
-              {hotkeyFeedback && <div className="sync-notice">{hotkeyFeedback}</div>}
-            </div>
+                </button>
+              }
+            />
 
-            <div className="fluent-card">
-              <div className="fluent-row">
-                <div className="fluent-row-info">
-                  <div className="fluent-row-title">退出插件 / 清空输入 / 隐藏</div>
-                  <div className="fluent-row-desc">
-                    插件模式下输入框为空时按 Backspace 亦可快速退出插件
-                  </div>
+            <SettingsCard
+              icon={<RotateCcw size={16} />}
+              title="退出当前停靠插件"
+              description="在设置、插件商店或停靠插件内按 Esc，或空输入按 Backspace 返回"
+              action={
+                <div className="win-kbd-group">
+                  <kbd className="win-kbd">Esc</kbd>
+                  <kbd className="win-kbd">Backspace</kbd>
                 </div>
-                <span className="kbd-chip">Esc / Backspace</span>
-              </div>
-            </div>
+              }
+            />
+
+            <SettingsCard
+              icon={<SlidersHorizontal size={16} />}
+              title="7 列正方形网格导航"
+              description="使用方向键在应用与插件磁贴间快速移动，按回车直接启动"
+              action={
+                <div className="win-kbd-group">
+                  <kbd className="win-kbd">↑</kbd>
+                  <kbd className="win-kbd">↓</kbd>
+                  <kbd className="win-kbd">←</kbd>
+                  <kbd className="win-kbd">→</kbd>
+                  <kbd className="win-kbd">Enter</kbd>
+                </div>
+              }
+            />
           </>
         )}
       </section>

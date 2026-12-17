@@ -35,6 +35,10 @@ fn default_view_retention_seconds() -> u64 {
     180
 }
 
+fn default_sync_protocol() -> String {
+    "webdav".to_string()
+}
+
 fn default_webdav_sync_folder() -> String {
     "lukit".to_string()
 }
@@ -78,6 +82,8 @@ pub struct SearchConfig {
     pub frecency: bool,
     #[serde(default = "default_true")]
     pub apps_first: bool,
+    #[serde(default = "default_true")]
+    pub regex_match: bool,
 }
 
 impl Default for SearchConfig {
@@ -86,6 +92,7 @@ impl Default for SearchConfig {
             pinyin: true,
             frecency: true,
             apps_first: true,
+            regex_match: true,
         }
     }
 }
@@ -95,6 +102,8 @@ impl Default for SearchConfig {
 pub struct WebDavConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_sync_protocol")]
+    pub protocol: String,
     #[serde(default)]
     pub url: String,
     #[serde(default)]
@@ -119,6 +128,7 @@ impl Default for WebDavConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            protocol: default_sync_protocol(),
             url: String::new(),
             username: String::new(),
             password: String::new(),

@@ -21,6 +21,7 @@ pub struct SearchOptions {
     pub pinyin: bool,
     pub frecency: bool,
     pub apps_first: bool,
+    pub regex_match: bool,
 }
 
 impl Default for SearchOptions {
@@ -29,6 +30,7 @@ impl Default for SearchOptions {
             pinyin: true,
             frecency: true,
             apps_first: true,
+            regex_match: true,
         }
     }
 }
@@ -327,7 +329,7 @@ impl SearchEngine {
             let mut matched_by_regex = false;
 
             // 1. 插件正则规则匹配（如 JSON 字符串、四则运算表达式等）
-            if idx.compiled_regexes.iter().any(|re| re.is_match(trimmed)) {
+            if opts.regex_match && idx.compiled_regexes.iter().any(|re| re.is_match(trimmed)) {
                 matched_by_regex = true;
                 best_score = 1200;
             }

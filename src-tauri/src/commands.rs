@@ -162,6 +162,7 @@ pub fn search_items(
             pinyin: cfg.search.pinyin,
             frecency: cfg.search.frecency,
             apps_first: cfg.search.apps_first,
+            regex_match: cfg.search.regex_match,
         }
     };
     let mut engine = state
@@ -859,4 +860,29 @@ pub fn delete_plugin_secret_from_host(
     state: State<'_, AppState>,
 ) -> LukitResult<bool> {
     secrets::delete_plugin_secret(&state.paths, &plugin_id, &key)
+}
+
+#[tauri::command]
+pub fn open_data_dir(state: State<'_, AppState>) -> LukitResult<()> {
+    let dir = &state.paths.root;
+    std::fs::create_dir_all(dir)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(dir)
+            .spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()?;
+    }
+    Ok(())
 }
