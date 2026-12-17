@@ -82,6 +82,30 @@ const PERMISSION_DESCRIPTIONS: Record<
     title: "写入剪贴板",
     desc: "将处理结果或文本一键复制到系统剪贴板",
   },
+  "clipboard.readImage": {
+    title: "读取剪贴板图片",
+    desc: "获取当前系统剪贴板中的 PNG 图片数据",
+  },
+  "clipboard.writeImage": {
+    title: "写入剪贴板图片",
+    desc: "将生成的二维码或处理后的图片复制到系统剪贴板",
+  },
+  "dialog.openFile": {
+    title: "打开文件对话框",
+    desc: "弹出系统文件选择器并读取用户显式选中的文件",
+  },
+  "dialog.saveFile": {
+    title: "保存文件对话框",
+    desc: "弹出系统保存对话框并将数据安全写入用户选定路径",
+  },
+  "shell.openExternal": {
+    title: "打开外部链接",
+    desc: "使用默认浏览器或应用打开 http/https/mailto 链接",
+  },
+  "shell.revealInExplorer": {
+    title: "定位本地文件",
+    desc: "在系统文件管理器中打开并高亮指定文件",
+  },
   "fs.read": {
     title: "读取私有数据",
     desc: "读取该插件沙箱目录内的本地 data.json 配置",
@@ -722,10 +746,17 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                 ) : (
                   <ul className="store-perm-list">
                     {selectedPlugin.permissions.map((perm) => {
-                      const info = PERMISSION_DESCRIPTIONS[perm] || {
-                        title: perm,
-                        desc: "自定义插件声明权限",
-                      };
+                      const info =
+                        PERMISSION_DESCRIPTIONS[perm] ||
+                        (perm.startsWith("http.fetch:")
+                          ? {
+                              title: `网络请求 (${perm.slice("http.fetch:".length)})`,
+                              desc: "通过宿主代理向该白名单域名发起 HTTP/HTTPS 请求",
+                            }
+                          : {
+                              title: perm,
+                              desc: "自定义插件声明权限",
+                            });
                       return (
                         <li key={perm} className="store-perm-item">
                           <ShieldCheck size={13} className="store-perm-icon" />

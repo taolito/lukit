@@ -17,7 +17,7 @@ use crate::config::{
 };
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
-use crate::plugin::gateway::dispatch_plugin_action;
+use crate::plugin::gateway::dispatch_plugin_action_async;
 use crate::plugin::manifest::{
     build_indexed_plugins, list_installed_summaries, scan_installed_manifests, validate_plugin_id,
     InstalledPluginSummary, PluginManifest,
@@ -311,13 +311,14 @@ pub async fn execute_item(
 }
 
 #[tauri::command]
-pub fn plugin_invoke(
+pub async fn plugin_invoke(
     plugin_id: String,
     action: String,
     payload: Value,
     state: State<'_, AppState>,
 ) -> LukitResult<Value> {
-    dispatch_plugin_action(&state.paths, &plugin_id, &action, payload)
+    let paths = state.paths.clone();
+    dispatch_plugin_action_async(&paths, &plugin_id, &action, payload).await
 }
 
 #[tauri::command]
