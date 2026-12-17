@@ -139,7 +139,7 @@ mod tests {
         ] {
             let ok_resp = handle_plugin_request(&paths, &uri);
             assert_eq!(ok_resp.status(), StatusCode::OK, "failed for {uri}");
-            assert!(String::from_utf8_lossy(ok_resp.body()).contains("JSON 格式化工具"));
+            assert!(String::from_utf8_lossy(ok_resp.body()).contains("JSON 格式化"));
         }
 
         let escape_resp = handle_plugin_request(

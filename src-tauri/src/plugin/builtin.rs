@@ -5,12 +5,13 @@ use crate::error::LukitResult;
 use crate::paths::LukitPaths;
 
 pub const BUILTIN_JSON_FORMATTER_ID: &str = "json-formatter";
+const BUILTIN_VERSION: &str = "1.1.0";
 
 const MANIFEST_JSON: &str = r#"{
   "id": "json-formatter",
-  "name": "JSON 格式化工具",
-  "version": "1.0.0",
-  "description": "内置示例插件：格式化、压缩、校验 JSON，并演示 Lukit 权限网关",
+  "name": "JSON 格式化",
+  "version": "1.1.0",
+  "description": "格式化、压缩、校验 JSON，支持顶部输入框实时透传",
   "author": "Lukit",
   "entry": "index.html",
   "styles": "styles.css",
@@ -23,7 +24,7 @@ const MANIFEST_JSON: &str = r#"{
   "features": [
     {
       "code": "format",
-      "explain": "JSON 格式化与校验",
+      "explain": "JSON 格式化",
       "cmds": ["json", "format", "格式化", "压缩", "校验"]
     }
   ]
@@ -40,7 +41,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>JSON 格式化工具</title>
+    <title>JSON 格式化</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -58,7 +59,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
             <option value="4">4 空格</option>
           </select>
           <button id="btn-test-deny" class="jf-btn warn" title="验证未声明的 shell.exec 权限会被 Rust 网关拦截">
-            测试越权拦截
+            权限测试
           </button>
         </div>
       </div>
@@ -67,17 +68,47 @@ const INDEX_HTML: &str = r#"<!doctype html>
         id="json-input"
         class="jf-editor"
         spellcheck="false"
-        placeholder='在此粘贴或输入 JSON，例如：{"name":"Lukit","fast":true}'
+        placeholder='在此粘贴或通过顶部输入框输入 JSON，例如：{"name":"Lukit","fast":true}'
       ></textarea>
 
-      <div id="jf-status" class="jf-status">就绪 · 运行于 plugin://json-formatter/ 沙箱协议</div>
+      <div id="jf-status" class="jf-status">就绪 · 运行于 plugin://json-formatter/ 沙箱</div>
     </div>
     <script src="main.js"></script>
   </body>
 </html>
 "#;
 
-const STYLES_CSS: &str = r#"* {
+const STYLES_CSS: &str = r#":root {
+  --jf-text: rgba(255, 255, 255, 0.92);
+  --jf-muted: rgba(255, 255, 255, 0.56);
+  --jf-card: rgba(255, 255, 255, 0.045);
+  --jf-card-hover: rgba(255, 255, 255, 0.085);
+  --jf-stroke: rgba(255, 255, 255, 0.09);
+  --jf-editor-bg: rgba(0, 0, 0, 0.24);
+  --jf-accent: #68c6f8;
+  --jf-accent-soft: rgba(104, 198, 248, 0.14);
+  --jf-accent-border: rgba(104, 198, 248, 0.34);
+  --jf-ok: #78e09e;
+  --jf-err: #f87171;
+  --jf-warn: #f5b971;
+}
+
+:root[data-theme="light"] {
+  --jf-text: rgba(24, 25, 28, 0.92);
+  --jf-muted: rgba(24, 25, 28, 0.56);
+  --jf-card: rgba(255, 255, 255, 0.78);
+  --jf-card-hover: rgba(255, 255, 255, 0.96);
+  --jf-stroke: rgba(0, 0, 0, 0.09);
+  --jf-editor-bg: rgba(255, 255, 255, 0.84);
+  --jf-accent: #0b66c3;
+  --jf-accent-soft: rgba(11, 102, 195, 0.1);
+  --jf-accent-border: rgba(11, 102, 195, 0.3);
+  --jf-ok: #15803d;
+  --jf-err: #dc2626;
+  --jf-warn: #b45309;
+}
+
+* {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
@@ -88,16 +119,16 @@ body {
   width: 100%;
   height: 100%;
   background: transparent;
-  color: rgba(245, 247, 252, 0.94);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
-    "PingFang SC", sans-serif;
+  color: var(--jf-text);
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
+    -apple-system, BlinkMacSystemFont, sans-serif;
 }
 
 .jf-root {
   display: flex;
   flex-direction: column;
   height: 100%;
-  padding: 12px 14px;
+  padding: 12px 16px 14px;
   gap: 10px;
 }
 
@@ -117,75 +148,108 @@ body {
 
 .jf-btn,
 .jf-select {
-  padding: 5px 11px;
-  border-radius: 9999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
-  color: inherit;
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--jf-stroke);
+  background: var(--jf-card);
+  color: var(--jf-text);
   font-size: 12px;
   cursor: pointer;
   outline: none;
+  transition: background 0.14s ease, border-color 0.14s ease;
 }
 
-.jf-btn:hover {
-  background: rgba(168, 199, 250, 0.18);
-  border-color: rgba(168, 199, 250, 0.36);
+.jf-btn:hover,
+.jf-select:hover {
+  background: var(--jf-card-hover);
 }
 
 .jf-btn.primary {
-  background: rgba(168, 199, 250, 0.22);
-  border-color: rgba(168, 199, 250, 0.45);
-  color: #a8c7fa;
+  background: var(--jf-accent-soft);
+  border-color: var(--jf-accent-border);
+  color: var(--jf-accent);
   font-weight: 600;
 }
 
 .jf-btn.warn {
-  border-color: rgba(245, 185, 113, 0.35);
-  color: #f5b971;
+  color: var(--jf-warn);
 }
 
 .jf-editor {
   flex: 1;
   width: 100%;
   resize: none;
-  padding: 12px;
-  border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(12, 14, 20, 0.45);
-  color: rgba(245, 247, 252, 0.95);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 13px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--jf-stroke);
+  background: var(--jf-editor-bg);
+  color: var(--jf-text);
+  font-family: "Cascadia Code", Consolas, ui-monospace, SFMono-Regular, monospace;
+  font-size: 12.5px;
   line-height: 1.55;
   outline: none;
 }
 
 .jf-editor:focus {
-  border-color: rgba(168, 199, 250, 0.45);
+  border-color: var(--jf-accent-border);
 }
 
 .jf-status {
-  font-size: 12px;
-  color: rgba(210, 216, 228, 0.72);
-  padding: 2px 4px;
+  font-size: 11.5px;
+  color: var(--jf-muted);
+  padding: 0 2px;
 }
 
 .jf-status.error {
-  color: #f87171;
+  color: var(--jf-err);
 }
 
 .jf-status.ok {
-  color: #86efac;
+  color: var(--jf-ok);
 }
 "#;
 
 const MAIN_JS: &str = r#"(function () {
-  // 轻量级 Lukit Plugin SDK（通过 postMessage 经由宿主转发至 Rust 权限网关）
   let reqSeq = 0;
   const pending = new Map();
 
+  const editor = document.getElementById("json-input");
+  const statusEl = document.getElementById("jf-status");
+  const indentSelect = document.getElementById("indent-select");
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text;
+    statusEl.className = "jf-status" + (kind ? " " + kind : "");
+  }
+
   window.addEventListener("message", (event) => {
     const msg = event.data;
-    if (!msg || msg.type !== "lukit:response") return;
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "lukit:theme") {
+      document.documentElement.setAttribute("data-theme", msg.theme === "light" ? "light" : "dark");
+      return;
+    }
+
+    if (msg.type === "lukit:input") {
+      const incoming = typeof msg.value === "string" ? msg.value : "";
+      editor.value = incoming;
+      if (!incoming.trim()) {
+        setStatus("就绪 · 等待输入或粘贴 JSON", "");
+        return;
+      }
+      try {
+        const parsed = JSON.parse(incoming);
+        const indent = Number(indentSelect.value) || 2;
+        editor.value = JSON.stringify(parsed, null, indent);
+        setStatus(`已从顶部输入框实时格式化（${indent} 空格）`, "ok");
+      } catch (err) {
+        setStatus(`实时输入中 · 尚未构成有效 JSON：${err.message}`, "");
+      }
+      return;
+    }
+
+    if (msg.type !== "lukit:response") return;
     const handler = pending.get(msg.reqId);
     if (!handler) return;
     pending.delete(msg.reqId);
@@ -201,7 +265,6 @@ const MAIN_JS: &str = r#"(function () {
     });
   }
 
-  // Esc 透传给宿主返回搜索框
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -209,16 +272,6 @@ const MAIN_JS: &str = r#"(function () {
     }
   });
 
-  const editor = document.getElementById("json-input");
-  const statusEl = document.getElementById("jf-status");
-  const indentSelect = document.getElementById("indent-select");
-
-  function setStatus(text, kind) {
-    statusEl.textContent = text;
-    statusEl.className = "jf-status" + (kind ? " " + kind : "");
-  }
-
-  // 启动时读取插件私有 data.json（校验 fs.read 权限）
   callGateway("fs.read", {})
     .then((data) => {
       if (data && (data.indent === 2 || data.indent === 4)) {
@@ -285,11 +338,19 @@ const MAIN_JS: &str = r#"(function () {
 })();
 "#;
 
-/// 确保内置示例插件 `json-formatter` 落盘到 `~/.lukit/plugins/json-formatter/`
+/// 确保内置示例插件 `json-formatter` 落盘到 `~/.lukit/plugins/json-formatter/`（并在版本升级时自动刷新资源）
 pub fn ensure_builtin_plugins(paths: &LukitPaths) -> LukitResult<()> {
     let dir = paths.plugin_dir(BUILTIN_JSON_FORMATTER_ID);
     let manifest_path = dir.join("manifest.json");
-    if manifest_path.exists() {
+    let needs_install = if manifest_path.exists() {
+        fs::read_to_string(&manifest_path)
+            .map(|raw| !raw.contains(&format!("\"version\": \"{BUILTIN_VERSION}\"")))
+            .unwrap_or(true)
+    } else {
+        true
+    };
+
+    if !needs_install {
         return Ok(());
     }
 
@@ -298,7 +359,9 @@ pub fn ensure_builtin_plugins(paths: &LukitPaths) -> LukitResult<()> {
     fs::write(dir.join("index.html"), INDEX_HTML)?;
     fs::write(dir.join("styles.css"), STYLES_CSS)?;
     fs::write(dir.join("main.js"), MAIN_JS)?;
-    fs::write(dir.join("data.json"), DEFAULT_DATA_JSON)?;
+    if !dir.join("data.json").exists() {
+        fs::write(dir.join("data.json"), DEFAULT_DATA_JSON)?;
+    }
 
     let mut enabled = load_enabled_plugins(paths)?;
     if !enabled.iter().any(|id| id == BUILTIN_JSON_FORMATTER_ID) {

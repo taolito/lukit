@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { SearchBar } from "./components/SearchBar";
-import { ResultList } from "./components/ResultList";
+import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
+import { CompactTileGrid } from "./components/CompactTileGrid";
 import { PluginStoreView } from "./components/PluginStoreView";
 import { PluginHostView } from "./components/PluginHostView";
 import { SettingsView } from "./components/SettingsView";
-import type { LukitConfig } from "./types/config";
+import { resolveFluentIconKind } from "./components/FluentIcons";
+import { DEFAULT_CONFIG, type LukitConfig } from "./types/config";
 import type {
   ExecuteResponse,
   IndexStats,
@@ -14,39 +15,45 @@ import type {
   SearchResult,
 } from "./types/search";
 
-type ActiveView = "search" | "store" | "plugin" | "settings";
+type ActiveMode = "search" | "settings" | "store" | "plugin";
 
-const GRID_COLUMNS = 5;
-const COMPACT_HEIGHT = 76;
-const SUBVIEW_HEIGHT = 500;
-const MAX_SEARCH_HEIGHT = 508;
+const GRID_COLUMNS = 6;
+const MIN_HEIGHT = 64;
+const EXPANDED_PLUGIN_HEIGHT = 486;
+const MAX_ADAPTIVE_HEIGHT = 468;
 
-const DEFAULT_CONFIG: LukitConfig = {
-  shortcut: "Alt+Space",
-  theme: "system",
-  colorScheme: "indigo",
-  window: { width: 680, height: 480, hideOnBlur: true },
-};
+function resolveThemeMode(theme: LukitConfig["theme"]): "dark" | "light" {
+  if (theme === "light") return "light";
+  if (theme === "dark") return "dark";
+  return window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
 
-function applyThemeToRoot(cfg: LukitConfig) {
+function applyAppearanceToRoot(cfg: LukitConfig): "dark" | "light" {
   const root = document.documentElement;
-  root.setAttribute("data-scheme", cfg.colorScheme || "indigo");
-  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const resolved =
-    cfg.theme === "system" ? (prefersDark ? "dark" : "light") : cfg.theme;
+  const resolved = resolveThemeMode(cfg.theme);
   root.setAttribute("data-resolved-theme", resolved);
+  root.setAttribute("data-material", cfg.material || "mica");
+  return resolved;
 }
 
 export function App() {
-  const [view, setView] = useState<ActiveView>("search");
+  const [mode, setMode] = useState<ActiveMode>("search");
   const [activePlugin, setActivePlugin] = useState<PluginSession | null>(null);
   const [config, setConfig] = useState<LukitConfig>(DEFAULT_CONFIG);
+  const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">("dark");
+
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<SearchResult[]>([]);
+  const [pluginInput, setPluginInput] = useState("");
+
+  const [recentItems, setRecentItems] = useState<SearchResult[]>([]);
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [appCount, setAppCount] = useState<number>(0);
   const [dataRoot, setDataRoot] = useState<string>("~/.lukit");
+
   const shellRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const queryRef = useRef(query);
@@ -54,9 +61,44 @@ export function App() {
   const lastHeightRef = useRef<number>(0);
   queryRef.current = query;
 
+  const isGlobalSearch = mode === "search";
   const hasQuery = query.trim().length > 0;
-  const showSearchPanel = view === "search" && hasQuery;
-  const showFooter = view !== "search" || hasQuery || Boolean(statusMessage);
+  const displayedItems = hasQuery ? searchResults : recentItems;
+
+  const dockedPlugin = useMemo<DockedPluginInfo | null>(() => {
+    if (mode === "settings") {
+      return {
+        id: "cmd:settings",
+        name: "偏好设置",
+        iconKind: "settings",
+        placeholder: "搜索设置项（外观、最近、配置、快捷键）...",
+      };
+    }
+    if (mode === "store") {
+      return {
+        id: "cmd:plugin-store",
+        name: "插件商店",
+        iconKind: "store",
+        placeholder: "筛选插件商店或已安装插件...",
+      };
+    }
+    if (mode === "plugin" && activePlugin) {
+      return {
+        id: activePlugin.pluginId,
+        name: activePlugin.name,
+        iconKind: resolveFluentIconKind(
+          `plugin:${activePlugin.pluginId}`,
+          "plugin",
+          "plugin"
+        ),
+        placeholder:
+          activePlugin.pluginId === "json-formatter"
+            ? "输入或粘贴 JSON 文本，实时同步至编辑器..."
+            : `输入内容传递给 ${activePlugin.name}...`,
+      };
+    }
+    return null;
+  }, [mode, activePlugin]);
 
   const syncWindowHeight = useCallback((height: number, force = false) => {
     const rounded = Math.ceil(height);
@@ -65,7 +107,7 @@ export function App() {
     invoke("resize_window", { height: rounded }).catch(() => {});
   }, []);
 
-  const flashStatus = useCallback((msg: string, ms = 3000) => {
+  const flashStatus = useCallback((msg: string, ms = 2800) => {
     setStatusMessage(msg);
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
@@ -76,18 +118,27 @@ export function App() {
     }, ms);
   }, []);
 
+  const loadRecent = useCallback(async () => {
+    try {
+      const list = await invoke<SearchResult[]>("get_recent_items");
+      setRecentItems(list);
+    } catch (err) {
+      console.error("[lukit] get_recent_items failed:", err);
+    }
+  }, []);
+
   const runSearch = useCallback(async (q: string) => {
     if (!q.trim()) {
-      setResults([]);
+      setSearchResults([]);
       setSelectedIndex(0);
       return;
     }
     try {
       const list = await invoke<SearchResult[]>("search_items", {
         query: q,
-        limit: 25,
+        limit: 30,
       });
-      setResults(list);
+      setSearchResults(list);
       setSelectedIndex(0);
     } catch (err) {
       console.error("[lukit] search_items failed:", err);
@@ -108,15 +159,17 @@ export function App() {
     invoke<LukitConfig>("get_config")
       .then((cfg) => {
         setConfig(cfg);
-        applyThemeToRoot(cfg);
+        setResolvedTheme(applyAppearanceToRoot(cfg));
       })
-      .catch(() => applyThemeToRoot(DEFAULT_CONFIG));
-  }, []);
+      .catch(() => setResolvedTheme(applyAppearanceToRoot(DEFAULT_CONFIG)));
+    loadRecent();
+    refreshStats();
+  }, [loadRecent, refreshStats]);
 
   useEffect(() => {
-    applyThemeToRoot(config);
+    setResolvedTheme(applyAppearanceToRoot(config));
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => applyThemeToRoot(config);
+    const onChange = () => setResolvedTheme(applyAppearanceToRoot(config));
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, [config]);
@@ -124,35 +177,30 @@ export function App() {
   const handleUpdateConfig = useCallback(
     async (next: LukitConfig) => {
       setConfig(next);
-      applyThemeToRoot(next);
+      setResolvedTheme(applyAppearanceToRoot(next));
       try {
         const saved = await invoke<LukitConfig>("update_config", {
           config: next,
         });
         setConfig(saved);
+        await loadRecent();
       } catch (err) {
         flashStatus(`保存设置失败：${String(err)}`);
       }
     },
-    [flashStatus]
+    [flashStatus, loadRecent]
   );
 
   useEffect(() => {
-    runSearch(query);
-  }, [query, runSearch]);
-
-  useEffect(() => {
-    refreshStats();
-  }, [refreshStats]);
-
-  // 监听壳体自然高度变化并同步到原生窗口，彻底解决初次搜索时下方内容被裁剪的问题
-  useEffect(() => {
-    if (view !== "search") {
-      syncWindowHeight(SUBVIEW_HEIGHT);
-      return;
+    if (mode === "search") {
+      runSearch(query);
     }
-    if (!hasQuery && !statusMessage) {
-      syncWindowHeight(COMPACT_HEIGHT);
+  }, [mode, query, runSearch]);
+
+  // 动态窗口高度贴合内容，杜绝底部大面积空白
+  useEffect(() => {
+    if (mode !== "search") {
+      syncWindowHeight(EXPANDED_PLUGIN_HEIGHT);
       return;
     }
 
@@ -161,8 +209,8 @@ export function App() {
       if (!el) return;
       const natural = Math.max(el.scrollHeight, el.getBoundingClientRect().height);
       const target = Math.min(
-        MAX_SEARCH_HEIGHT,
-        Math.max(COMPACT_HEIGHT, Math.ceil(natural) + 2)
+        MAX_ADAPTIVE_HEIGHT,
+        Math.max(MIN_HEIGHT, Math.ceil(natural) + 2)
       );
       syncWindowHeight(target);
     };
@@ -179,7 +227,7 @@ export function App() {
       window.cancelAnimationFrame(raf);
       observer?.disconnect();
     };
-  }, [view, hasQuery, results.length, statusMessage, syncWindowHeight]);
+  }, [mode, hasQuery, displayedItems.length, statusMessage, syncWindowHeight]);
 
   useEffect(() => {
     let unlistenShown: (() => void) | undefined;
@@ -187,12 +235,14 @@ export function App() {
     let unlistenOpenView: (() => void) | undefined;
 
     listen("lukit://window-shown", () => {
-      setView("search");
+      setMode("search");
       setActivePlugin(null);
       setStatusMessage(null);
       setQuery("");
-      setResults([]);
-      syncWindowHeight(COMPACT_HEIGHT, true);
+      setPluginInput("");
+      setSearchResults([]);
+      setSelectedIndex(0);
+      loadRecent();
       window.setTimeout(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -203,13 +253,17 @@ export function App() {
 
     listen<string>("lukit://open-view", (event) => {
       if (event.payload === "settings") {
-        setView("settings");
+        setMode("settings");
         setActivePlugin(null);
-        syncWindowHeight(SUBVIEW_HEIGHT, true);
+        setPluginInput("");
+        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+        window.setTimeout(() => inputRef.current?.focus(), 0);
       } else if (event.payload === "store") {
-        setView("store");
+        setMode("store");
         setActivePlugin(null);
-        syncWindowHeight(SUBVIEW_HEIGHT, true);
+        setPluginInput("");
+        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+        window.setTimeout(() => inputRef.current?.focus(), 0);
       }
     }).then((fn) => {
       unlistenOpenView = fn;
@@ -217,6 +271,7 @@ export function App() {
 
     listen<number>("lukit://index-updated", (event) => {
       setAppCount(event.payload);
+      loadRecent();
       if (queryRef.current.trim()) {
         runSearch(queryRef.current);
       }
@@ -229,7 +284,19 @@ export function App() {
       unlistenIndex?.();
       unlistenOpenView?.();
     };
-  }, [runSearch, syncWindowHeight]);
+  }, [loadRecent, runSearch, syncWindowHeight]);
+
+  const exitPluginMode = useCallback(() => {
+    setMode("search");
+    setActivePlugin(null);
+    setPluginInput("");
+    setSelectedIndex(0);
+    loadRecent();
+    if (queryRef.current.trim()) {
+      runSearch(queryRef.current);
+    }
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  }, [loadRecent, runSearch]);
 
   const executeItem = useCallback(
     async (id: string) => {
@@ -239,161 +306,148 @@ export function App() {
       try {
         const resp = await invoke<ExecuteResponse>("execute_item", { id });
         if (resp.openView === "store") {
-          setView("store");
+          setMode("store");
           setActivePlugin(null);
+          setQuery("");
+          setPluginInput("");
           setStatusMessage(null);
+          window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.openView === "settings") {
-          setView("settings");
+          setMode("settings");
           setActivePlugin(null);
+          setQuery("");
+          setPluginInput("");
           setStatusMessage(null);
+          window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.openView === "plugin" && resp.pluginSession) {
           setActivePlugin(resp.pluginSession);
-          setView("plugin");
+          setMode("plugin");
+          setQuery("");
+          setPluginInput("");
           setStatusMessage(null);
+          window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.shouldHide) {
           setQuery("");
-          setResults([]);
+          setSearchResults([]);
+          setSelectedIndex(0);
           setStatusMessage(null);
+          loadRecent();
         } else {
           flashStatus(resp.message);
-          runSearch(queryRef.current);
+          loadRecent();
+          if (queryRef.current.trim()) {
+            runSearch(queryRef.current);
+          }
         }
       } catch (err) {
-        flashStatus(`执行失败：${String(err)}`, 4500);
+        flashStatus(`执行失败：${String(err)}`, 4000);
       }
     },
-    [flashStatus, runSearch]
+    [flashStatus, loadRecent, runSearch]
   );
-
-  const returnToSearch = useCallback(() => {
-    setView("search");
-    setActivePlugin(null);
-    runSearch(queryRef.current);
-    window.setTimeout(() => inputRef.current?.focus(), 0);
-  }, [runSearch]);
 
   const handleKeyDown = useCallback(
     async (e: React.KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        if (view !== "search") {
-          returnToSearch();
+        if (mode !== "search") {
+          exitPluginMode();
         } else if (query.length > 0) {
           setQuery("");
+          setSelectedIndex(0);
         } else {
           await invoke("hide_window");
         }
         return;
       }
 
-      if (view !== "search" || !hasQuery || results.length === 0) return;
+      if (mode !== "search" || displayedItems.length === 0) return;
 
       if (e.key === "ArrowRight") {
         e.preventDefault();
-        setSelectedIndex((prev) => (prev + 1) % results.length);
+        setSelectedIndex((prev) => (prev + 1) % displayedItems.length);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
-        setSelectedIndex((prev) => (prev - 1 + results.length) % results.length);
+        setSelectedIndex(
+          (prev) => (prev - 1 + displayedItems.length) % displayedItems.length
+        );
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIndex((prev) =>
-          prev + GRID_COLUMNS < results.length
+          prev + GRID_COLUMNS < displayedItems.length
             ? prev + GRID_COLUMNS
-            : (prev + 1) % results.length
+            : (prev + 1) % displayedItems.length
         );
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedIndex((prev) =>
           prev >= GRID_COLUMNS
             ? prev - GRID_COLUMNS
-            : (prev - 1 + results.length) % results.length
+            : (prev - 1 + displayedItems.length) % displayedItems.length
         );
       } else if (e.key === "Enter") {
         e.preventDefault();
-        const target = results[selectedIndex];
+        const target = displayedItems[selectedIndex];
         if (target) {
           await executeItem(target.item.id);
         }
       }
     },
-    [view, hasQuery, results, selectedIndex, query, executeItem, returnToSearch]
+    [mode, displayedItems, selectedIndex, query, executeItem, exitPluginMode]
   );
 
-  const selectedItem = results[selectedIndex]?.item;
-  const isCompactSearch = view === "search" && !hasQuery && !statusMessage;
+  const isSoloBar =
+    isGlobalSearch && !hasQuery && recentItems.length === 0 && !statusMessage;
 
   return (
     <div
       ref={shellRef}
-      className={`lukit-shell ${
-        view !== "search"
-          ? "is-full"
-          : isCompactSearch
-          ? "is-compact"
-          : "is-adaptive"
-      }`}
+      className={`lukit-shell ${isGlobalSearch ? "is-adaptive" : "is-expanded"}`}
       onKeyDown={handleKeyDown}
     >
-      {view === "store" ? (
-        <PluginStoreView onBack={returnToSearch} />
-      ) : view === "settings" ? (
+      <SearchBar
+        value={isGlobalSearch ? query : pluginInput}
+        dockedPlugin={dockedPlugin}
+        solo={isSoloBar}
+        inputRef={inputRef}
+        onChange={isGlobalSearch ? setQuery : setPluginInput}
+        onExitPlugin={exitPluginMode}
+      />
+
+      {mode === "settings" ? (
         <SettingsView
           config={config}
           appCount={appCount}
           dataRoot={dataRoot}
+          filterQuery={pluginInput}
           onUpdateConfig={handleUpdateConfig}
           onRescanned={(count) => {
             setAppCount(count);
-            runSearch(queryRef.current);
+            loadRecent();
           }}
-          onBack={returnToSearch}
         />
-      ) : view === "plugin" && activePlugin ? (
-        <PluginHostView session={activePlugin} onBack={returnToSearch} />
+      ) : mode === "store" ? (
+        <PluginStoreView filterQuery={pluginInput} />
+      ) : mode === "plugin" && activePlugin ? (
+        <PluginHostView
+          session={activePlugin}
+          pluginInput={pluginInput}
+          resolvedTheme={resolvedTheme}
+          onBack={exitPluginMode}
+        />
       ) : (
         <>
-          <SearchBar
-            query={query}
-            compact={isCompactSearch}
-            inputRef={inputRef}
-            onChange={setQuery}
-            onOpenStore={() => setView("store")}
-            onOpenSettings={() => setView("settings")}
-          />
-          {showSearchPanel && (
-            <ResultList
-              results={results}
+          {(hasQuery || recentItems.length > 0) && (
+            <CompactTileGrid
+              items={displayedItems}
               selectedIndex={selectedIndex}
+              sectionLabel={hasQuery ? undefined : "最近打开"}
               onSelect={setSelectedIndex}
               onExecute={executeItem}
             />
           )}
+          {statusMessage && <div className="status-strip">{statusMessage}</div>}
         </>
-      )}
-      {showFooter && (
-        <footer className="footer-bar">
-          <span className="footer-status">
-            {statusMessage ??
-              (view === "plugin" && activePlugin
-                ? `沙箱协议 · ${activePlugin.entryUrl}`
-                : selectedItem
-                ? `${selectedItem.title}${
-                    selectedItem.subtitle ? ` · ${selectedItem.subtitle}` : ""
-                  }`
-                : `Lukit · ${results.length} 项匹配 · 已索引 ${appCount} 个应用`)}
-          </span>
-          <div className="footer-keys">
-            {view !== "search" ? (
-              <span>Esc 返回搜索</span>
-            ) : (
-              <>
-                <span>←↑↓→ 选择</span>
-                <span>↵ 打开</span>
-                <span>Esc 清空</span>
-              </>
-            )}
-          </div>
-        </footer>
       )}
     </div>
   );
