@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -84,65 +85,145 @@ pub struct StoreCatalogResponse {
     pub errors: Vec<StoreFetchError>,
 }
 
-fn build_http_client() -> LukitResult<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("Lukit-Desktop/0.1")
-        .build()?)
+const STORE_CATALOG_CACHE_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+struct CachedStoreCatalog {
+    fetched_at: Instant,
+    plugins: Vec<StorePluginView>,
+    errors: Vec<StoreFetchError>,
 }
 
-/// 聚合拉取所有已启用的静态插件商店源（单源失败不影响其他源）
+static SHARED_STORE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static STORE_CATALOG_CACHE: OnceLock<RwLock<HashMap<Vec<String>, CachedStoreCatalog>>> =
+    OnceLock::new();
+
+fn shared_http_client() -> &'static reqwest::Client {
+    SHARED_STORE_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(6)
+            .user_agent("Lukit-Desktop/0.1")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn catalog_cache() -> &'static RwLock<HashMap<Vec<String>, CachedStoreCatalog>> {
+    STORE_CATALOG_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 聚合拉取所有已启用的静态插件商店源（多源并发 + 2 分钟目录缓存 + 实时叠加本地安装/启用状态）
 pub async fn fetch_aggregated_catalog(
     sources: &[StoreSource],
     installed_ids: &HashSet<String>,
     enabled_ids: &HashSet<String>,
+    force_refresh: bool,
 ) -> LukitResult<StoreCatalogResponse> {
-    let client = build_http_client()?;
+    let enabled_sources: Vec<StoreSource> = sources
+        .iter()
+        .filter(|s| s.enabled)
+        .cloned()
+        .collect();
+    let cache_key: Vec<String> = enabled_sources.iter().map(|s| s.url.clone()).collect();
+
+    if !force_refresh {
+        if let Ok(guard) = catalog_cache().read() {
+            if let Some(cached) = guard.get(&cache_key) {
+                if cached.fetched_at.elapsed() < STORE_CATALOG_CACHE_TTL {
+                    let plugins = cached
+                        .plugins
+                        .iter()
+                        .cloned()
+                        .map(|mut p| {
+                            p.installed = installed_ids.contains(&p.entry.id);
+                            p.enabled = enabled_ids.contains(&p.entry.id);
+                            p
+                        })
+                        .collect();
+                    return Ok(StoreCatalogResponse {
+                        plugins,
+                        errors: cached.errors.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let client = shared_http_client().clone();
+    let mut handles = Vec::with_capacity(enabled_sources.len());
+    for (idx, source) in enabled_sources.into_iter().enumerate() {
+        let cli = client.clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            let result = match cli.get(&source.url).send().await {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(ok_resp) => match ok_resp.json::<RemoteStoreDocument>().await {
+                        Ok(doc) => Ok(doc),
+                        Err(err) => Err(format!("清单 JSON 解析失败: {err}")),
+                    },
+                    Err(err) => Err(format!("HTTP 状态异常: {err}")),
+                },
+                Err(err) => Err(format!("网络请求失败: {err}")),
+            };
+            (idx, source, result)
+        }));
+    }
+
+    let mut ordered = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(item) = h.await {
+            ordered.push(item);
+        }
+    }
+    ordered.sort_by_key(|(idx, _, _)| *idx);
+
     let mut plugins = Vec::new();
     let mut errors = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    for source in sources.iter().filter(|s| s.enabled) {
-        match client.get(&source.url).send().await {
-            Ok(resp) => match resp.error_for_status() {
-                Ok(ok_resp) => match ok_resp.json::<RemoteStoreDocument>().await {
-                    Ok(doc) => {
-                        let source_label = doc.name.unwrap_or_else(|| source.name.clone());
-                        for entry in doc.plugins {
-                            if validate_plugin_id(&entry.id).is_err() {
-                                continue;
-                            }
-                            if !seen_ids.insert(entry.id.clone()) {
-                                continue;
-                            }
-                            let installed = installed_ids.contains(&entry.id);
-                            let enabled = enabled_ids.contains(&entry.id);
-                            plugins.push(StorePluginView {
-                                entry,
-                                source_name: source_label.clone(),
-                                source_url: source.url.clone(),
-                                installed,
-                                enabled,
-                            });
-                        }
+    for (_, source, result) in ordered {
+        match result {
+            Ok(doc) => {
+                let source_label = doc.name.unwrap_or_else(|| source.name.clone());
+                for entry in doc.plugins {
+                    if validate_plugin_id(&entry.id).is_err() {
+                        continue;
                     }
-                    Err(err) => errors.push(StoreFetchError {
-                        source_name: source.name.clone(),
+                    if !seen_ids.insert(entry.id.clone()) {
+                        continue;
+                    }
+                    let installed = installed_ids.contains(&entry.id);
+                    let enabled = enabled_ids.contains(&entry.id);
+                    plugins.push(StorePluginView {
+                        entry,
+                        source_name: source_label.clone(),
                         source_url: source.url.clone(),
-                        error: format!("清单 JSON 解析失败: {err}"),
-                    }),
-                },
-                Err(err) => errors.push(StoreFetchError {
-                    source_name: source.name.clone(),
-                    source_url: source.url.clone(),
-                    error: format!("HTTP 状态异常: {err}"),
-                }),
-            },
-            Err(err) => errors.push(StoreFetchError {
-                source_name: source.name.clone(),
-                source_url: source.url.clone(),
-                error: format!("网络请求失败: {err}"),
+                        installed,
+                        enabled,
+                    });
+                }
+            }
+            Err(error) => errors.push(StoreFetchError {
+                source_name: source.name,
+                source_url: source.url,
+                error,
             }),
+        }
+    }
+
+    if errors.is_empty() || !plugins.is_empty() {
+        if let Ok(mut guard) = catalog_cache().write() {
+            if guard.len() > 16 {
+                guard.clear();
+            }
+            guard.insert(
+                cache_key,
+                CachedStoreCatalog {
+                    fetched_at: Instant::now(),
+                    plugins: plugins.clone(),
+                    errors: errors.clone(),
+                },
+            );
         }
     }
 
@@ -176,7 +257,7 @@ pub async fn download_and_install_plugin(
 ) -> LukitResult<PluginManifest> {
     validate_plugin_id(&entry.id)?;
 
-    let client = build_http_client()?;
+    let client = shared_http_client();
     let bytes = client
         .get(&entry.download_url)
         .send()

@@ -655,6 +655,7 @@ pub fn toggle_store(
 
 #[tauri::command]
 pub async fn fetch_store_plugins(
+    force_refresh: Option<bool>,
     state: State<'_, AppState>,
 ) -> LukitResult<StoreCatalogResponse> {
     let stores = load_stores(&state.paths)?;
@@ -664,7 +665,13 @@ pub async fn fetch_store_plugins(
         .collect();
     let enabled_ids: HashSet<String> = load_enabled_plugins(&state.paths)?.into_iter().collect();
 
-    fetch_aggregated_catalog(&stores, &installed_ids, &enabled_ids).await
+    fetch_aggregated_catalog(
+        &stores,
+        &installed_ids,
+        &enabled_ids,
+        force_refresh.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]

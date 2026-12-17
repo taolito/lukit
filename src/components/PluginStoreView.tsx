@@ -378,13 +378,13 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   } | null>(null);
   const [savingShortcut, setSavingShortcut] = useState(false);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     try {
       const [srcList, instList, cat] = await Promise.all([
         invoke<StoreSource[]>("get_stores"),
         invoke<InstalledPluginSummary[]>("list_installed_plugins"),
-        invoke<StoreCatalogResponse>("fetch_store_plugins"),
+        invoke<StoreCatalogResponse>("fetch_store_plugins", { forceRefresh }),
       ]);
       setSources(srcList);
       setInstalled(instList);
@@ -1559,7 +1559,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
               <button
                 type="button"
                 className="fluent-btn"
-                onClick={loadAll}
+                onClick={() => loadAll(true)}
                 disabled={loading}
               >
                 <RefreshCw size={13} className={loading ? "spin" : ""} />
@@ -1705,7 +1705,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                 <button
                   type="button"
                   className="fluent-btn"
-                  onClick={loadAll}
+                  onClick={() => loadAll(true)}
                   disabled={loading}
                   title="重新拉取远程商店清单"
                 >
