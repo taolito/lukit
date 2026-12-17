@@ -45,6 +45,7 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                 .header(
                     header::CONTENT_SECURITY_POLICY,
                     "default-src 'self' plugin: http://plugin.localhost; style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost; script-src 'self' 'unsafe-inline' plugin: http://plugin.localhost;",

@@ -11,11 +11,11 @@ mod window;
 
 use std::sync::Mutex;
 
-use tauri::WindowEvent;
+use tauri::{Manager, WindowEvent};
 
 use crate::cache::load_app_index;
 use crate::commands::{spawn_background_app_scan, AppState};
-use crate::config::{ensure_default_files, load_enabled_plugins};
+use crate::config::{ensure_default_files, load_config, load_enabled_plugins};
 use crate::paths::LukitPaths;
 use crate::plugin::builtin::ensure_builtin_plugins;
 use crate::plugin::manifest::build_indexed_plugins;
@@ -39,7 +39,8 @@ pub fn run() {
         eprintln!("[lukit] failed to install built-in example plugin: {err}");
     }
 
-    // 冷启动秒开：加载内置命令 + 本地应用二进制缓存 + 已启用插件 manifest 声明
+    let initial_config = load_config(&paths);
+
     let mut initial_indexed: Vec<IndexedItem> = builtin_items()
         .into_iter()
         .map(IndexedItem::from_item)
@@ -66,6 +67,7 @@ pub fn run() {
         })
         .manage(AppState {
             search_engine: Mutex::new(search_engine),
+            config: Mutex::new(initial_config),
             paths,
         })
         .invoke_handler(tauri::generate_handler![
@@ -75,6 +77,8 @@ pub fn run() {
             commands::hide_window,
             commands::get_index_stats,
             commands::rescan_apps,
+            commands::get_config,
+            commands::update_config,
             commands::get_stores,
             commands::add_store,
             commands::remove_store,
@@ -87,7 +91,16 @@ pub fn run() {
         ])
         .on_window_event(|win, event| {
             if let WindowEvent::Focused(false) = event {
-                let _ = win.hide();
+                let hide_on_blur = win
+                    .app_handle()
+                    .state::<AppState>()
+                    .config
+                    .lock()
+                    .map(|c| c.window.hide_on_blur)
+                    .unwrap_or(true);
+                if hide_on_blur {
+                    let _ = win.hide();
+                }
             }
         });
 

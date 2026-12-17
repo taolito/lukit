@@ -8,8 +8,8 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::cache::{save_app_index, AppIndexCache};
 use crate::config::{
-    load_enabled_plugins, load_stores, save_enabled_plugins, save_stores, validate_store_url,
-    StoreSource,
+    load_enabled_plugins, load_stores, save_config, save_enabled_plugins, save_stores,
+    validate_store_url, LukitConfig, StoreSource,
 };
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
@@ -28,6 +28,7 @@ use crate::window;
 
 pub struct AppState {
     pub search_engine: Mutex<SearchEngine>,
+    pub config: Mutex<LukitConfig>,
     pub paths: LukitPaths,
 }
 
@@ -58,6 +59,7 @@ pub struct IndexStats {
     pub total_count: usize,
     pub app_count: usize,
     pub cache_path: String,
+    pub data_root: String,
 }
 
 fn hot_reload_plugins(app: &AppHandle, state: &AppState) -> LukitResult<()> {
@@ -75,7 +77,6 @@ fn hot_reload_plugins(app: &AppHandle, state: &AppState) -> LukitResult<()> {
     Ok(())
 }
 
-/// 懒加载解析目标插件会话（仅在用户真正唤起插件时读取 manifest 并构造 plugin:// 入口）
 fn resolve_plugin_session(
     paths: &LukitPaths,
     plugin_id: &str,
@@ -109,6 +110,38 @@ fn resolve_plugin_session(
     })
 }
 
+/// 在工作线程中执行一次完整的本地应用扫描并原子更新缓存与内存索引
+async fn run_app_scan_now(app: AppHandle) -> LukitResult<usize> {
+    let indexed = tauri::async_runtime::spawn_blocking(|| {
+        let scanned = scanner::scan_installed_apps();
+        SearchEngine::build_indexed_apps(scanned)
+    })
+    .await
+    .map_err(|e| LukitError::Io(std::io::Error::other(e.to_string())))?;
+
+    let state = app.state::<AppState>();
+    let (app_count, snapshot, cache_path) = {
+        let mut engine = state
+            .search_engine
+            .lock()
+            .map_err(|_| LukitError::StateLock)?;
+        engine.merge_indexed_apps(indexed);
+        (
+            engine.app_count(),
+            engine.export_indexed_apps(),
+            state.paths.app_index_cache_path(),
+        )
+    };
+
+    let cache = AppIndexCache::new(snapshot);
+    if let Err(err) = save_app_index(&cache_path, &cache) {
+        eprintln!("[lukit] failed to save app index cache: {err}");
+    }
+
+    window::emit_index_updated(&app, app_count);
+    Ok(app_count)
+}
+
 #[tauri::command]
 pub fn search_items(
     query: String,
@@ -132,17 +165,34 @@ pub fn get_index_stats(state: State<'_, AppState>) -> LukitResult<IndexStats> {
         total_count: engine.len(),
         app_count: engine.app_count(),
         cache_path: state.paths.app_index_cache_path().to_string_lossy().to_string(),
+        data_root: state.paths.root.to_string_lossy().to_string(),
     })
 }
 
 #[tauri::command]
-pub fn rescan_apps(app: AppHandle) -> LukitResult<String> {
-    spawn_background_app_scan(app);
-    Ok("已启动后台应用扫描".to_string())
+pub async fn rescan_apps(app: AppHandle) -> LukitResult<usize> {
+    run_app_scan_now(app).await
 }
 
 #[tauri::command]
-pub fn execute_item(
+pub fn get_config(state: State<'_, AppState>) -> LukitResult<LukitConfig> {
+    let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+pub fn update_config(
+    config: LukitConfig,
+    state: State<'_, AppState>,
+) -> LukitResult<LukitConfig> {
+    save_config(&state.paths, &config)?;
+    let mut guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
+    *guard = config.clone();
+    Ok(config)
+}
+
+#[tauri::command]
+pub async fn execute_item(
     id: String,
     app: AppHandle,
     state: State<'_, AppState>,
@@ -168,10 +218,10 @@ pub fn execute_item(
     });
 
     if item.id == "cmd:rescan-apps" {
-        spawn_background_app_scan(app);
+        let count = run_app_scan_now(app).await?;
         return Ok(ExecuteResponse {
             item_id: item.id,
-            message: "正在后台重新扫描本地应用...".to_string(),
+            message: format!("扫描完成 · 已索引 {count} 个本地应用"),
             should_hide: false,
             open_view: None,
             plugin_session: None,
@@ -188,7 +238,16 @@ pub fn execute_item(
         });
     }
 
-    // 懒加载唤起插件（item.id 格式为 plugin:<plugin_id>:<feature_code>）
+    if item.id == "cmd:settings" {
+        return Ok(ExecuteResponse {
+            item_id: item.id,
+            message: "已打开偏好设置".to_string(),
+            should_hide: false,
+            open_view: Some("settings".to_string()),
+            plugin_session: None,
+        });
+    }
+
     if let Some(rest) = item.id.strip_prefix("plugin:") {
         let mut parts = rest.splitn(2, ':');
         let plugin_id = parts.next().unwrap_or("");
@@ -218,7 +277,6 @@ pub fn execute_item(
     })
 }
 
-/// 插件高危能力调用统一入口：强制经过 Rust 权限校验网关
 #[tauri::command]
 pub fn plugin_invoke(
     plugin_id: String,
@@ -390,31 +448,11 @@ pub fn uninstall_plugin(
     Ok(list_installed_summaries(&state.paths, &list))
 }
 
-/// 后台线程扫描本地应用、预处理拼音并原子写入二进制缓存，完成后热更新内存索引
+/// 启动期后台扫描本地应用、预处理拼音并原子写入二进制缓存
 pub fn spawn_background_app_scan(app: AppHandle) {
-    std::thread::spawn(move || {
-        let scanned = scanner::scan_installed_apps();
-        let indexed = SearchEngine::build_indexed_apps(scanned);
-
-        let state = app.state::<AppState>();
-        let (app_count, snapshot, cache_path) = {
-            let Ok(mut engine) = state.search_engine.lock() else {
-                eprintln!("[lukit] background scan failed to acquire search engine lock");
-                return;
-            };
-            engine.merge_indexed_apps(indexed);
-            (
-                engine.app_count(),
-                engine.export_indexed_apps(),
-                state.paths.app_index_cache_path(),
-            )
-        };
-
-        let cache = AppIndexCache::new(snapshot);
-        if let Err(err) = save_app_index(&cache_path, &cache) {
-            eprintln!("[lukit] failed to save app index cache: {err}");
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = run_app_scan_now(app).await {
+            eprintln!("[lukit] background scan failed: {err}");
         }
-
-        window::emit_index_updated(&app, app_count);
     });
 }

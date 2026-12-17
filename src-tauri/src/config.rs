@@ -6,6 +6,18 @@ use serde::{Deserialize, Serialize};
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 
+fn default_color_scheme() -> String {
+    "indigo".to_string()
+}
+
+fn default_theme() -> String {
+    "system".to_string()
+}
+
+fn default_shortcut() -> String {
+    "Alt+Space".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowConfig {
@@ -14,24 +26,36 @@ pub struct WindowConfig {
     pub hide_on_blur: bool,
 }
 
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            width: 680,
+            height: 480,
+            hide_on_blur: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LukitConfig {
+    #[serde(default = "default_shortcut")]
     pub shortcut: String,
+    #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_color_scheme")]
+    pub color_scheme: String,
+    #[serde(default)]
     pub window: WindowConfig,
 }
 
 impl Default for LukitConfig {
     fn default() -> Self {
         Self {
-            shortcut: "Alt+Space".to_string(),
-            theme: "system".to_string(),
-            window: WindowConfig {
-                width: 680,
-                height: 480,
-                hide_on_blur: true,
-            },
+            shortcut: default_shortcut(),
+            theme: default_theme(),
+            color_scheme: default_color_scheme(),
+            window: WindowConfig::default(),
         }
     }
 }
@@ -70,6 +94,18 @@ pub fn ensure_default_files(paths: &LukitPaths) -> LukitResult<()> {
     }
 
     Ok(())
+}
+
+pub fn load_config(paths: &LukitPaths) -> LukitConfig {
+    let path = paths.config_path();
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<LukitConfig>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_config(paths: &LukitPaths, cfg: &LukitConfig) -> LukitResult<()> {
+    write_json_atomic(&paths.config_path(), cfg)
 }
 
 pub fn load_stores(paths: &LukitPaths) -> LukitResult<Vec<StoreSource>> {
@@ -138,6 +174,10 @@ mod tests {
         assert!(paths.stores_path().exists());
         assert!(paths.community_plugins_path().exists());
         assert!(paths.plugins_dir.exists());
+
+        let cfg = load_config(&paths);
+        assert_eq!(cfg.color_scheme, "indigo");
+        assert_eq!(cfg.theme, "system");
 
         let stores = load_stores(&paths).expect("load stores");
         assert_eq!(stores.len(), 1);
