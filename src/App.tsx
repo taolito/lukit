@@ -111,7 +111,7 @@ export function App() {
         id: "cmd:settings",
         name: "偏好设置",
         iconKind: "settings",
-        placeholder: "搜索设置项（外观、同步、加密、快捷键）...",
+        placeholder: "搜索设置项（自启动、外观、同步、快捷键）...",
       };
     }
     if (mode === "store") {
