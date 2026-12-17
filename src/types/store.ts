@@ -34,13 +34,6 @@ export interface PluginSettingsPayload {
   secretPreviews: Record<string, string>;
 }
 
-export interface StoreSource {
-  id: string;
-  name: string;
-  url: string;
-  enabled: boolean;
-}
-
 export interface StorePluginEntry {
   id: string;
   name: string;
@@ -59,14 +52,12 @@ export interface StorePluginEntry {
 
 export interface StorePluginView extends StorePluginEntry {
   sourceName: string;
-  sourceUrl: string;
   installed: boolean;
   enabled: boolean;
 }
 
 export interface StoreFetchError {
   sourceName: string;
-  sourceUrl: string;
   error: string;
 }
 

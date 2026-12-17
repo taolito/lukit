@@ -13,9 +13,8 @@ use crate::crypto::{
 };
 use crate::sync::{self, SyncReport};
 use crate::config::{
-    load_config, write_json_atomic,
-    load_enabled_plugins, load_stores, record_recent_id, save_config, save_enabled_plugins,
-    save_stores, validate_store_url, LukitConfig, StoreSource, WebDavConfig,
+    load_config, load_enabled_plugins, record_recent_id, save_config, save_enabled_plugins,
+    write_json_atomic, LukitConfig, WebDavConfig,
 };
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
@@ -30,7 +29,7 @@ use crate::scanner;
 use crate::secrets::{self, SecretMetadata};
 use crate::search::engine::{SearchEngine, SearchOptions, SearchResult};
 use crate::store::{
-    download_and_install_plugin, fetch_aggregated_catalog, StoreCatalogResponse, StorePluginEntry,
+    download_and_install_plugin, fetch_default_store_catalog, StoreCatalogResponse, StorePluginEntry,
 };
 use crate::window;
 
@@ -575,121 +574,18 @@ pub fn resize_window(height: f64, app: AppHandle) -> LukitResult<()> {
     Ok(())
 }
 
-fn is_builtin_store_source(source: &StoreSource) -> bool {
-    source.id == "lukit-official" || source.url.contains("taolito/lukit-store")
-}
-
-fn filter_custom_stores(stores: Vec<StoreSource>) -> Vec<StoreSource> {
-    stores
-        .into_iter()
-        .filter(|s| !is_builtin_store_source(s))
-        .collect()
-}
-
-#[tauri::command]
-pub fn get_stores(state: State<'_, AppState>) -> LukitResult<Vec<StoreSource>> {
-    Ok(filter_custom_stores(load_stores(&state.paths)?))
-}
-
-#[tauri::command]
-pub fn add_store(
-    name: String,
-    url: String,
-    state: State<'_, AppState>,
-) -> LukitResult<Vec<StoreSource>> {
-    let valid_url = validate_store_url(&url)?;
-    if valid_url.contains("taolito/lukit-store") {
-        return Err(LukitError::InvalidStoreUrl(
-            "该地址已作为内置官方源默认启用，无需重复添加".to_string(),
-        ));
-    }
-    let trimmed_name = name.trim();
-    let display_name = if trimmed_name.is_empty() {
-        valid_url.clone()
-    } else {
-        trimmed_name.to_string()
-    };
-
-    let mut stores = load_stores(&state.paths)?;
-    let id = format!(
-        "store-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
-    stores.push(StoreSource {
-        id,
-        name: display_name,
-        url: valid_url,
-        enabled: true,
-    });
-    save_stores(&state.paths, &stores)?;
-    Ok(filter_custom_stores(stores))
-}
-
-#[tauri::command]
-pub fn remove_store(id: String, state: State<'_, AppState>) -> LukitResult<Vec<StoreSource>> {
-    if id == "lukit-official" {
-        return Err(LukitError::InvalidStoreUrl(
-            "内置官方商店源不可修改或移除".to_string(),
-        ));
-    }
-    let mut stores = load_stores(&state.paths)?;
-    if stores.iter().any(|s| s.id == id && is_builtin_store_source(s)) {
-        return Err(LukitError::InvalidStoreUrl(
-            "内置官方商店源不可修改或移除".to_string(),
-        ));
-    }
-    let before = stores.len();
-    stores.retain(|s| s.id != id);
-    if stores.len() == before {
-        return Err(LukitError::StoreNotFound(id));
-    }
-    save_stores(&state.paths, &stores)?;
-    Ok(filter_custom_stores(stores))
-}
-
-#[tauri::command]
-pub fn toggle_store(
-    id: String,
-    enabled: bool,
-    state: State<'_, AppState>,
-) -> LukitResult<Vec<StoreSource>> {
-    if id == "lukit-official" {
-        return Err(LukitError::InvalidStoreUrl(
-            "内置官方商店源不可修改或停用".to_string(),
-        ));
-    }
-    let mut stores = load_stores(&state.paths)?;
-    let target = stores
-        .iter_mut()
-        .find(|s| s.id == id)
-        .ok_or(LukitError::StoreNotFound(id))?;
-    if is_builtin_store_source(target) {
-        return Err(LukitError::InvalidStoreUrl(
-            "内置官方商店源不可修改或停用".to_string(),
-        ));
-    }
-    target.enabled = enabled;
-    save_stores(&state.paths, &stores)?;
-    Ok(filter_custom_stores(stores))
-}
-
 #[tauri::command]
 pub async fn fetch_store_plugins(
     force_refresh: Option<bool>,
     state: State<'_, AppState>,
 ) -> LukitResult<StoreCatalogResponse> {
-    let stores = load_stores(&state.paths)?;
     let installed_ids: HashSet<String> = scan_installed_manifests(&state.paths)
         .into_iter()
         .map(|m| m.id)
         .collect();
     let enabled_ids: HashSet<String> = load_enabled_plugins(&state.paths)?.into_iter().collect();
 
-    fetch_aggregated_catalog(
-        &stores,
+    fetch_default_store_catalog(
         &installed_ids,
         &enabled_ids,
         force_refresh.unwrap_or(false),

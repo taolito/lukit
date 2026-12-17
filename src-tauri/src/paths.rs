@@ -43,10 +43,6 @@ impl LukitPaths {
         self.root.join("config.json")
     }
 
-    pub fn stores_path(&self) -> PathBuf {
-        self.root.join("stores.json")
-    }
-
     pub fn community_plugins_path(&self) -> PathBuf {
         self.root.join("community-plugins.json")
     }

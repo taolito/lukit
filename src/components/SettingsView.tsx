@@ -1090,7 +1090,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="win-sync-scope">
                   <span className="win-sync-scope-label">同步范围</span>
                   <kbd className="win-kbd-pill">config.json</kbd>
-                  <kbd className="win-kbd-pill">stores.json</kbd>
                   <kbd className="win-kbd-pill">community-plugins.json</kbd>
                 </div>
                 <button

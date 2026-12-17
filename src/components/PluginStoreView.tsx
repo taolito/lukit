@@ -9,16 +9,13 @@ import {
   ExternalLink,
   AppWindow,
   FolderUp,
-  Globe,
   Keyboard,
   Package,
   Palette,
-  Plus,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Tag,
-  Trash2,
   Wrench,
 } from "lucide-react";
 import { FluentIcon, resolveFluentIconKind } from "./FluentIcons";
@@ -31,10 +28,9 @@ import type {
   PluginSettingsPayload,
   StoreCatalogResponse,
   StorePluginView,
-  StoreSource,
 } from "../types/store";
 
-type StoreNavKey = "all" | "installed" | "sources" | string;
+type StoreNavKey = "all" | "installed" | string;
 
 interface UnifiedPluginModel {
   id: string;
@@ -49,7 +45,6 @@ interface UnifiedPluginModel {
   regexCmds: string[];
   permissions: string[];
   sourceName: string;
-  sourceUrl: string;
   downloadUrl: string;
   sha256: string;
   installed: boolean;
@@ -249,13 +244,6 @@ function renderCategoryIcon(cat: string) {
   return <Tag size={15} />;
 }
 
-function isDefaultSource(source: StoreSource): boolean {
-  return (
-    source.id === "lukit-official" ||
-    source.url.includes("taolito/lukit-store")
-  );
-}
-
 function formatShaPreview(sha: string): string {
   if (!sha) return "本地内置插件";
   if (sha.length <= 20) return sha;
@@ -343,12 +331,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     null
   );
   const [confirmDisableId, setConfirmDisableId] = useState<string | null>(null);
-  const [confirmDisableSourceId, setConfirmDisableSourceId] = useState<
-    string | null
-  >(null);
-  const [confirmRemoveSourceId, setConfirmRemoveSourceId] = useState<
-    string | null
-  >(null);
   const [importingLocal, setImportingLocal] = useState(false);
 
   const [catalog, setCatalog] = useState<StoreCatalogResponse>({
@@ -356,15 +338,11 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     errors: [],
   });
   const [installed, setInstalled] = useState<InstalledPluginSummary[]>([]);
-  const [sources, setSources] = useState<StoreSource[]>([]);
   const [loading, setLoading] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [uninstallingId, setUninstallingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-
-  const [newSourceName, setNewSourceName] = useState("");
-  const [newSourceUrl, setNewSourceUrl] = useState("");
   const [pluginSettings, setPluginSettings] =
     useState<PluginSettingsPayload | null>(null);
   const [settingsDraft, setSettingsDraft] = useState<Record<string, unknown>>(
@@ -381,12 +359,10 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const loadAll = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     try {
-      const [srcList, instList, cat] = await Promise.all([
-        invoke<StoreSource[]>("get_stores"),
+      const [instList, cat] = await Promise.all([
         invoke<InstalledPluginSummary[]>("list_installed_plugins"),
         invoke<StoreCatalogResponse>("fetch_store_plugins", { forceRefresh }),
       ]);
-      setSources(srcList);
       setInstalled(instList);
       setCatalog(cat);
     } catch (err) {
@@ -431,7 +407,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         regexCmds,
         permissions: p.permissions,
         sourceName: p.sourceName,
-        sourceUrl: p.sourceUrl,
         downloadUrl: p.downloadUrl,
         sha256: p.sha256,
         installed: Boolean(local) || p.installed,
@@ -481,7 +456,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         regexCmds,
         permissions: item.permissions,
         sourceName: remote?.sourceName || "本地内置 / 已安装",
-        sourceUrl: remote?.sourceUrl || "",
         downloadUrl: remote?.downloadUrl || "",
         sha256: remote?.sha256 || "",
         installed: true,
@@ -683,8 +657,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     setSelectedPluginId(null);
     setConfirmUninstallId(null);
     setConfirmDisableId(null);
-    setConfirmDisableSourceId(null);
-    setConfirmRemoveSourceId(null);
     setRecordingShortcutTarget(null);
   };
 
@@ -790,50 +762,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     }
   };
 
-  const handleAddSource = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newSourceUrl.trim()) return;
-    try {
-      const updated = await invoke<StoreSource[]>("add_store", {
-        name: newSourceName,
-        url: newSourceUrl,
-      });
-      setSources(updated);
-      setNewSourceName("");
-      setNewSourceUrl("");
-      setNotice("已添加商店源，正在刷新清单...");
-      await loadAll();
-    } catch (err) {
-      setNotice(`添加源失败：${String(err)}`);
-    }
-  };
-
-  const handleToggleSource = async (id: string, enabled: boolean) => {
-    try {
-      const updated = await invoke<StoreSource[]>("toggle_store", {
-        id,
-        enabled,
-      });
-      setSources(updated);
-      setConfirmDisableSourceId(null);
-      await loadAll();
-    } catch (err) {
-      setNotice(`更新源失败：${String(err)}`);
-    }
-  };
-
-  const handleRemoveSource = async (id: string) => {
-    try {
-      const updated = await invoke<StoreSource[]>("remove_store", { id });
-      setSources(updated);
-      setConfirmRemoveSourceId(null);
-      setNotice("已移除自定义商店源");
-      await loadAll();
-    } catch (err) {
-      setNotice(`移除源失败：${String(err)}`);
-    }
-  };
-
   const resolvePluginIcon = (p: UnifiedPluginModel) =>
     resolveFluentIconKind(
       `plugin:${p.id}`,
@@ -880,14 +808,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             <Package size={15} />
             <span className="nav-item-grow">已安装</span>
             <span className="nav-count-badge">{installed.length}</span>
-          </button>
-          <button
-            type="button"
-            className={`nav-item ${activeNav === "sources" ? "is-active" : ""}`}
-            onClick={() => handleSelectNav("sources")}
-          >
-            <Globe size={15} />
-            <span>商店源管理</span>
           </button>
         </div>
       </aside>
@@ -1543,151 +1463,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                 </div>
               </form>
             )}
-          </div>
-        ) : activeNav === "sources" ? (
-          /* 2. 去中心化商店源管理 */
-          <div className="store-sources-view">
-            <div className="store-pane-header">
-              <div>
-                <div className="settings-pane-title" style={{ marginBottom: 2 }}>
-                  商店源管理
-                </div>
-                <div className="store-pane-sub">
-                  管理自定义静态 JSON 仓库源（内置官方源默认启用，不支持查看与修改）
-                </div>
-              </div>
-              <button
-                type="button"
-                className="fluent-btn"
-                onClick={() => loadAll(true)}
-                disabled={loading}
-              >
-                <RefreshCw size={13} className={loading ? "spin" : ""} />
-                <span>{loading ? "刷新中..." : "刷新清单"}</span>
-              </button>
-            </div>
-
-            <div className="store-sources-list">
-              {sources.filter((s) => !isDefaultSource(s)).length === 0 ? (
-                <div className="fluent-card store-source-card">
-                  <div className="store-source-info">
-                    <div className="store-source-title-row">
-                      <Globe size={14} />
-                      <span className="store-source-name">暂无自定义商店源</span>
-                    </div>
-                    <div className="store-pane-sub">
-                      内置官方商店源已默认启用；你可以在下方添加第三方自定义 JSON 源。
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                sources
-                  .filter((s) => !isDefaultSource(s))
-                  .map((s) => (
-                    <div key={s.id} className="fluent-card store-source-card">
-                      <div className="store-source-info">
-                        <div className="store-source-title-row">
-                          <Globe size={14} />
-                          <span className="store-source-name">{s.name}</span>
-                        </div>
-                        <div className="mono-url">{s.url}</div>
-                      </div>
-                      <div className="store-actions">
-                        {s.enabled && confirmDisableSourceId === s.id ? (
-                          <div className="uninstall-confirm-group">
-                            <button
-                              type="button"
-                              className="fluent-btn warn-solid"
-                              onClick={() => handleToggleSource(s.id, false)}
-                            >
-                              确认停用
-                            </button>
-                            <button
-                              type="button"
-                              className="fluent-btn"
-                              onClick={() => setConfirmDisableSourceId(null)}
-                            >
-                              取消
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            className={`fluent-btn ${s.enabled ? "primary" : ""}`}
-                            onClick={() => {
-                              if (s.enabled) {
-                                setConfirmRemoveSourceId(null);
-                                setConfirmDisableSourceId(s.id);
-                              } else {
-                                handleToggleSource(s.id, true);
-                              }
-                            }}
-                          >
-                            {s.enabled ? "已启用" : "已停用"}
-                          </button>
-                        )}
-                        {confirmRemoveSourceId === s.id ? (
-                          <div className="uninstall-confirm-group">
-                            <button
-                              type="button"
-                              className="fluent-btn danger-solid"
-                              onClick={() => handleRemoveSource(s.id)}
-                            >
-                              确认移除
-                            </button>
-                            <button
-                              type="button"
-                              className="fluent-btn"
-                              onClick={() => setConfirmRemoveSourceId(null)}
-                            >
-                              取消
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            className="fluent-btn danger"
-                            title="移除该自定义源"
-                            onClick={() => {
-                              setConfirmDisableSourceId(null);
-                              setConfirmRemoveSourceId(s.id);
-                            }}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))
-              )}
-            </div>
-
-            <form className="fluent-card store-add-form" onSubmit={handleAddSource}>
-              <div className="store-detail-card-title" style={{ marginBottom: 8 }}>
-                添加去中心化商店源
-              </div>
-              <div className="store-add-inputs">
-                <input
-                  type="text"
-                  className="fluent-input store-add-name"
-                  placeholder="源名称（可选）"
-                  value={newSourceName}
-                  onChange={(e) => setNewSourceName(e.target.value)}
-                />
-                <input
-                  type="url"
-                  className="fluent-input store-add-url"
-                  placeholder="https://example.com/store.json"
-                  value={newSourceUrl}
-                  onChange={(e) => setNewSourceUrl(e.target.value)}
-                  required
-                />
-                <button type="submit" className="fluent-btn primary">
-                  <Plus size={13} />
-                  <span>添加源</span>
-                </button>
-              </div>
-            </form>
           </div>
         ) : (
           /* 3. 插件列表页（发现分类 / 已安装） */
