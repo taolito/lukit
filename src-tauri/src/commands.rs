@@ -288,16 +288,14 @@ pub async fn execute_item(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<ExecuteResponse> {
-    let (item, snapshot_apps) = {
+    let item = {
         let mut engine = state
             .search_engine
             .lock()
             .map_err(|_| LukitError::StateLock)?;
-        let item = engine
+        engine
             .record_usage(&id)
-            .ok_or_else(|| LukitError::ItemNotFound(id.clone()))?;
-        let snapshot = engine.export_indexed_apps();
-        (item, snapshot)
+            .ok_or_else(|| LukitError::ItemNotFound(id.clone()))?
     };
 
     // 记录至最近打开列表（排除扫描动作本身）
@@ -308,13 +306,8 @@ pub async fn execute_item(
         }
     }
 
-    let cache_path = state.paths.app_index_cache_path();
-    std::thread::spawn(move || {
-        let cache = AppIndexCache::new(snapshot_apps);
-        if let Err(err) = save_app_index(&cache_path, &cache) {
-            eprintln!("[lukit] failed to persist frecency cache: {err}");
-        }
-    });
+    // 防抖合并落盘：避免每次启动应用都克隆并重写整个 app_index_cache.bin
+    schedule_frecency_cache_flush(app.clone());
 
     if item.id == "cmd:rescan-apps" {
         let count = run_app_scan_now(app).await?;
@@ -454,6 +447,30 @@ pub fn hide_window(app: AppHandle) -> LukitResult<()> {
     window::hide_launcher(&app)
 }
 
+/// 延迟 6 秒合并写盘，将多次连续启动的 frecency 变更合并为单次缓存写入
+fn schedule_frecency_cache_flush(app: AppHandle) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FLUSH_GEN: AtomicU64 = AtomicU64::new(0);
+    let my_gen = FLUSH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        if FLUSH_GEN.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
+        let state = app.state::<AppState>();
+        let snapshot_apps = match state.search_engine.lock() {
+            Ok(engine) => engine.export_indexed_apps(),
+            Err(_) => return,
+        };
+        let cache_path = state.paths.app_index_cache_path();
+        let cache = AppIndexCache::new(snapshot_apps);
+        if let Err(err) = save_app_index(&cache_path, &cache) {
+            eprintln!("[lukit] failed to persist debounced frecency cache: {err}");
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn get_app_icon(exec: String, state: State<'_, AppState>) -> LukitResult<Option<String>> {
     let icon_cache_dir = state.paths.cache_dir.join("icons");
@@ -464,6 +481,28 @@ pub async fn get_app_icon(exec: String, state: State<'_, AppState>) -> LukitResu
     .ok()
     .flatten();
     Ok(uri)
+}
+
+#[tauri::command]
+pub async fn get_app_icons_batch(
+    execs: Vec<String>,
+    state: State<'_, AppState>,
+) -> LukitResult<std::collections::HashMap<String, Option<String>>> {
+    let icon_cache_dir = state.paths.cache_dir.join("icons");
+    let map = tauri::async_runtime::spawn_blocking(move || {
+        let mut out = std::collections::HashMap::with_capacity(execs.len());
+        for exec in execs {
+            if out.contains_key(&exec) {
+                continue;
+            }
+            let uri = scanner::icon::extract_app_icon_data_uri(&exec, &icon_cache_dir);
+            out.insert(exec, uri);
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+    Ok(map)
 }
 
 #[tauri::command]

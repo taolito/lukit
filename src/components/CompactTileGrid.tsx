@@ -14,62 +14,28 @@ interface CompactTileGridProps {
 }
 
 const iconCache = new Map<string, string | null>();
-const iconPending = new Map<string, Promise<string | null>>();
+const iconInflight = new Set<string>();
 
-function fetchAppIconCached(target: string): Promise<string | null> {
-  if (iconCache.has(target)) {
-    return Promise.resolve(iconCache.get(target) ?? null);
-  }
-  const inflight = iconPending.get(target);
-  if (inflight) return inflight;
-
-  const promise = invoke<string | null>("get_app_icon", { exec: target })
-    .then((uri) => {
-      iconCache.set(target, uri ?? null);
-      iconPending.delete(target);
-      return uri ?? null;
-    })
-    .catch(() => {
-      iconCache.set(target, null);
-      iconPending.delete(target);
-      return null;
-    });
-
-  iconPending.set(target, promise);
-  return promise;
+function resolveIconTarget(item: SearchItem): string | null {
+  return item.category === "app"
+    ? item.icon && item.icon !== "app"
+      ? item.icon
+      : item.exec ?? null
+    : null;
 }
 
-const TileIcon: React.FC<{ item: SearchItem }> = ({ item }) => {
-  // 系统应用优先使用显式指定的 icon 资源（如 shell32.dll,21 / control.exe），普通应用使用 exec (.lnk/.exe)
-  const iconTarget =
-    item.category === "app"
-      ? item.icon && item.icon !== "app"
-        ? item.icon
-        : item.exec ?? null
-      : null;
-
-  const [iconUri, setIconUri] = useState<string | null>(() => {
-    if (!iconTarget) return null;
-    return iconCache.get(iconTarget) ?? null;
-  });
+const TileIcon: React.FC<{ item: SearchItem; iconVersion: number }> = ({
+  item,
+  iconVersion,
+}) => {
+  const iconTarget = resolveIconTarget(item);
+  const [broken, setBroken] = useState(false);
 
   useEffect(() => {
-    if (!iconTarget) {
-      setIconUri(null);
-      return;
-    }
-    if (iconCache.has(iconTarget)) {
-      setIconUri(iconCache.get(iconTarget) ?? null);
-      return;
-    }
-    let cancelled = false;
-    fetchAppIconCached(iconTarget).then((uri) => {
-      if (!cancelled) setIconUri(uri);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [iconTarget]);
+    setBroken(false);
+  }, [iconTarget, iconVersion]);
+
+  const iconUri = !broken && iconTarget ? iconCache.get(iconTarget) ?? null : null;
 
   if (iconUri) {
     return (
@@ -79,7 +45,7 @@ const TileIcon: React.FC<{ item: SearchItem }> = ({ item }) => {
           alt=""
           className="tile-app-img"
           draggable={false}
-          onError={() => setIconUri(null)}
+          onError={() => setBroken(true)}
         />
       </div>
     );
@@ -104,6 +70,45 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
   onSelect,
   onExecute,
 }) => {
+  const [iconVersion, setIconVersion] = useState(0);
+
+  // 将当前页所有未命中缓存的图标合并为单次 get_app_icons_batch IPC 请求
+  useEffect(() => {
+    const missing: string[] = [];
+    for (const entry of items) {
+      const target = resolveIconTarget(entry.item);
+      if (target && !iconCache.has(target) && !iconInflight.has(target)) {
+        missing.push(target);
+        iconInflight.add(target);
+      }
+    }
+    if (missing.length === 0) return;
+
+    let cancelled = false;
+    invoke<Record<string, string | null>>("get_app_icons_batch", {
+      execs: missing,
+    })
+      .then((res) => {
+        for (const target of missing) {
+          iconCache.set(target, res[target] ?? null);
+          iconInflight.delete(target);
+        }
+        if (!cancelled) {
+          setIconVersion((v) => v + 1);
+        }
+      })
+      .catch(() => {
+        for (const target of missing) {
+          iconCache.set(target, null);
+          iconInflight.delete(target);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [items]);
+
   if (items.length === 0) {
     return (
       <div className="empty-state">
@@ -141,7 +146,7 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
                 )
               }
             >
-              <TileIcon item={entry.item} />
+              <TileIcon item={entry.item} iconVersion={iconVersion} />
               <span className="tile-label">{entry.item.title}</span>
             </button>
           );
