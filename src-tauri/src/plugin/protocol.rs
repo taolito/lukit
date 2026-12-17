@@ -1,7 +1,35 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::SystemTime;
 
 use tauri::http::{header, Response, StatusCode};
+
+const MAX_CACHED_ASSET_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_ASSET_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+struct CachedAsset {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    mime: &'static str,
+    mtime: Option<SystemTime>,
+}
+
+static ASSET_CACHE: OnceLock<RwLock<HashMap<(PathBuf, String, String), CachedAsset>>> =
+    OnceLock::new();
+
+fn asset_cache() -> &'static RwLock<HashMap<(PathBuf, String, String), CachedAsset>> {
+    ASSET_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 当插件安装、升级、卸载或启停时清理对应数据目录的静态资源内存缓存
+pub fn invalidate_asset_cache(paths: &LukitPaths) {
+    if let Ok(mut guard) = asset_cache().write() {
+        guard.retain(|(root, _, _), _| root != &paths.root);
+    }
+}
 
 use crate::plugin::cache::is_plugin_enabled_cached;
 use crate::paths::LukitPaths;
@@ -34,6 +62,16 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
         return text_response(StatusCode::FORBIDDEN, "Plugin is not enabled");
     }
 
+    let cache_key = (paths.root.clone(), plugin_id.clone(), rel_path.clone());
+    if let Ok(guard) = asset_cache().read() {
+        if let Some(cached) = guard.get(&cache_key) {
+            let current_mtime = fs::metadata(&cached.path).and_then(|m| m.modified()).ok();
+            if current_mtime.is_some() && current_mtime == cached.mtime {
+                return build_asset_response(cached.mime, cached.bytes.clone());
+            }
+        }
+    }
+
     let Some(target_file) = resolve_safe_asset_path(&paths.plugin_dir(&plugin_id), &rel_path) else {
         return text_response(StatusCode::FORBIDDEN, "Access denied");
     };
@@ -41,19 +79,41 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
     match fs::read(&target_file) {
         Ok(bytes) => {
             let mime = guess_mime(&target_file);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header(
-                    header::CONTENT_SECURITY_POLICY,
-                    "default-src 'self' plugin: http://plugin.localhost https://plugin.localhost; style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost; script-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost;",
-                )
-                .body(bytes)
-                .unwrap_or_else(|_| Response::new(Vec::new()))
+            if bytes.len() <= MAX_CACHED_ASSET_BYTES {
+                let mtime = fs::metadata(&target_file).and_then(|m| m.modified()).ok();
+                if let Ok(mut guard) = asset_cache().write() {
+                    if guard.len() >= MAX_CACHED_ASSET_ENTRIES {
+                        guard.clear();
+                    }
+                    guard.insert(
+                        cache_key,
+                        CachedAsset {
+                            path: target_file,
+                            bytes: bytes.clone(),
+                            mime,
+                            mtime,
+                        },
+                    );
+                }
+            }
+            build_asset_response(mime, bytes)
         }
         Err(_) => text_response(StatusCode::NOT_FOUND, "Plugin asset not found"),
     }
+}
+
+fn build_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "private, max-age=300")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self' plugin: http://plugin.localhost https://plugin.localhost; style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost; script-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost;",
+        )
+        .body(bytes)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
 fn parse_plugin_uri(uri: &str) -> Option<(String, String)> {

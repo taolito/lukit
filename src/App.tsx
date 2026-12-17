@@ -11,7 +11,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
-import { CompactTileGrid } from "./components/CompactTileGrid";
+import { CompactTileGrid, seedIconCache } from "./components/CompactTileGrid";
 import { PluginHostView } from "./components/PluginHostView";
 
 const SettingsView = lazy(() =>
@@ -104,6 +104,9 @@ export function App() {
   const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
   const noticeTimerRef = useRef<number | null>(null);
   const lastHeightRef = useRef<number>(0);
+  const resizeRafRef = useRef<number | null>(null);
+  const isComposingRef = useRef<boolean>(false);
+  const searchTimerRef = useRef<number | null>(null);
   const searchSeqRef = useRef<number>(0);
 
   queryRef.current = query;
@@ -155,7 +158,13 @@ export function App() {
     const rounded = Math.ceil(height);
     if (!force && rounded === lastHeightRef.current) return;
     lastHeightRef.current = rounded;
-    invoke("resize_window", { height: rounded }).catch(() => {});
+    if (resizeRafRef.current !== null) {
+      window.cancelAnimationFrame(resizeRafRef.current);
+    }
+    resizeRafRef.current = window.requestAnimationFrame(() => {
+      resizeRafRef.current = null;
+      invoke("resize_window", { height: rounded }).catch(() => {});
+    });
   }, []);
 
   const flashStatus = useCallback((msg: string, ms = 2800) => {
@@ -211,14 +220,36 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    invoke<LukitConfig>("get_config")
-      .then((cfg) => {
-        setConfig(cfg);
-        setResolvedTheme(applyAppearanceToRoot(cfg));
+    interface BootstrapState {
+      config: LukitConfig;
+      recentItems: SearchResult[];
+      indexStats: IndexStats;
+      recentIcons: Record<string, string | null>;
+    }
+    invoke<BootstrapState>("get_bootstrap_state")
+      .then((boot) => {
+        seedIconCache(boot.recentIcons);
+        setConfig(boot.config);
+        setResolvedTheme(applyAppearanceToRoot(boot.config));
+        setRecentItems(boot.recentItems);
+        setAppCount(boot.indexStats.appCount);
+        setDataRoot(boot.indexStats.dataRoot);
       })
-      .catch(() => setResolvedTheme(applyAppearanceToRoot(DEFAULT_CONFIG)));
-    loadRecent();
-    refreshStats();
+      .catch(() => {
+        setResolvedTheme(applyAppearanceToRoot(DEFAULT_CONFIG));
+        loadRecent();
+        refreshStats();
+      });
+    return () => {
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
+    };
   }, [loadRecent, refreshStats]);
 
   useEffect(() => {
@@ -271,9 +302,19 @@ export function App() {
   );
 
   useEffect(() => {
-    if (mode === "search") {
-      runSearch(query);
+    if (mode !== "search") return;
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
     }
+    if (isComposingRef.current && query.trim().length > 0) {
+      searchTimerRef.current = window.setTimeout(() => {
+        searchTimerRef.current = null;
+        runSearch(query);
+      }, 60);
+      return;
+    }
+    runSearch(query);
   }, [mode, query, runSearch]);
 
   // 确定性一步到位调整窗口高度，避免 ResizeObserver 往返造成缓慢拉长
@@ -524,6 +565,16 @@ export function App() {
         menuOpen={menuOpen}
         inputRef={inputRef}
         onChange={isGlobalSearch ? setQuery : setPluginInput}
+        onCompositionChange={(composing, val) => {
+          isComposingRef.current = composing;
+          if (!composing && isGlobalSearch) {
+            if (searchTimerRef.current !== null) {
+              window.clearTimeout(searchTimerRef.current);
+              searchTimerRef.current = null;
+            }
+            runSearch(val);
+          }
+        }}
         onExitPlugin={exitPluginMode}
         onToggleMenu={() => setMenuOpen((prev) => !prev)}
         onCloseMenu={() => setMenuOpen(false)}
