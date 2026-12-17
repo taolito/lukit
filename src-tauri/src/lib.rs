@@ -8,6 +8,7 @@ mod hotkey;
 mod paths;
 mod plugin;
 mod scanner;
+mod secrets;
 mod search;
 mod store;
 mod sync;
@@ -110,6 +111,11 @@ pub fn run() {
             commands::list_installed_plugins,
             commands::toggle_plugin_enabled,
             commands::uninstall_plugin,
+            commands::get_plugin_settings,
+            commands::save_plugin_settings,
+            commands::set_plugin_secret_from_host,
+            commands::list_plugin_secrets_meta,
+            commands::delete_plugin_secret_from_host,
         ])
         .on_window_event(|win, event| {
             if let WindowEvent::Focused(false) = event {

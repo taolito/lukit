@@ -13,6 +13,7 @@ use crate::crypto::{
 };
 use crate::sync::{self, SyncReport};
 use crate::config::{
+    load_config, write_json_atomic,
     load_enabled_plugins, load_stores, record_recent_id, save_config, save_enabled_plugins,
     save_stores, validate_store_url, LukitConfig, StoreSource, WebDavConfig,
 };
@@ -25,6 +26,7 @@ use crate::plugin::manifest::{
 };
 use crate::plugin::protocol::build_plugin_entry_url;
 use crate::scanner;
+use crate::secrets::{self, SecretMetadata};
 use crate::search::engine::{SearchEngine, SearchOptions, SearchResult};
 use crate::store::{
     download_and_install_plugin, fetch_aggregated_catalog, StoreCatalogResponse, StorePluginEntry,
@@ -492,6 +494,8 @@ pub async fn install_store_plugin(
         cmds,
         regex_cmds,
         default_feature_code,
+        settings_schema: manifest.settings_schema,
+        has_sidecar: manifest.sidecar.is_some(),
     })
 }
 
@@ -701,4 +705,158 @@ pub fn decrypt_sync_secret(
     state: State<'_, AppState>,
 ) -> LukitResult<String> {
     decrypt_secret(&state.paths, &ciphertext)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingsPayload {
+    pub schema: Vec<crate::plugin::manifest::PluginSettingField>,
+    pub values: serde_json::Map<String, Value>,
+    pub secret_previews: serde_json::Map<String, Value>,
+}
+
+#[tauri::command]
+pub fn get_plugin_settings(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> LukitResult<PluginSettingsPayload> {
+    validate_plugin_id(&plugin_id)?;
+    let manifest_path = state.paths.plugin_dir(&plugin_id).join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|_| LukitError::PluginNotEnabled(plugin_id.clone()))?;
+    let manifest: PluginManifest = serde_json::from_str(&raw)?;
+
+    let local_data: serde_json::Map<String, Value> = fs::read_to_string(
+        state.paths.plugin_dir(&plugin_id).join("data.json"),
+    )
+    .ok()
+    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    .and_then(|v| v.as_object().cloned())
+    .unwrap_or_default();
+
+    let sync_data: serde_json::Map<String, Value> =
+        sync::read_plugin_sync_data(&state.paths, &plugin_id)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+
+    let secret_meta = secrets::list_plugin_secrets(&state.paths, &plugin_id)?;
+    let mut secret_previews = serde_json::Map::new();
+    for m in secret_meta {
+        secret_previews.insert(m.key, Value::String(m.masked_preview));
+    }
+
+    let mut values = serde_json::Map::new();
+    for field in &manifest.settings_schema {
+        if field.secret {
+            // 凭证字段永不向设置 UI 回传明文，仅返回脱敏摘要于 secret_previews
+            continue;
+        }
+        let val = if field.sync {
+            sync_data.get(&field.key).cloned()
+        } else {
+            local_data.get(&field.key).cloned()
+        }
+        .or_else(|| field.default_value.clone())
+        .unwrap_or(Value::Null);
+        values.insert(field.key.clone(), val);
+    }
+
+    Ok(PluginSettingsPayload {
+        schema: manifest.settings_schema,
+        values,
+        secret_previews,
+    })
+}
+
+#[tauri::command]
+pub fn save_plugin_settings(
+    plugin_id: String,
+    values: serde_json::Map<String, Value>,
+    state: State<'_, AppState>,
+) -> LukitResult<PluginSettingsPayload> {
+    validate_plugin_id(&plugin_id)?;
+    let manifest_path = state.paths.plugin_dir(&plugin_id).join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|_| LukitError::PluginNotEnabled(plugin_id.clone()))?;
+    let manifest: PluginManifest = serde_json::from_str(&raw)?;
+
+    let local_path = state.paths.plugin_dir(&plugin_id).join("data.json");
+    let mut local_data: serde_json::Map<String, Value> = fs::read_to_string(&local_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let mut sync_data: serde_json::Map<String, Value> =
+        sync::read_plugin_sync_data(&state.paths, &plugin_id)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+
+    let mut touched_local = false;
+    let mut touched_sync = false;
+
+    for field in &manifest.settings_schema {
+        let Some(v) = values.get(&field.key) else {
+            continue;
+        };
+        if field.secret {
+            // 仅当用户输入了非空新凭证时更新加密托管库
+            if let Some(plain) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                secrets::set_plugin_secret(
+                    &state.paths,
+                    &plugin_id,
+                    &field.key,
+                    Some(&field.label),
+                    plain,
+                )?;
+            }
+        } else if field.sync {
+            sync_data.insert(field.key.clone(), v.clone());
+            touched_sync = true;
+        } else {
+            local_data.insert(field.key.clone(), v.clone());
+            touched_local = true;
+        }
+    }
+
+    if touched_local {
+        write_json_atomic(&local_path, &Value::Object(local_data))?;
+    }
+    if touched_sync {
+        let cfg = load_config(&state.paths);
+        let max_bytes = sync::max_plugin_sync_bytes(&cfg);
+        sync::write_plugin_sync_data(&state.paths, &plugin_id, &Value::Object(sync_data), max_bytes)?;
+    }
+
+    get_plugin_settings(plugin_id, state)
+}
+
+#[tauri::command]
+pub fn set_plugin_secret_from_host(
+    plugin_id: String,
+    key: String,
+    label: Option<String>,
+    plaintext: String,
+    state: State<'_, AppState>,
+) -> LukitResult<SecretMetadata> {
+    secrets::set_plugin_secret(&state.paths, &plugin_id, &key, label.as_deref(), &plaintext)
+}
+
+#[tauri::command]
+pub fn list_plugin_secrets_meta(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> LukitResult<Vec<SecretMetadata>> {
+    secrets::list_plugin_secrets(&state.paths, &plugin_id)
+}
+
+#[tauri::command]
+pub fn delete_plugin_secret_from_host(
+    plugin_id: String,
+    key: String,
+    state: State<'_, AppState>,
+) -> LukitResult<bool> {
+    secrets::delete_plugin_secret(&state.paths, &plugin_id, &key)
 }

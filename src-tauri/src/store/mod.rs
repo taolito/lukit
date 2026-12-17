@@ -38,7 +38,16 @@ pub struct StorePluginEntry {
     pub regex_cmds: Vec<String>,
     #[serde(default)]
     pub detail_description: Option<String>,
+    /// 可选仓库签名（Ed25519 签名元数据，预留给签名商店源校验）
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub signing_key_id: Option<String>,
 }
+
+const MAX_ZIP_ENTRIES: usize = 500;
+const MAX_SINGLE_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_TOTAL_EXTRACTED_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,8 +212,27 @@ pub fn install_plugin_from_zip_bytes(
         let cursor = Cursor::new(zip_bytes);
         let mut archive = ZipArchive::new(cursor)?;
 
+        if archive.len() > MAX_ZIP_ENTRIES {
+            return Err(LukitError::InvalidPluginPackage(format!(
+                "插件包文件数量超出上限（最多 {} 个条目）",
+                MAX_ZIP_ENTRIES
+            )));
+        }
+        let mut total_extracted: u64 = 0;
+
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
+            if file.size() > MAX_SINGLE_FILE_BYTES {
+                return Err(LukitError::InvalidPluginPackage(
+                    "检测到单文件体积超出安全上限（防解压炸弹保护）".to_string(),
+                ));
+            }
+            total_extracted = total_extracted.saturating_add(file.size());
+            if total_extracted > MAX_TOTAL_EXTRACTED_BYTES {
+                return Err(LukitError::InvalidPluginPackage(
+                    "插件包解压后总体积超出 50 MB 安全上限（防解压炸弹保护）".to_string(),
+                ));
+            }
             let Some(enclosed) = file.enclosed_name().map(|p| p.to_path_buf()) else {
                 return Err(LukitError::InvalidPluginPackage(
                     "检测到非法路径穿越条目（Zip Slip）".to_string(),
@@ -262,6 +290,17 @@ pub fn install_plugin_from_zip_bytes(
         }
 
         if had_existing {
+            // 升级覆盖时保留用户本地数据（data.json、sync-data.json、blobs/）
+            for keep in ["data.json", "sync-data.json"] {
+                let prev = backup_dir.join(keep);
+                if prev.exists() && !target_dir.join(keep).exists() {
+                    let _ = fs::copy(&prev, target_dir.join(keep));
+                }
+            }
+            let prev_blobs = backup_dir.join("blobs");
+            if prev_blobs.is_dir() && !target_dir.join("blobs").exists() {
+                let _ = fs::rename(&prev_blobs, target_dir.join("blobs"));
+            }
             let _ = fs::remove_dir_all(&backup_dir);
         }
 

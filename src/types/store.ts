@@ -1,3 +1,26 @@
+export interface PluginSettingOption {
+  label: string;
+  value: string;
+}
+
+export interface PluginSettingField {
+  key: string;
+  label: string;
+  type: "text" | "password" | "boolean" | "number" | "select";
+  description?: string;
+  placeholder?: string;
+  defaultValue?: unknown;
+  options?: PluginSettingOption[];
+  secret?: boolean;
+  sync?: boolean;
+}
+
+export interface PluginSettingsPayload {
+  schema: PluginSettingField[];
+  values: Record<string, unknown>;
+  secretPreviews: Record<string, string>;
+}
+
 export interface StoreSource {
   id: string;
   name: string;
@@ -51,4 +74,6 @@ export interface InstalledPluginSummary {
   cmds?: string[];
   regexCmds?: string[];
   defaultFeatureCode?: string;
+  settingsSchema?: PluginSettingField[];
+  hasSidecar?: boolean;
 }

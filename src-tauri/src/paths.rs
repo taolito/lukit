@@ -56,6 +56,16 @@ impl LukitPaths {
         self.root.join("sync-key.json")
     }
 
+    /// 宿主隔离加密托管的插件凭证库（仅存本地，永不上传 WebDAV）
+    pub fn secrets_vault_path(&self) -> PathBuf {
+        self.root.join("secrets.vault.json")
+    }
+
+    /// 插件受控 Sidecar 原生可执行文件目录
+    pub fn plugin_bin_dir(&self, plugin_id: &str) -> PathBuf {
+        self.plugin_dir(plugin_id).join("bin")
+    }
+
     pub fn plugin_dir(&self, plugin_id: &str) -> PathBuf {
         self.plugins_dir.join(plugin_id)
     }

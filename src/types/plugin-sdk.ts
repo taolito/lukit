@@ -104,6 +104,34 @@ export interface ThemeInfo {
   accent: string;
 }
 
+export interface SecretMetadata {
+  key: string;
+  label: string;
+  maskedPreview: string;
+  updatedAt: number;
+}
+
+export interface SecretRequestInputOptions {
+  key: string;
+  label?: string;
+  description?: string;
+  placeholder?: string;
+}
+
+export interface SecretRequestInputResult {
+  saved: boolean;
+  canceled: boolean;
+  key?: string;
+  label?: string;
+  maskedPreview?: string;
+  updatedAt?: number;
+}
+
+export interface SidecarInvokeOptions {
+  method: string;
+  params?: Record<string, unknown>;
+}
+
 export interface LukitPluginPermissionMap {
   // === P0 基础能力 ===
   "clipboard.read": { args: Record<string, never>; result: { text: string } };
@@ -201,6 +229,28 @@ export interface LukitPluginPermissionMap {
   "screen.capture": {
     args: ScreenCaptureOptions;
     result: ClipboardImageResult;
+  };
+
+  // === P2/P3 宿主隔离凭证与 Sidecar 原生协议 ===
+  "secrets.requestInput": {
+    args: SecretRequestInputOptions;
+    result: SecretRequestInputResult;
+  };
+  "secrets.list": {
+    args: Record<string, never>;
+    result: { items: SecretMetadata[] };
+  };
+  "secrets.delete": {
+    args: { key: string };
+    result: { ok: boolean; deleted: boolean };
+  };
+  "secrets.get": {
+    args: { key: string };
+    result: { exists: boolean; value: string | null };
+  };
+  "sidecar.invoke": {
+    args: SidecarInvokeOptions;
+    result: unknown;
   };
 
   // === 配置、同步与加密 ===

@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -20,6 +20,7 @@ use crate::crypto::{
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
+use crate::secrets;
 use crate::sync::{
     delete_plugin_sync_data, max_plugin_sync_bytes, plugin_sync_used_bytes, read_plugin_sync_data,
     write_plugin_sync_data,
@@ -1007,11 +1008,27 @@ async fn handle_http_fetch(
 
     let mut req = client.request(method, parsed);
 
+    let can_inject_secrets = manifest
+        .permissions
+        .iter()
+        .any(|p| p == "secrets.use" || p == "secrets.manage");
+
     if let Some(hdr_obj) = payload.get("headers").and_then(|v| v.as_object()) {
         let mut headers = HeaderMap::new();
         for (k, v) in hdr_obj {
             if let (Ok(name), Some(val_str)) = (HeaderName::from_bytes(k.as_bytes()), v.as_str()) {
-                if let Ok(val) = HeaderValue::from_str(val_str) {
+                let resolved = if val_str.contains("{{secret:") {
+                    if !can_inject_secrets {
+                        return Err(LukitError::PermissionDenied {
+                            plugin_id: plugin_id.to_string(),
+                            permission: "secrets.use".to_string(),
+                        });
+                    }
+                    secrets::resolve_secret_placeholders(paths, plugin_id, val_str)?.0
+                } else {
+                    val_str.to_string()
+                };
+                if let Ok(val) = HeaderValue::from_str(&resolved) {
                     headers.insert(name, val);
                 }
             }
@@ -1021,7 +1038,18 @@ async fn handle_http_fetch(
 
     if let Some(body) = payload.get("body") {
         if let Some(s) = body.as_str() {
-            req = req.body(s.to_string());
+            let resolved_body = if s.contains("{{secret:") {
+                if !can_inject_secrets {
+                    return Err(LukitError::PermissionDenied {
+                        plugin_id: plugin_id.to_string(),
+                        permission: "secrets.use".to_string(),
+                    });
+                }
+                secrets::resolve_secret_placeholders(paths, plugin_id, s)?.0
+            } else {
+                s.to_string()
+            };
+            req = req.body(resolved_body);
         } else if !body.is_null() {
             req = req.json(body);
         }
@@ -1469,6 +1497,123 @@ pub fn dispatch_plugin_action(
                 "stdout": String::from_utf8_lossy(&output.stdout),
                 "stderr": String::from_utf8_lossy(&output.stderr),
             }))
+        }
+        // 宿主隔离加密凭证管理（参考 DBX 凭证边界，仅返回脱敏摘要）
+        "secrets.list" => {
+            if verify_plugin_permission(paths, plugin_id, "secrets.use").is_err() {
+                verify_plugin_permission(paths, plugin_id, "secrets.manage")?;
+            }
+            let items = secrets::list_plugin_secrets(paths, plugin_id)?;
+            Ok(json!({ "items": items }))
+        }
+        "secrets.delete" => {
+            verify_plugin_permission(paths, plugin_id, "secrets.manage")?;
+            let key = payload
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("secrets.delete 缺少参数 key".into()))?;
+            let deleted = secrets::delete_plugin_secret(paths, plugin_id, key)?;
+            Ok(json!({ "ok": true, "deleted": deleted }))
+        }
+        "secrets.get" => {
+            verify_plugin_permission(paths, plugin_id, "secrets.read")?;
+            let key = payload
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("secrets.get 缺少参数 key".into()))?;
+            let val = secrets::get_plugin_secret_plaintext(paths, plugin_id, key)?;
+            Ok(json!({ "exists": val.is_some(), "value": val }))
+        }
+        // 参考 DBX Sidecar Protocol v1：单次受控 JSON-RPC 2.0 本地二进制调用
+        "sidecar.invoke" => {
+            let manifest = verify_plugin_permission(paths, plugin_id, "sidecar.exec")?;
+            let spec = manifest.sidecar.ok_or_else(|| {
+                LukitError::InvalidPluginAction("该插件未在 manifest.json 中声明 sidecar".into())
+            })?;
+            let method = payload
+                .get("method")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("sidecar.invoke 缺少字符串参数 method".into())
+                })?;
+            let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            let bin_dir = paths.plugin_bin_dir(plugin_id);
+            let canonical_bin_dir = fs::canonicalize(&bin_dir).map_err(|_| {
+                LukitError::InvalidPluginAction("插件 bin 目录不存在".into())
+            })?;
+            let entry_path = fs::canonicalize(bin_dir.join(&spec.entry)).map_err(|_| {
+                LukitError::InvalidPluginAction(format!("Sidecar 可执行文件不存在：{}", spec.entry))
+            })?;
+            if !entry_path.starts_with(&canonical_bin_dir) {
+                return Err(LukitError::InvalidPluginAction(
+                    "Sidecar 路径越界：必须位于插件 bin/ 目录内".into(),
+                ));
+            }
+
+            let rpc_req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            });
+            let mut child = Command::new(&entry_path)
+                .current_dir(&canonical_bin_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+
+            if let Some(mut stdin) = child.stdin.take() {
+                let req_bytes = serde_json::to_vec(&rpc_req)?;
+                stdin.write_all(&req_bytes)?;
+                stdin.write_all(b"
+")?;
+            }
+
+            let timeout_ms = spec.timeout_ms.unwrap_or(15_000).clamp(1_000, 60_000);
+            let start = std::time::Instant::now();
+            let status = loop {
+                if let Some(s) = child.try_wait()? {
+                    break s;
+                }
+                if start.elapsed() > Duration::from_millis(timeout_ms) {
+                    let _ = child.kill();
+                    return Err(LukitError::InvalidPluginAction(format!(
+                        "Sidecar 调用超时（>{timeout_ms} ms）"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+
+            let mut stdout_buf = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                out.by_ref().take(4 * 1024 * 1024).read_to_end(&mut stdout_buf)?;
+            }
+            let mut stderr_buf = Vec::new();
+            if let Some(mut err) = child.stderr.take() {
+                err.by_ref().take(256 * 1024).read_to_end(&mut stderr_buf)?;
+            }
+
+            if !status.success() {
+                let err_msg = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+                return Err(LukitError::InvalidPluginAction(format!(
+                    "Sidecar 退出异常（code {:?}）：{}",
+                    status.code(),
+                    err_msg
+                )));
+            }
+
+            let parsed: Value = serde_json::from_slice(&stdout_buf).map_err(|e| {
+                LukitError::InvalidPluginAction(format!("Sidecar 返回非合法 JSON-RPC 响应：{e}"))
+            })?;
+            if let Some(rpc_err) = parsed.get("error") {
+                return Err(LukitError::InvalidPluginAction(format!(
+                    "Sidecar RPC 错误：{rpc_err}"
+                )));
+            }
+            Ok(parsed.get("result").cloned().unwrap_or(parsed))
         }
         other => Err(LukitError::InvalidPluginAction(other.to_string())),
     }
