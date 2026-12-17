@@ -8,6 +8,7 @@ interface CompactTileGridProps {
   selectedIndex: number;
   sectionLabel?: string;
   emptyText?: string;
+  scrollable?: boolean;
   onSelect: (index: number) => void;
   onExecute: (id: string, matchedByRegex?: boolean) => void;
 }
@@ -99,6 +100,7 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
   selectedIndex,
   sectionLabel,
   emptyText = "未找到匹配的应用或插件",
+  scrollable = false,
   onSelect,
   onExecute,
 }) => {
@@ -111,7 +113,7 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
   }
 
   return (
-    <div className="tile-section">
+    <div className={`tile-section ${scrollable ? "is-scrollable" : ""}`}>
       {sectionLabel && (
         <div className="tile-section-header">{sectionLabel}</div>
       )}
