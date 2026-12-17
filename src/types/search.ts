@@ -40,4 +40,5 @@ export interface IndexStats {
   totalCount: number;
   appCount: number;
   cachePath: string;
+  dataRoot: string;
 }

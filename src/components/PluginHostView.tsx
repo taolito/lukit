@@ -94,7 +94,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
         className="plugin-sandbox-frame"
         title={session.name}
         src={session.entryUrl}
-        sandbox="allow-scripts allow-forms"
+        sandbox="allow-scripts allow-forms allow-same-origin"
       />
     </div>
   );

@@ -76,10 +76,17 @@ pub fn launch_app(exec: &str, args: &[String], working_dir: Option<&str>) -> Luk
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", exec]).args(args);
+        cmd.args(["/C", "start", "", exec])
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW);
         if let Some(dir) = working_dir {
-            cmd.current_dir(dir);
+            if std::path::Path::new(dir).exists() {
+                cmd.current_dir(dir);
+            }
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
