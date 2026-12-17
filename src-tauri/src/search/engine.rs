@@ -318,137 +318,285 @@ impl SearchEngine {
         }
 
         let pattern = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
-        let mut results = Vec::new();
+        let q_lower = trimmed.to_lowercase();
+        let q_chars = q_lower.chars().count();
+
+        struct RankedResult {
+            tier: u8,
+            res: SearchResult,
+        }
+
+        let mut ranked: Vec<RankedResult> = Vec::new();
         let mut indices_buf = Vec::new();
         let matcher = &mut self.matcher;
         let utf32_buf = &mut self.utf32_buf;
 
         for idx in &self.items {
+            let mut best_tier: u8 = 0;
             let mut best_score: u32 = 0;
             let mut best_indices: Vec<u32> = Vec::new();
             let mut matched_by_regex = false;
 
+            let consider = |best_tier: &mut u8,
+                            best_score: &mut u32,
+                            best_indices: &mut Vec<u32>,
+                            tier: u8,
+                            score: u32,
+                            indices: Option<&[u32]>| {
+                if tier > *best_tier || (tier == *best_tier && score > *best_score) {
+                    *best_tier = tier;
+                    *best_score = score;
+                    if let Some(idcs) = indices {
+                        best_indices.clear();
+                        best_indices.extend_from_slice(idcs);
+                    } else {
+                        best_indices.clear();
+                    }
+                }
+            };
+
             // 1. 插件正则规则匹配（如 JSON 字符串、四则运算表达式等）
             if opts.regex_match && idx.compiled_regexes.iter().any(|re| re.is_match(trimmed)) {
                 matched_by_regex = true;
-                best_score = 1200;
+                consider(&mut best_tier, &mut best_score, &mut best_indices, 7, 1200, None);
             }
 
-            // 2. 标题与拼音/别名模糊匹配
+            // 2. 标题分层匹配（精确/前缀 Tier 6 -> 词边界连续 Tier 5 -> 连续子串 Tier 4 -> 模糊子序列 Tier 2）
+            let title_lower = idx.item.title.to_lowercase();
             indices_buf.clear();
             let title_haystack = Utf32Str::new(&idx.item.title, utf32_buf);
-            if let Some(s) = pattern.indices(title_haystack, matcher, &mut indices_buf) {
-                if s > best_score {
-                    best_score = s;
-                    indices_buf.sort_unstable();
-                    indices_buf.dedup();
-                    best_indices.clone_from(&indices_buf);
-                }
+            let title_fuzzy = pattern.indices(title_haystack, matcher, &mut indices_buf);
+            if title_fuzzy.is_some() {
+                indices_buf.sort_unstable();
+                indices_buf.dedup();
             }
 
-            if opts.pinyin {
-                if let Some(s) =
-                    Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.initials)
-                {
-                    let weighted = (s as f32 * 0.94) as u32;
-                    if weighted > best_score {
-                        best_score = weighted;
-                        best_indices.clear();
-                    }
-                }
+            if title_lower == q_lower {
+                let base = title_fuzzy.unwrap_or(200).saturating_add(300);
+                consider(
+                    &mut best_tier,
+                    &mut best_score,
+                    &mut best_indices,
+                    6,
+                    base,
+                    Some(&indices_buf),
+                );
+            } else if title_lower.starts_with(&q_lower) {
+                let base = title_fuzzy.unwrap_or(160).saturating_add(160);
+                consider(
+                    &mut best_tier,
+                    &mut best_score,
+                    &mut best_indices,
+                    6,
+                    base,
+                    Some(&indices_buf),
+                );
+            } else if let Some(whole_word) = find_word_boundary_match(&idx.item.title, &q_lower) {
+                let bonus = if whole_word { 140 } else { 80 };
+                let base = title_fuzzy.unwrap_or(120).saturating_add(bonus);
+                consider(
+                    &mut best_tier,
+                    &mut best_score,
+                    &mut best_indices,
+                    5,
+                    base,
+                    Some(&indices_buf),
+                );
+            } else if title_lower.contains(&q_lower) {
+                let base = title_fuzzy.unwrap_or(100).saturating_add(40);
+                consider(
+                    &mut best_tier,
+                    &mut best_score,
+                    &mut best_indices,
+                    4,
+                    base,
+                    Some(&indices_buf),
+                );
+            } else if let Some(s) = title_fuzzy {
+                consider(
+                    &mut best_tier,
+                    &mut best_score,
+                    &mut best_indices,
+                    2,
+                    s,
+                    Some(&indices_buf),
+                );
             }
 
+            // 3. 英文首字母缩写（如 vsc -> Visual Studio Code）
             if !idx.title_meta.acronym.is_empty() {
-                if let Some(s) =
+                if idx.title_meta.acronym == q_lower {
+                    consider(&mut best_tier, &mut best_score, &mut best_indices, 5, 220, None);
+                } else if idx.title_meta.acronym.starts_with(&q_lower) {
+                    consider(&mut best_tier, &mut best_score, &mut best_indices, 4, 170, None);
+                } else if let Some(s) =
                     Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.acronym)
                 {
-                    let weighted = (s as f32 * 0.92) as u32;
-                    if weighted > best_score {
-                        best_score = weighted;
-                        best_indices.clear();
-                    }
+                    consider(
+                        &mut best_tier,
+                        &mut best_score,
+                        &mut best_indices,
+                        2,
+                        (s as f32 * 0.90) as u32,
+                        None,
+                    );
                 }
             }
 
+            // 4. 中文拼音首字母与全拼（如 wx / weixin -> 微信）
             if opts.pinyin {
-                if let Some(s) =
-                    Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.full_pinyin)
-                {
-                    let weighted = (s as f32 * 0.88) as u32;
-                    if weighted > best_score {
-                        best_score = weighted;
-                        best_indices.clear();
+                if !idx.title_meta.initials.is_empty() {
+                    if idx.title_meta.initials == q_lower {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 5, 230, None);
+                    } else if idx.title_meta.initials.starts_with(&q_lower) {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 4, 180, None);
+                    } else if idx.title_meta.initials.contains(&q_lower) {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 3, 130, None);
+                    } else if let Some(s) =
+                        Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.initials)
+                    {
+                        consider(
+                            &mut best_tier,
+                            &mut best_score,
+                            &mut best_indices,
+                            2,
+                            (s as f32 * 0.88) as u32,
+                            None,
+                        );
+                    }
+                }
+
+                if !idx.title_meta.full_pinyin.is_empty() {
+                    if idx.title_meta.full_pinyin == q_lower {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 5, 210, None);
+                    } else if idx.title_meta.full_pinyin.starts_with(&q_lower) {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 4, 165, None);
+                    } else if idx.title_meta.full_pinyin.contains(&q_lower) {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 3, 120, None);
+                    } else if let Some(s) =
+                        Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.full_pinyin)
+                    {
+                        consider(
+                            &mut best_tier,
+                            &mut best_score,
+                            &mut best_indices,
+                            2,
+                            (s as f32 * 0.82) as u32,
+                            None,
+                        );
                     }
                 }
             }
 
-            if !idx.aliases_joined.is_empty() {
-                if let Some(s) =
-                    Self::score_field(matcher, utf32_buf, &pattern, &idx.aliases_joined)
-                {
-                    let weighted = (s as f32 * 0.84) as u32;
-                    if weighted > best_score {
-                        best_score = weighted;
-                        best_indices.clear();
+            // 5. 别名匹配：逐条检查精确/前缀/词边界/连续子串；输入长度 >= 3 时过滤跨词离散子序列误命中（如 WindowsTerminal 误命中 idea）
+            if !idx.item.aliases.is_empty() {
+                for alias in &idx.item.aliases {
+                    let alias_lower = alias.to_lowercase();
+                    if alias_lower.is_empty() {
+                        continue;
+                    }
+                    if alias_lower == q_lower {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 4, 240, None);
+                    } else if alias_lower.starts_with(&q_lower) {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 4, 185, None);
+                    } else if let Some(whole_word) = find_word_boundary_match(alias, &q_lower) {
+                        let score = if whole_word { 170 } else { 145 };
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 4, score, None);
+                    } else if alias_lower.contains(&q_lower) {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 3, 115, None);
+                    } else if q_chars <= 2 {
+                        if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, alias) {
+                            consider(
+                                &mut best_tier,
+                                &mut best_score,
+                                &mut best_indices,
+                                1,
+                                (s as f32 * 0.75) as u32,
+                                None,
+                            );
+                        }
                     }
                 }
-                if opts.pinyin {
-                    if let Some(s) = Self::score_field(
-                        matcher,
-                        utf32_buf,
-                        &pattern,
-                        &idx.aliases_meta.initials,
-                    ) {
-                        let weighted = (s as f32 * 0.82) as u32;
-                        if weighted > best_score {
-                            best_score = weighted;
-                            best_indices.clear();
+
+                if opts.pinyin && !idx.aliases_meta.initials.is_empty() {
+                    if idx.aliases_meta.initials.starts_with(&q_lower) {
+                        consider(&mut best_tier, &mut best_score, &mut best_indices, 3, 125, None);
+                    } else if q_chars <= 2 {
+                        if let Some(s) = Self::score_field(
+                            matcher,
+                            utf32_buf,
+                            &pattern,
+                            &idx.aliases_meta.initials,
+                        ) {
+                            consider(
+                                &mut best_tier,
+                                &mut best_score,
+                                &mut best_indices,
+                                1,
+                                (s as f32 * 0.70) as u32,
+                                None,
+                            );
                         }
                     }
                 }
             }
 
-            if let Some(s) = Self::score_field(matcher, utf32_buf, &pattern, &idx.item.subtitle) {
-                let weighted = (s as f32 * 0.68) as u32;
-                if weighted > best_score {
-                    best_score = weighted;
-                    best_indices.clear();
+            // 6. 副标题仅接受连续子串匹配（避免长描述产生大量离散字母误命中），固定落在最低 Tier 1
+            if !idx.item.subtitle.is_empty() {
+                let sub_lower = idx.item.subtitle.to_lowercase();
+                if sub_lower.contains(&q_lower) {
+                    let s = Self::score_field(matcher, utf32_buf, &pattern, &idx.item.subtitle)
+                        .unwrap_or(60);
+                    consider(
+                        &mut best_tier,
+                        &mut best_score,
+                        &mut best_indices,
+                        1,
+                        (s as f32 * 0.65) as u32,
+                        None,
+                    );
                 }
             }
 
-            if best_score > 0 {
+            if best_tier > 0 && best_score > 0 {
                 let frecency_bonus = if opts.frecency {
-                    idx.item.frecency.min(100) * 2
+                    damped_frecency_bonus(idx.item.frecency, best_tier)
                 } else {
                     0
                 };
-                results.push(SearchResult {
-                    item: idx.item.clone(),
-                    score: best_score.saturating_add(frecency_bonus),
-                    matched_indices: best_indices,
-                    matched_by_regex,
+                ranked.push(RankedResult {
+                    tier: best_tier,
+                    res: SearchResult {
+                        item: idx.item.clone(),
+                        score: best_score.saturating_add(frecency_bonus),
+                        matched_indices: best_indices,
+                        matched_by_regex,
+                    },
                 });
             }
         }
 
-        // 排序规则：正则精确命中的插件最优先，其余严格遵循本地应用排在插件与系统命令之前
-        results.sort_by(|a, b| {
-            b.matched_by_regex
-                .cmp(&a.matched_by_regex)
+        // 排序规则：正则精确命中 > 本地应用优先 > 匹配质量分层 (tier) > 综合分（含对数阻尼常用度）> 标题更短者优先
+        ranked.sort_by(|a, b| {
+            b.res
+                .matched_by_regex
+                .cmp(&a.res.matched_by_regex)
                 .then_with(|| {
                     if opts.apps_first {
-                        let a_app = a.item.category == ItemCategory::App;
-                        let b_app = b.item.category == ItemCategory::App;
+                        let a_app = a.res.item.category == ItemCategory::App;
+                        let b_app = b.res.item.category == ItemCategory::App;
                         b_app.cmp(&a_app)
                     } else {
                         std::cmp::Ordering::Equal
                     }
                 })
-                .then_with(|| b.score.cmp(&a.score))
-                .then_with(|| a.item.title.cmp(&b.item.title))
+                .then_with(|| b.tier.cmp(&a.tier))
+                .then_with(|| b.res.score.cmp(&a.res.score))
+                .then_with(|| a.res.item.title.chars().count().cmp(&b.res.item.title.chars().count()))
+                .then_with(|| a.res.item.title.cmp(&b.res.item.title))
         });
-        results.truncate(limit);
-        results
+        ranked.truncate(limit);
+        ranked.into_iter().map(|r| r.res).collect()
     }
 
     fn score_field(
@@ -468,6 +616,71 @@ impl SearchEngine {
         let entry = self.items.iter_mut().find(|i| i.item.id == id)?;
         entry.item.frecency = entry.item.frecency.saturating_add(10);
         Some(entry.item.clone())
+    }
+}
+
+/// 检查 `q_lower` 是否在 `text` 中以词边界（空格/标点后、驼峰大写处或 CJK/ASCII 边界）作为连续子串出现；
+/// 返回 `Some(true)` 表示同时是完整词边界，`Some(false)` 表示词首前缀匹配，`None` 表示未在词边界连续命中。
+fn find_word_boundary_match(text: &str, q_lower: &str) -> Option<bool> {
+    if q_lower.is_empty() || text.is_empty() {
+        return None;
+    }
+    let orig_chars: Vec<char> = text.chars().collect();
+    let lower_chars: Vec<char> = orig_chars
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let q_chars: Vec<char> = q_lower.chars().collect();
+    if q_chars.len() > lower_chars.len() {
+        return None;
+    }
+
+    let mut best: Option<bool> = None;
+    for i in 0..=(lower_chars.len() - q_chars.len()) {
+        if lower_chars[i..i + q_chars.len()] != q_chars[..] {
+            continue;
+        }
+        let is_start_boundary = if i == 0 {
+            true
+        } else {
+            let prev = orig_chars[i - 1];
+            let curr = orig_chars[i];
+            !prev.is_alphanumeric()
+                || (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+                || (!prev.is_ascii() && curr.is_ascii_alphanumeric())
+        };
+        if !is_start_boundary {
+            continue;
+        }
+        let end_idx = i + q_chars.len();
+        let is_end_boundary = if end_idx == orig_chars.len() {
+            true
+        } else {
+            let last = orig_chars[end_idx - 1];
+            let next = orig_chars[end_idx];
+            !next.is_alphanumeric()
+                || (last.is_ascii_lowercase() && next.is_ascii_uppercase())
+                || (last.is_ascii_alphanumeric() && !next.is_ascii())
+        };
+        if is_end_boundary {
+            return Some(true);
+        }
+        best = Some(false);
+    }
+    best
+}
+
+/// 对数阻尼 Frecency 加分：同 Tier 内优先常用项，但绝不跨 Tier 压制标题精确/词边界命中
+fn damped_frecency_bonus(frecency: u32, tier: u8) -> u32 {
+    if frecency == 0 || tier <= 1 {
+        return 0;
+    }
+    let raw = ((frecency as f64 + 1.0).ln() * 10.0).round() as u32;
+    let capped = raw.min(65);
+    if tier >= 4 {
+        capped
+    } else {
+        capped / 2
     }
 }
 
@@ -621,6 +834,86 @@ mod tests {
         assert_eq!(
             calc_res.first().map(|r| (r.item.id.as_str(), r.matched_by_regex)),
             Some(("plugin:calculator:calc", true))
+        );
+    }
+
+    #[test]
+    fn test_tiered_ranking_prevents_frecency_alias_hijack() {
+        let mut engine = SearchEngine::new(Vec::new());
+        let apps = vec![
+            ScannedApp {
+                id: "app:terminal".into(),
+                name: "终端".into(),
+                exec: "wt.exe".into(),
+                args: Vec::new(),
+                working_dir: None,
+                icon_path: None,
+                description: "Windows Terminal 命令行".into(),
+                aliases: vec![
+                    "WindowsTerminal".into(),
+                    "Windows Terminal".into(),
+                    "terminal".into(),
+                    "wt".into(),
+                ],
+            },
+            ScannedApp {
+                id: "app:idea".into(),
+                name: "IntelliJ IDEA 2024.3".into(),
+                exec: "idea64.exe".into(),
+                args: Vec::new(),
+                working_dir: None,
+                icon_path: None,
+                description: "Java IDE".into(),
+                aliases: Vec::new(),
+            },
+            ScannedApp {
+                id: "app:idea-ce".into(),
+                name: "IntelliJ IDEA Community".into(),
+                exec: "idea-ce.exe".into(),
+                args: Vec::new(),
+                working_dir: None,
+                icon_path: None,
+                description: "Java IDE".into(),
+                aliases: Vec::new(),
+            },
+        ];
+
+        engine.merge_indexed_apps(SearchEngine::build_indexed_apps(apps));
+        // 模拟高频使用终端（打开 20 次）
+        for _ in 0..20 {
+            engine.record_usage("app:terminal");
+        }
+
+        // 输入 "idea"：IntelliJ IDEA 必须排第一，且终端不应因 WindowsTerminal 离散字母误命中混入结果
+        let idea_res = engine.search("idea", 5);
+        assert_eq!(idea_res.first().map(|r| r.item.id.as_str()), Some("app:idea"));
+        assert!(
+            !idea_res.iter().any(|r| r.item.id == "app:terminal"),
+            "WindowsTerminal should not match 'idea' via scattered subsequence"
+        );
+
+        // 输入 "wt" / "terminal" / "zd" 仍能精准置顶终端
+        assert_eq!(
+            engine.search("wt", 5).first().map(|r| r.item.id.as_str()),
+            Some("app:terminal")
+        );
+        assert_eq!(
+            engine.search("terminal", 5).first().map(|r| r.item.id.as_str()),
+            Some("app:terminal")
+        );
+        assert_eq!(
+            engine.search("zd", 5).first().map(|r| r.item.id.as_str()),
+            Some("app:terminal")
+        );
+
+        // 同 Tier 内（两个 IntelliJ IDEA 均为词边界 Tier 5），常用度更高的应排前面
+        for _ in 0..5 {
+            engine.record_usage("app:idea-ce");
+        }
+        let idea_after = engine.search("idea", 5);
+        assert_eq!(
+            idea_after.first().map(|r| r.item.id.as_str()),
+            Some("app:idea-ce")
         );
     }
 }
