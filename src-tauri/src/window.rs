@@ -382,9 +382,14 @@ pub fn open_plugin_window(
 
     if hide_on_blur {
         let win_clone = win.clone();
+        let reuse_on_blur = matches!(mode, "bottom-dock" | "fullscreen-overlay");
         win.on_window_event(move |event| {
             if let WindowEvent::Focused(false) = event {
-                let _ = win_clone.close();
+                if reuse_on_blur {
+                    let _ = win_clone.hide();
+                } else {
+                    let _ = win_clone.close();
+                }
             }
         });
     }
@@ -505,9 +510,50 @@ pub fn toggle_plugin_window_for_manifest(
 ) -> LukitResult<bool> {
     let clean_feature = feature_code.map(str::trim).filter(|s| !s.is_empty());
     let target_label = build_plugin_window_label(&manifest.id, clean_feature);
+    let mode = spec.mode.as_str();
+    let reusable = matches!(mode, "bottom-dock" | "fullscreen-overlay");
+
     if let Some(existing) = app.get_webview_window(&target_label) {
-        let _ = existing.close();
-        return Ok(false);
+        let visible = existing.is_visible().unwrap_or(false);
+        if visible {
+            if reusable {
+                let _ = existing.hide();
+            } else {
+                let _ = existing.close();
+            }
+            return Ok(false);
+        }
+        // 已预热/隐藏的高频独立窗口：直接重定位到当前光标所在屏幕并瞬时显示（免冷启 WebView2）
+        if spec.hide_main_window.unwrap_or(true) {
+            let _ = hide_launcher(app);
+        }
+        if let Some(mon) = find_cursor_monitor_from_app(app) {
+            let pos = mon.position();
+            let size = mon.size();
+            let work = mon.work_area();
+            let (x, y, width, height) = compute_plugin_window_rect(
+                mode,
+                pos.x,
+                pos.y,
+                size.width,
+                size.height,
+                work.position.x,
+                work.position.y,
+                work.size.width,
+                work.size.height,
+                mon.scale_factor(),
+                spec.width,
+                spec.height,
+                None,
+                None,
+            );
+            let _ = existing.set_size(Size::Physical(PhysicalSize::new(width, height)));
+            let _ = existing.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        }
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
+        return Ok(true);
     }
 
     let entry = spec

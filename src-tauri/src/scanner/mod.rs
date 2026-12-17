@@ -77,34 +77,33 @@ pub fn launch_app(exec: &str, args: &[String], working_dir: Option<&str>) -> Luk
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let mut cmd = if exec.starts_with("shell:") {
-            let mut c = Command::new("explorer.exe");
-            c.arg(exec).creation_flags(CREATE_NO_WINDOW);
-            c
-        } else {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "start", "", exec])
-                .args(args)
-                .creation_flags(CREATE_NO_WINDOW);
-            c
-        };
-        if let Some(dir) = working_dir {
-            if std::path::Path::new(dir).exists() {
-                cmd.current_dir(dir);
-            }
+        // 直接通过原生 Win32 ShellExecuteW("open") 启动，免去 cmd.exe /C start 中转开销
+        let params_str = join_windows_args(args);
+        let ret = shell_execute_windows("open", exec, &params_str, working_dir);
+        if ret > 32 {
+            return Ok(());
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| LukitError::LaunchFailed {
-                exec: exec.to_string(),
-                reason: e.to_string(),
-            })?;
-        Ok(())
+        // 兜底：部分 shell:AppsFolder URI 在极少数环境下回退 explorer.exe
+        if exec.starts_with("shell:") {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            Command::new("explorer.exe")
+                .arg(exec)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| LukitError::LaunchFailed {
+                    exec: exec.to_string(),
+                    reason: e.to_string(),
+                })?;
+            return Ok(());
+        }
+        return Err(LukitError::LaunchFailed {
+            exec: exec.to_string(),
+            reason: format!("启动应用失败（ShellExecuteW 错误码 {ret}）"),
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -173,6 +172,197 @@ pub fn extract_appx_executable(xml: &str, entry_id: &str) -> Option<String> {
     }
 }
 
+/// 纯 Rust 极速解析 Windows .lnk (MS-SHLLINK) 二进制快捷方式，耗时 < 0.1ms，免去启动 PowerShell
+/// 返回 `(TargetPath, Arguments, WorkingDirectory)`
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn parse_lnk_bytes(data: &[u8]) -> Option<(String, String, String)> {
+    if data.len() < 76 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    if header_size != 0x4C {
+        return None;
+    }
+    let flags = u32::from_le_bytes(data[20..24].try_into().ok()?);
+    let has_id_list = (flags & 0x01) != 0;
+    let has_link_info = (flags & 0x02) != 0;
+    let has_name = (flags & 0x04) != 0;
+    let has_rel_path = (flags & 0x08) != 0;
+    let has_work_dir = (flags & 0x10) != 0;
+    let has_args = (flags & 0x20) != 0;
+    let is_unicode = (flags & 0x80) != 0;
+
+    let mut pos = 76usize;
+
+    // 1. 跳过 LinkTargetIDList
+    if has_id_list {
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let id_list_size = u16::from_le_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
+        pos = pos.checked_add(2 + id_list_size)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+
+    // 2. 解析 LinkInfo 提取 LocalBasePath + CommonPathSuffix
+    let mut target_path = String::new();
+    if has_link_info {
+        if pos + 4 > data.len() {
+            return None;
+        }
+        let link_info_size = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+        let link_info_end = pos.checked_add(link_info_size)?;
+        if link_info_size >= 28 && link_info_end <= data.len() {
+            let li = &data[pos..link_info_end];
+            let li_header_size = u32::from_le_bytes(li[4..8].try_into().ok()?) as usize;
+            let li_flags = u32::from_le_bytes(li[8..12].try_into().ok()?);
+            let has_volume_and_local = (li_flags & 0x01) != 0;
+
+            if has_volume_and_local {
+                let mut base = String::new();
+                let mut suffix = String::new();
+                if li_header_size >= 0x24 && li.len() >= 36 {
+                    let base_off_u = u32::from_le_bytes(li[28..32].try_into().ok()?) as usize;
+                    let suf_off_u = u32::from_le_bytes(li[32..36].try_into().ok()?) as usize;
+                    if base_off_u > 0 && base_off_u < li.len() {
+                        base = read_utf16le_z(&li[base_off_u..]);
+                    }
+                    if suf_off_u > 0 && suf_off_u < li.len() {
+                        suffix = read_utf16le_z(&li[suf_off_u..]);
+                    }
+                }
+                if base.is_empty() {
+                    let base_off = u32::from_le_bytes(li[16..20].try_into().ok()?) as usize;
+                    let suf_off = u32::from_le_bytes(li[24..28].try_into().ok()?) as usize;
+                    if base_off > 0 && base_off < li.len() {
+                        base = read_ansi_z(&li[base_off..]);
+                    }
+                    if suf_off > 0 && suf_off < li.len() {
+                        suffix = read_ansi_z(&li[suf_off..]);
+                    }
+                }
+                if !base.is_empty() {
+                    target_path = if suffix.is_empty() {
+                        base
+                    } else {
+                        format!("{base}{suffix}")
+                    };
+                }
+            }
+        }
+        pos = link_info_end;
+    }
+
+    // 3. 顺序读取 StringData（NAME, RELATIVE_PATH, WORKING_DIR, COMMAND_LINE_ARGUMENTS）
+    let mut read_string_data = |present: bool| -> Option<String> {
+        if !present {
+            return Some(String::new());
+        }
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let count = u16::from_le_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
+        pos += 2;
+        if is_unicode {
+            let byte_len = count.checked_mul(2)?;
+            if pos + byte_len > data.len() {
+                return None;
+            }
+            let units: Vec<u16> = data[pos..pos + byte_len]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            pos += byte_len;
+            Some(String::from_utf16_lossy(&units))
+        } else {
+            if pos + count > data.len() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&data[pos..pos + count]).to_string();
+            pos += count;
+            Some(s)
+        }
+    };
+
+    let _name = read_string_data(has_name)?;
+    let _rel_path = read_string_data(has_rel_path)?;
+    let work_dir = read_string_data(has_work_dir)?.trim().to_string();
+    let args = read_string_data(has_args)?.trim().to_string();
+
+    let target = target_path.trim().to_string();
+    if target.is_empty() {
+        return None;
+    }
+    Some((target, args, work_dir))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn read_ansi_z(slice: &[u8]) -> String {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).to_string()
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn read_utf16le_z(slice: &[u8]) -> String {
+    let mut units = Vec::new();
+    for chunk in slice.chunks_exact(2) {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+#[cfg(target_os = "windows")]
+fn shell_execute_windows(verb: &str, file: &str, params: &str, working_dir: Option<&str>) -> isize {
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let com_hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let com_initialized = com_hr >= 0;
+
+    let verb_w = to_wide_null(verb);
+    let file_w = to_wide_null(file);
+    let params_w = if params.is_empty() {
+        None
+    } else {
+        Some(to_wide_null(params))
+    };
+    let dir_w = working_dir
+        .filter(|d| !d.trim().is_empty() && std::path::Path::new(d).exists())
+        .map(to_wide_null);
+
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_w.as_ptr(),
+            file_w.as_ptr(),
+            params_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+
+    if com_initialized {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    ret
+}
+
 #[cfg(target_os = "windows")]
 fn to_wide_null(s: &str) -> Vec<u16> {
     use std::ffi::OsStr;
@@ -185,6 +375,30 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 #[cfg(target_os = "windows")]
 fn resolve_lnk_shortcut(lnk_path: &str) -> Option<(String, String, String)> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    static LNK_CACHE: OnceLock<RwLock<HashMap<String, Option<(String, String, String)>>>> =
+        OnceLock::new();
+    let cache = LNK_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(hit) = guard.get(lnk_path) {
+            return hit.clone();
+        }
+    }
+
+    // 优先纯 Rust 解析 .lnk，耗时 < 0.1ms，免去拉起 PowerShell
+    if let Ok(bytes) = std::fs::read(lnk_path) {
+        if let Some(parsed) = parse_lnk_bytes(&bytes) {
+            if std::path::Path::new(&parsed.0).exists() {
+                if let Ok(mut guard) = cache.write() {
+                    guard.insert(lnk_path.to_string(), Some(parsed.clone()));
+                }
+                return Some(parsed);
+            }
+        }
+    }
+
+    // 罕见兜底（如 MSI Advertised Shortcut）：回退 PowerShell WScript.Shell
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -231,6 +445,25 @@ fn resolve_lnk_shortcut(lnk_path: &str) -> Option<(String, String, String)> {
 
 #[cfg(target_os = "windows")]
 fn resolve_uwp_executable_path(aumid: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    static UWP_EXE_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = UWP_EXE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(hit) = guard.get(aumid) {
+            return hit.clone();
+        }
+    }
+
+    let resolved = resolve_uwp_executable_path_uncached(aumid);
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(aumid.to_string(), resolved.clone());
+    }
+    resolved
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_uwp_executable_path_uncached(aumid: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -288,11 +521,6 @@ pub fn launch_app_as_admin(
 ) -> LukitResult<()> {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-        };
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
         let mut target_exec = exec.to_string();
         let mut params_str = join_windows_args(args);
@@ -330,45 +558,7 @@ pub fn launch_app_as_admin(
             }
         }
 
-        // 在当前线程初始化 STA COM（ShellExecuteW 依赖 STA COM 才能正确处理 runas 与 Shell 扩展）
-        let com_hr = unsafe {
-            CoInitializeEx(
-                std::ptr::null(),
-                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-            )
-        };
-        let com_initialized = com_hr >= 0;
-
-        let verb_w = to_wide_null("runas");
-        let file_w = to_wide_null(&target_exec);
-        let params_w = if params_str.is_empty() {
-            None
-        } else {
-            Some(to_wide_null(&params_str))
-        };
-        let dir_w = effective_dir
-            .as_deref()
-            .filter(|d| !d.trim().is_empty() && std::path::Path::new(d).exists())
-            .map(to_wide_null);
-
-        let ret = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb_w.as_ptr(),
-                file_w.as_ptr(),
-                params_w
-                    .as_ref()
-                    .map_or(std::ptr::null(), |v| v.as_ptr()),
-                dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-                SW_SHOWNORMAL,
-            )
-        } as isize;
-
-        if com_initialized {
-            unsafe {
-                CoUninitialize();
-            }
-        }
+        let ret = shell_execute_windows("runas", &target_exec, &params_str, effective_dir.as_deref());
 
         if ret <= 32 {
             let reason = match ret {
@@ -460,5 +650,39 @@ mod launch_tests {
             extract_appx_executable(xml, "App").as_deref(),
             Some("WindowsTerminal.exe")
         );
+    }
+
+    #[test]
+    fn test_parse_lnk_bytes_fast() {
+        let mut buf = vec![0u8; 76];
+        buf[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        let flags: u32 = 0x02 | 0x10 | 0x20 | 0x80;
+        buf[20..24].copy_from_slice(&flags.to_le_bytes());
+
+        let mut target = br"C:\Program Files\JetBrains\idea64.exe".to_vec();
+        target.push(0);
+        let li_size = (28 + target.len()) as u32;
+        let mut li = vec![0u8; li_size as usize];
+        li[0..4].copy_from_slice(&li_size.to_le_bytes());
+        li[4..8].copy_from_slice(&28u32.to_le_bytes());
+        li[8..12].copy_from_slice(&1u32.to_le_bytes());
+        li[16..20].copy_from_slice(&28u32.to_le_bytes());
+        li[28..].copy_from_slice(&target);
+        buf.extend_from_slice(&li);
+
+        let push_u16_str = |out: &mut Vec<u8>, s: &str| {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            out.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            for u in units {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+        };
+        push_u16_str(&mut buf, r"C:\Program Files\JetBrains");
+        push_u16_str(&mut buf, "--project demo");
+
+        let parsed = parse_lnk_bytes(&buf).expect("should parse .lnk");
+        assert_eq!(parsed.0, r"C:\Program Files\JetBrains\idea64.exe");
+        assert_eq!(parsed.1, "--project demo");
+        assert_eq!(parsed.2, r"C:\Program Files\JetBrains");
     }
 }

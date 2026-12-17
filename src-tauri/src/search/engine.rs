@@ -64,6 +64,34 @@ pub struct SearchResult {
     pub matched_by_regex: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SearchRuntimeCache {
+    pub initialized: bool,
+    pub title_lower: String,
+    pub title_orig_chars: Vec<char>,
+    pub title_lower_chars: Vec<char>,
+    pub aliases_lower: Vec<String>,
+    pub subtitle_lower: String,
+}
+
+impl SearchRuntimeCache {
+    fn build(item: &SearchItem) -> Self {
+        let title_orig_chars: Vec<char> = item.title.chars().collect();
+        let title_lower_chars: Vec<char> = title_orig_chars
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        Self {
+            initialized: true,
+            title_lower: item.title.to_lowercase(),
+            title_orig_chars,
+            title_lower_chars,
+            aliases_lower: item.aliases.iter().map(|a| a.to_lowercase()).collect(),
+            subtitle_lower: item.subtitle.to_lowercase(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexedItem {
     pub item: SearchItem,
@@ -72,6 +100,8 @@ pub struct IndexedItem {
     pub aliases_meta: PreprocessedText,
     #[serde(skip)]
     pub compiled_regexes: Vec<Regex>,
+    #[serde(skip)]
+    pub runtime: SearchRuntimeCache,
 }
 
 fn compile_regexes(patterns: &[String]) -> Vec<Regex> {
@@ -87,18 +117,23 @@ impl IndexedItem {
         let aliases_joined = item.aliases.join(" ");
         let aliases_meta = preprocess_text(&aliases_joined);
         let compiled_regexes = compile_regexes(&item.regex_patterns);
+        let runtime = SearchRuntimeCache::build(&item);
         Self {
             item,
             title_meta,
             aliases_joined,
             aliases_meta,
             compiled_regexes,
+            runtime,
         }
     }
 
     pub fn ensure_compiled(&mut self) {
         if self.compiled_regexes.is_empty() && !self.item.regex_patterns.is_empty() {
             self.compiled_regexes = compile_regexes(&self.item.regex_patterns);
+        }
+        if !self.runtime.initialized {
+            self.runtime = SearchRuntimeCache::build(&self.item);
         }
     }
 }
@@ -319,7 +354,8 @@ impl SearchEngine {
 
         let pattern = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
         let q_lower = trimmed.to_lowercase();
-        let q_chars = q_lower.chars().count();
+        let q_char_vec: Vec<char> = q_lower.chars().collect();
+        let q_chars = q_char_vec.len();
 
         struct RankedResult {
             tier: u8,
@@ -361,8 +397,8 @@ impl SearchEngine {
                 consider(&mut best_tier, &mut best_score, &mut best_indices, 7, 1200, None);
             }
 
-            // 2. 标题分层匹配（精确/前缀 Tier 6 -> 词边界连续 Tier 5 -> 连续子串 Tier 4 -> 模糊子序列 Tier 2）
-            let title_lower = idx.item.title.to_lowercase();
+            // 2. 标题分层匹配（直接复用预计算小写与字符切片，零重复堆分配）
+            let title_lower = &idx.runtime.title_lower;
             indices_buf.clear();
             let title_haystack = Utf32Str::new(&idx.item.title, utf32_buf);
             let title_fuzzy = pattern.indices(title_haystack, matcher, &mut indices_buf);
@@ -371,7 +407,7 @@ impl SearchEngine {
                 indices_buf.dedup();
             }
 
-            if title_lower == q_lower {
+            if title_lower == &q_lower {
                 let base = title_fuzzy.unwrap_or(200).saturating_add(300);
                 consider(
                     &mut best_tier,
@@ -391,7 +427,11 @@ impl SearchEngine {
                     base,
                     Some(&indices_buf),
                 );
-            } else if let Some(whole_word) = find_word_boundary_match(&idx.item.title, &q_lower) {
+            } else if let Some(whole_word) = find_word_boundary_match_chars(
+                &idx.runtime.title_orig_chars,
+                &idx.runtime.title_lower_chars,
+                &q_char_vec,
+            ) {
                 let bonus = if whole_word { 140 } else { 80 };
                 let base = title_fuzzy.unwrap_or(120).saturating_add(bonus);
                 consider(
@@ -490,8 +530,13 @@ impl SearchEngine {
 
             // 5. 别名匹配：逐条检查精确/前缀/词边界/连续子串；输入长度 >= 3 时过滤跨词离散子序列误命中（如 WindowsTerminal 误命中 idea）
             if !idx.item.aliases.is_empty() {
-                for alias in &idx.item.aliases {
-                    let alias_lower = alias.to_lowercase();
+                for (ai, alias) in idx.item.aliases.iter().enumerate() {
+                    let alias_lower = idx
+                        .runtime
+                        .aliases_lower
+                        .get(ai)
+                        .map(String::as_str)
+                        .unwrap_or("");
                     if alias_lower.is_empty() {
                         continue;
                     }
@@ -542,9 +587,8 @@ impl SearchEngine {
             }
 
             // 6. 副标题仅接受连续子串匹配（避免长描述产生大量离散字母误命中），固定落在最低 Tier 1
-            if !idx.item.subtitle.is_empty() {
-                let sub_lower = idx.item.subtitle.to_lowercase();
-                if sub_lower.contains(&q_lower) {
+            if !idx.runtime.subtitle_lower.is_empty() {
+                if idx.runtime.subtitle_lower.contains(&q_lower) {
                     let s = Self::score_field(matcher, utf32_buf, &pattern, &idx.item.subtitle)
                         .unwrap_or(60);
                     consider(
@@ -631,7 +675,15 @@ fn find_word_boundary_match(text: &str, q_lower: &str) -> Option<bool> {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let q_chars: Vec<char> = q_lower.chars().collect();
-    if q_chars.len() > lower_chars.len() {
+    find_word_boundary_match_chars(&orig_chars, &lower_chars, &q_chars)
+}
+
+fn find_word_boundary_match_chars(
+    orig_chars: &[char],
+    lower_chars: &[char],
+    q_chars: &[char],
+) -> Option<bool> {
+    if q_chars.is_empty() || q_chars.len() > lower_chars.len() {
         return None;
     }
 

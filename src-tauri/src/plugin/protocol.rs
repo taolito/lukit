@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use tauri::http::{header, Response, StatusCode};
 
-use crate::config::load_enabled_plugins;
+use crate::plugin::cache::is_plugin_enabled_cached;
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::validate_plugin_id;
 
@@ -30,8 +30,7 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
         return text_response(StatusCode::BAD_REQUEST, "Invalid plugin id");
     }
 
-    let enabled = load_enabled_plugins(paths).unwrap_or_default();
-    if !enabled.iter().any(|id| id == &plugin_id) {
+    if !is_plugin_enabled_cached(paths, &plugin_id) {
         return text_response(StatusCode::FORBIDDEN, "Plugin is not enabled");
     }
 

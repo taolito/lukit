@@ -15,13 +15,14 @@ use serde_json::{json, Map, Value};
 use tauri::AppHandle;
 
 use crate::clipboard_history::ClipboardHistoryStore;
-use crate::config::{load_config, load_enabled_plugins, write_json_atomic};
+use crate::config::{load_config, write_json_atomic};
+use crate::plugin::cache::get_enabled_manifest_cached;
 use crate::crypto::{
     decrypt_secret, decrypt_secrets_in_value, encrypt_marked_secrets_in_value, encrypt_secret,
 };
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
-use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
+use crate::plugin::manifest::PluginManifest;
 use crate::secrets;
 use crate::sync::{
     delete_plugin_sync_data, max_plugin_sync_bytes, plugin_sync_used_bytes, read_plugin_sync_data,
@@ -34,20 +35,9 @@ const HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_BLOB_BYTES: usize = 10 * 1024 * 1024;
 const MAX_PLUGIN_BLOBS_TOTAL_BYTES: usize = 50 * 1024 * 1024;
 
-/// 读取并校验插件已启用
+/// 读取并校验插件已启用（优先命中进程内存缓存）
 fn load_enabled_manifest(paths: &LukitPaths, plugin_id: &str) -> LukitResult<PluginManifest> {
-    validate_plugin_id(plugin_id)?;
-
-    let enabled = load_enabled_plugins(paths)?;
-    if !enabled.iter().any(|id| id == plugin_id) {
-        return Err(LukitError::PluginNotEnabled(plugin_id.to_string()));
-    }
-
-    let manifest_path = paths.plugin_dir(plugin_id).join("manifest.json");
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|_| LukitError::PluginNotEnabled(plugin_id.to_string()))?;
-    let manifest: PluginManifest = serde_json::from_str(&raw)?;
-    Ok(manifest)
+    get_enabled_manifest_cached(paths, plugin_id)
 }
 
 /// Rust 侧强校验：验证插件已启用且 manifest.json 中明确声明了对应权限

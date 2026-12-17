@@ -44,8 +44,20 @@ pub fn run() {
     if let Err(err) = ensure_default_files(&paths) {
         eprintln!("[lukit] failed to initialize ~/.lukit/ defaults: {err}");
     }
-    if let Err(err) = ensure_builtin_plugins(&paths) {
-        eprintln!("[lukit] failed to install built-in example plugin: {err}");
+    // 若内置插件已存在则延后至后台校验，缩短冷启动阻塞路径
+    let builtin_ready = paths
+        .plugin_dir("json-formatter")
+        .join("manifest.json")
+        .exists();
+    if !builtin_ready {
+        if let Err(err) = ensure_builtin_plugins(&paths) {
+            eprintln!("[lukit] failed to install built-in example plugin: {err}");
+        }
+    } else {
+        let bg_paths = paths.clone();
+        std::thread::spawn(move || {
+            let _ = ensure_builtin_plugins(&bg_paths);
+        });
     }
 
     let initial_config = load_config(&paths);
@@ -168,17 +180,12 @@ pub fn run() {
                                 if sc == *shortcut {
                                     let (plugin_id, feature_code_opt) =
                                         crate::plugin::manifest::parse_shortcut_target(&target_key);
-                                    let enabled = load_enabled_plugins(&state.paths)
-                                        .unwrap_or_default();
-                                    if !enabled.iter().any(|id| id == plugin_id) {
-                                        return;
-                                    }
-                                    let manifest_path =
-                                        state.paths.plugin_dir(plugin_id).join("manifest.json");
-                                    if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
-                                        if let Ok(manifest) = serde_json::from_str::<
-                                            crate::plugin::manifest::PluginManifest,
-                                        >(&raw)
+                                    if let Ok(manifest) =
+                                        crate::plugin::cache::get_enabled_manifest_cached(
+                                            &state.paths,
+                                            plugin_id,
+                                        )
+                                    {
                                         {
                                             let matched_feature = feature_code_opt.and_then(|fc| {
                                                 manifest.features.iter().find(|f| f.code == fc)
@@ -320,6 +327,38 @@ pub fn run() {
                     eprintln!("[lukit] failed to register global shortcuts: {err}");
                 }
                 spawn_background_app_scan(app.handle().clone());
+                // 后台预热最近打开的前 10 个应用图标至内存/磁盘缓存，避免首次展开主窗时图标闪烁
+                {
+                    let warm_handle = app.handle().clone();
+                    let recent_ids = startup_cfg.recent_ids.clone();
+                    std::thread::spawn(move || {
+                        let state = warm_handle.state::<AppState>();
+                        let targets: Vec<String> = state
+                            .search_engine
+                            .lock()
+                            .map(|eng| {
+                                eng.get_recent_items(&recent_ids, 10)
+                                    .into_iter()
+                                    .filter_map(|r| {
+                                        if r.item.category == search::engine::ItemCategory::App {
+                                            if !r.item.icon.is_empty() && r.item.icon != "app" {
+                                                Some(r.item.icon)
+                                            } else {
+                                                r.item.exec
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let icon_dir = state.paths.cache_dir.join("icons");
+                        for exec in targets {
+                            let _ = scanner::icon::extract_app_icon_data_uri(&exec, &icon_dir);
+                        }
+                    });
+                }
                 commands::spawn_background_auto_sync(app.handle().clone());
                 spawn_clipboard_watcher(clipboard_watcher_store);
                 Ok(())
