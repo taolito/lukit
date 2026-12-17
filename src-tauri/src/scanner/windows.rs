@@ -65,33 +65,46 @@ pub fn scan_apps() -> Vec<ScannedApp> {
         apps.push(app);
     };
 
-    // 1. 优先扫描 Microsoft Store / UWP / MSIX 应用（如 终端、照片、计算器、记事本等），保留原生 Win11 图标与本地化名称
-    for store_app in scan_uwp_store_apps() {
+    // 并行执行 UWP PowerShell 查询与本地 .lnk 目录遍历，将总耗时从“两者相加”降为“两者取大”
+    let (uwp_apps, lnk_apps) = std::thread::scope(|s| {
+        let uwp_handle = s.spawn(scan_uwp_store_apps);
+
+        let mut local_lnks = Vec::new();
+        for root in &roots {
+            if !root.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(root).max_depth(5).into_iter().flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let is_lnk = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("lnk"))
+                    .unwrap_or(false);
+                if !is_lnk {
+                    continue;
+                }
+                if let Some(app) = build_app_from_shortcut(path) {
+                    local_lnks.push(app);
+                }
+            }
+        }
+
+        let uwp_res = uwp_handle.join().unwrap_or_default();
+        (uwp_res, local_lnks)
+    });
+
+    // 1. 优先合入 Microsoft Store / UWP / MSIX 应用，保留原生 Win11 图标与本地化名称
+    for store_app in uwp_apps {
         push_unique(store_app);
     }
 
-    // 2. 扫描开始菜单与桌面 .lnk 快捷方式
-    for root in roots {
-        if !root.exists() {
-            continue;
-        }
-        for entry in WalkDir::new(&root).max_depth(5).into_iter().flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let is_lnk = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("lnk"))
-                .unwrap_or(false);
-            if !is_lnk {
-                continue;
-            }
-            if let Some(app) = build_app_from_shortcut(path) {
-                push_unique(app);
-            }
-        }
+    // 2. 合入开始菜单与桌面 .lnk 快捷方式
+    for lnk_app in lnk_apps {
+        push_unique(lnk_app);
     }
 
     // 3. 补充 Windows 常用系统应用与控制面板工具（已由 UWP 索引到的同名应用自动去重）

@@ -25,6 +25,7 @@ pub fn invalidate_plugin_cache(paths: &LukitPaths) {
     if let Ok(mut guard) = cache_store().write() {
         guard.remove(&paths.root);
     }
+    crate::plugin::protocol::invalidate_asset_cache(paths);
 }
 
 /// 极速判断插件是否已启用（命中进程内存缓存，免去每次 plugin:// 请求读盘）

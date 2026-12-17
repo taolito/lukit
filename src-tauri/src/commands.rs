@@ -62,7 +62,7 @@ pub struct ExecuteResponse {
     pub plugin_session: Option<PluginSession>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexStats {
     pub total_count: usize,
@@ -243,6 +243,75 @@ pub fn get_recent_items(state: State<'_, AppState>) -> LukitResult<Vec<SearchRes
         .lock()
         .map_err(|_| LukitError::StateLock)?;
     Ok(engine.get_recent_items(&recent_ids, limit))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapState {
+    pub config: LukitConfig,
+    pub recent_items: Vec<SearchResult>,
+    pub index_stats: IndexStats,
+    pub recent_icons: std::collections::HashMap<String, Option<String>>,
+}
+
+#[tauri::command]
+pub async fn get_bootstrap_state(state: State<'_, AppState>) -> LukitResult<BootstrapState> {
+    let config = {
+        let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        cfg.clone()
+    };
+    let limit = config.max_recent_items.clamp(1, 20);
+    let (recent_items, index_stats) = {
+        let engine = state
+            .search_engine
+            .lock()
+            .map_err(|_| LukitError::StateLock)?;
+        let recent = engine.get_recent_items(&config.recent_ids, limit);
+        let stats = IndexStats {
+            total_count: engine.len(),
+            app_count: engine.app_count(),
+            cache_path: state
+                .paths
+                .app_index_cache_path()
+                .to_string_lossy()
+                .to_string(),
+            data_root: state.paths.root.to_string_lossy().to_string(),
+        };
+        (recent, stats)
+    };
+
+    let icon_targets: Vec<String> = recent_items
+        .iter()
+        .filter_map(|r| {
+            if r.item.category == crate::search::engine::ItemCategory::App {
+                if !r.item.icon.is_empty() && r.item.icon != "app" {
+                    Some(r.item.icon.clone())
+                } else {
+                    r.item.exec.clone()
+                }
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let icon_cache_dir = state.paths.cache_dir.join("icons");
+    let recent_icons = if icon_targets.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        tauri::async_runtime::spawn_blocking(move || {
+            scanner::icon::extract_app_icons_batch(&icon_targets, &icon_cache_dir)
+        })
+        .await
+        .unwrap_or_default()
+    };
+
+    Ok(BootstrapState {
+        config,
+        recent_items,
+        index_stats,
+        recent_icons,
+    })
 }
 
 #[tauri::command]
@@ -490,15 +559,7 @@ pub async fn get_app_icons_batch(
 ) -> LukitResult<std::collections::HashMap<String, Option<String>>> {
     let icon_cache_dir = state.paths.cache_dir.join("icons");
     let map = tauri::async_runtime::spawn_blocking(move || {
-        let mut out = std::collections::HashMap::with_capacity(execs.len());
-        for exec in execs {
-            if out.contains_key(&exec) {
-                continue;
-            }
-            let uri = scanner::icon::extract_app_icon_data_uri(&exec, &icon_cache_dir);
-            out.insert(exec, uri);
-        }
-        out
+        scanner::icon::extract_app_icons_batch(&execs, &icon_cache_dir)
     })
     .await
     .unwrap_or_default();

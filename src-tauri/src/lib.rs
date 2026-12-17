@@ -153,6 +153,7 @@ pub fn run() {
             commands::plugin_invoke,
             commands::hide_window,
             commands::get_app_icon,
+            commands::get_bootstrap_state,
             commands::get_app_icons_batch,
             commands::resize_window,
             commands::get_index_stats,
@@ -408,9 +409,8 @@ pub fn run() {
                             })
                             .unwrap_or_default();
                         let icon_dir = state.paths.cache_dir.join("icons");
-                        for exec in targets {
-                            let _ = scanner::icon::extract_app_icon_data_uri(&exec, &icon_dir);
-                        }
+                        let _ = scanner::icon::extract_app_icons_batch(&targets, &icon_dir);
+                        scanner::icon::prune_icon_cache_dir(&icon_dir, 500);
                     });
                 }
                 commands::spawn_background_auto_sync(app.handle().clone());

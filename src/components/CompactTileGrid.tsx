@@ -16,6 +16,14 @@ interface CompactTileGridProps {
 const iconCache = new Map<string, string | null>();
 const iconInflight = new Set<string>();
 
+export function seedIconCache(entries: Record<string, string | null> | undefined): void {
+  if (!entries) return;
+  for (const [key, val] of Object.entries(entries)) {
+    iconCache.set(key, val ?? null);
+    iconInflight.delete(key);
+  }
+}
+
 function resolveIconTarget(item: SearchItem): string | null {
   return item.category === "app"
     ? item.icon && item.icon !== "app"

@@ -16,6 +16,7 @@ interface SearchBarProps {
   menuOpen: boolean;
   inputRef: React.RefObject<HTMLInputElement>;
   onChange: (value: string) => void;
+  onCompositionChange?: (composing: boolean, value: string) => void;
   onExitPlugin: () => void;
   onToggleMenu: () => void;
   onCloseMenu: () => void;
@@ -30,6 +31,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   menuOpen,
   inputRef,
   onChange,
+  onCompositionChange,
   onExitPlugin,
   onToggleMenu,
   onCloseMenu,
@@ -85,6 +87,12 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         className="search-input"
         value={value}
         onChange={(e) => onChange(e.target.value)}
+        onCompositionStart={(e) =>
+          onCompositionChange?.(true, (e.target as HTMLInputElement).value)
+        }
+        onCompositionEnd={(e) =>
+          onCompositionChange?.(false, (e.target as HTMLInputElement).value)
+        }
         onKeyDown={handleInputKeyDown}
         placeholder={
           dockedPlugin
