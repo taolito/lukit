@@ -17,7 +17,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sun,
-  Unlock,
 } from "lucide-react";
 import type { LukitConfig, MaterialMode, ThemeMode } from "../types/config";
 
@@ -151,25 +150,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // WebDAV & 统一加密状态
   const [davUrl, setDavUrl] = useState(config.webdav?.url ?? "");
+  const [davFolder, setDavFolder] = useState(config.webdav?.syncFolder || "lukit");
   const [davUser, setDavUser] = useState(config.webdav?.username ?? "");
   const [davPass, setDavPass] = useState(config.webdav?.password ?? "");
-  const [davRemotePath, setDavRemotePath] = useState(
-    config.webdav?.remotePath || "lukit-sync.json"
-  );
   const [syncBusy, setSyncBusy] = useState<"test" | "push" | "pull" | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const [encStatus, setEncStatus] = useState<SyncEncryptionStatus | null>(null);
   const [masterKeyInput, setMasterKeyInput] = useState("");
-  const [cryptoInput, setCryptoInput] = useState("");
-  const [cryptoOutput, setCryptoOutput] = useState("");
   const [cryptoNotice, setCryptoNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setDavUrl(config.webdav?.url ?? "");
+    setDavFolder(config.webdav?.syncFolder || "lukit");
     setDavUser(config.webdav?.username ?? "");
     setDavPass(config.webdav?.password ?? "");
-    setDavRemotePath(config.webdav?.remotePath || "lukit-sync.json");
   }, [config.webdav]);
 
   useEffect(() => {
@@ -303,9 +298,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     ...config.webdav,
     enabled: Boolean(davUrl.trim()),
     url: davUrl.trim(),
+    syncFolder: davFolder.trim().replace(/^\/+|\/+$/g, "") || "lukit",
     username: davUser.trim(),
     password: davPass,
-    remotePath: davRemotePath.trim() || "lukit-sync.json",
+    remotePath: config.webdav?.remotePath || "lukit-sync.json",
   });
 
   const handleSaveWebDav = async () => {
@@ -375,6 +371,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     });
   };
 
+  const handleToggleEncrypt = async () => {
+    const nextEnabled = !config.webdav?.encryptEnabled;
+    if (nextEnabled && !encStatus?.configured && !masterKeyInput.trim()) {
+      setCryptoNotice("请先在下方设置加密密码，系统将自动完成所有隐私字段加解密");
+    } else {
+      setCryptoNotice(null);
+    }
+    await onUpdateConfig({
+      ...config,
+      webdav: { ...buildNextWebDavConfig(), encryptEnabled: nextEnabled },
+    });
+  };
+
   const handleSaveMasterKey = async () => {
     setCryptoNotice(null);
     try {
@@ -384,33 +393,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setMasterKeyInput("");
       const status = await invoke<SyncEncryptionStatus>("get_sync_encryption_status");
       setEncStatus(status);
-      setCryptoNotice(configured ? "统一加密主密钥已保存（仅存本地）" : "已清除本地主密钥");
-    } catch (err) {
-      setCryptoNotice(String(err));
-    }
-  };
-
-  const handleEncryptSecret = async () => {
-    setCryptoNotice(null);
-    try {
-      const cipher = await invoke<string>("encrypt_sync_secret", {
-        plaintext: cryptoInput,
-      });
-      setCryptoOutput(cipher);
-      setCryptoNotice("已使用 AES-256-GCM 加密，可直接写入同步配置");
-    } catch (err) {
-      setCryptoNotice(String(err));
-    }
-  };
-
-  const handleDecryptSecret = async () => {
-    setCryptoNotice(null);
-    try {
-      const plain = await invoke<string>("decrypt_sync_secret", {
-        ciphertext: cryptoInput,
-      });
-      setCryptoOutput(plain);
-      setCryptoNotice("解密成功");
+      if (configured && !config.webdav?.encryptEnabled) {
+        await onUpdateConfig({
+          ...config,
+          webdav: { ...buildNextWebDavConfig(), encryptEnabled: true },
+        });
+      }
+      setCryptoNotice(
+        configured
+          ? "加密密码已保存（仅存本机，绝不上传），同步时将自动加解密隐私字段"
+          : "已清除本地加密密码"
+      );
     } catch (err) {
       setCryptoNotice(String(err));
     }
@@ -674,20 +667,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="fluent-row-info">
                   <div className="fluent-row-title">WebDAV 配置同步</div>
                   <div className="fluent-row-desc">
-                    同步软件偏好、商店源、启用插件列表及插件通过 sync API 写入的配置 · 上次同步：{formatTimestamp(config.webdav?.lastSyncAt ?? null)}
+                    同步文件自动存放在专用目录（{davFolder.trim() || "lukit"}/lukit-sync.json），云同步连接配置与加密密码仅存本机、绝不上传 · 上次同步：{formatTimestamp(config.webdav?.lastSyncAt ?? null)}
                   </div>
                 </div>
               </div>
 
               <div className="sync-form-grid">
-                <label className="sync-field sync-field-full">
-                  <span>WebDAV 目录地址</span>
+                <label className="sync-field">
+                  <span>WebDAV 服务器地址</span>
                   <input
                     type="text"
                     className="fluent-input"
-                    placeholder="https://dav.jianguoyun.com/dav/lukit/"
+                    placeholder="https://dav.jianguoyun.com/dav/"
                     value={davUrl}
                     onChange={(e) => setDavUrl(e.target.value)}
+                    onBlur={handleSaveWebDav}
+                  />
+                </label>
+                <label className="sync-field">
+                  <span>专用同步文件夹</span>
+                  <input
+                    type="text"
+                    className="fluent-input"
+                    placeholder="lukit"
+                    value={davFolder}
+                    onChange={(e) => setDavFolder(e.target.value)}
                     onBlur={handleSaveWebDav}
                   />
                 </label>
@@ -707,20 +711,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <input
                     type="password"
                     className="fluent-input"
-                    placeholder="输入 WebDAV 密码（仅存本地）"
+                    placeholder="输入 WebDAV 密码（仅存本机）"
                     value={davPass}
                     onChange={(e) => setDavPass(e.target.value)}
-                    onBlur={handleSaveWebDav}
-                  />
-                </label>
-                <label className="sync-field sync-field-full">
-                  <span>云端同步文件名</span>
-                  <input
-                    type="text"
-                    className="fluent-input"
-                    placeholder="lukit-sync.json"
-                    value={davRemotePath}
-                    onChange={(e) => setDavRemotePath(e.target.value)}
                     onBlur={handleSaveWebDav}
                   />
                 </label>
@@ -787,28 +780,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="fluent-row" style={{ marginBottom: 10 }}>
                 <div className="fluent-row-info">
                   <div className="fluent-row-title">
-                    统一隐私信息加解密入口（AES-256-GCM）
+                    隐私信息自动加密（AES-256-GCM）
                   </div>
                   <div className="fluent-row-desc">
-                    {encStatus?.configured
-                      ? "已配置本地加密主密钥（永不上传至 WebDAV）。软件与插件均通过统一 crypto.encrypt / crypto.decrypt 入口加密敏感字段。"
-                      : "尚未配置加密主密钥。设置后，同步内容中的密码/Token 可统一加密为 lukit:enc:v1:... 密文。"}
+                    开启并设置密码后，同步内容中的隐私字段（密码、Token 等）将由系统自动加密上传、拉取时自动解密，密码仅存本机、多设备保持一致即可
                   </div>
                 </div>
-                <span className={`enc-badge ${encStatus?.configured ? "is-ready" : ""}`}>
-                  <ShieldCheck size={12} />
-                  <span>{encStatus?.configured ? "已就绪" : "未配置"}</span>
-                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(config.webdav?.encryptEnabled)}
+                  className={`fluent-switch ${config.webdav?.encryptEnabled ? "is-on" : ""}`}
+                  onClick={handleToggleEncrypt}
+                />
               </div>
 
-              <div className="sync-key-row">
+              <div className="sync-key-row" style={{ marginBottom: 0 }}>
                 <input
                   type="password"
                   className="fluent-input"
                   placeholder={
                     encStatus?.configured
-                      ? "输入新主密钥以更换，或留空点击保存以清除"
-                      : "设置统一加密主密钥（至少 4 位，各设备保持一致）"
+                      ? "已设置加密密码（输入新密码可更换，留空保存可清除）"
+                      : "设置同步加密密码（至少 4 位，仅存本机）"
                   }
                   value={masterKeyInput}
                   onChange={(e) => setMasterKeyInput(e.target.value)}
@@ -819,43 +813,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onClick={handleSaveMasterKey}
                 >
                   <Lock size={12} />
-                  <span>保存主密钥</span>
+                  <span>保存密码</span>
                 </button>
-              </div>
-
-              <div className="sync-crypto-tool">
-                <input
-                  type="text"
-                  className="fluent-input"
-                  placeholder="输入明文密码或 lukit:enc:v1:... 密文进行统一加解密"
-                  value={cryptoInput}
-                  onChange={(e) => setCryptoInput(e.target.value)}
-                />
-                <div className="sync-actions-row">
-                  <button
-                    type="button"
-                    className="fluent-btn"
-                    onClick={handleEncryptSecret}
-                    disabled={!cryptoInput.trim()}
-                  >
-                    <Lock size={12} />
-                    <span>加密</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="fluent-btn"
-                    onClick={handleDecryptSecret}
-                    disabled={!cryptoInput.trim()}
-                  >
-                    <Unlock size={12} />
-                    <span>解密</span>
-                  </button>
-                </div>
-                {cryptoOutput && (
-                  <pre className="config-preview" style={{ maxHeight: 72 }}>
-                    {cryptoOutput}
-                  </pre>
-                )}
+                <span className={`enc-badge ${encStatus?.configured && config.webdav?.encryptEnabled ? "is-ready" : ""}`}>
+                  <ShieldCheck size={12} />
+                  <span>
+                    {encStatus?.configured && config.webdav?.encryptEnabled
+                      ? "自动加密中"
+                      : encStatus?.configured
+                      ? "已设密码"
+                      : "未配置"}
+                  </span>
+                </span>
               </div>
 
               {cryptoNotice && <div className="sync-notice">{cryptoNotice}</div>}

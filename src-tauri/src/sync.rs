@@ -187,20 +187,82 @@ pub fn restore_all_plugin_sync_data(
     Ok(restored)
 }
 
-pub fn resolve_remote_url(base_url: &str, remote_path: &str) -> LukitResult<String> {
+pub fn sanitize_sync_folder(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    if segments.is_empty() {
+        "lukit".to_string()
+    } else {
+        segments.join("/")
+    }
+}
+
+/// 解析云端专用同步目录路径列表（用于自动 MKCOL 建目录）及最终同步文件 URL
+pub fn resolve_remote_urls(
+    base_url: &str,
+    sync_folder: &str,
+    remote_path: &str,
+) -> LukitResult<(Vec<String>, String)> {
     let base = base_url.trim().trim_end_matches('/');
     if !(base.starts_with("https://") || base.starts_with("http://")) {
         return Err(LukitError::SyncError(
             "WebDAV 服务器地址必须以 http:// 或 https:// 开头".to_string(),
         ));
     }
-    let rel = remote_path.trim().trim_start_matches('/');
-    let file_name = if rel.is_empty() {
-        "lukit-sync.json"
+
+    let folder = sanitize_sync_folder(sync_folder);
+    let file_name = remote_path
+        .trim()
+        .trim_start_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lukit-sync.json");
+
+    // 若用户已在基础 URL 末尾填了同名文件夹（如 .../dav/lukit），避免重复拼出 /lukit/lukit
+    let suffix = format!("/{folder}");
+    let (folder_urls, folder_root) = if base.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+        (vec![format!("{base}/")], base.to_string())
     } else {
-        rel
+        let mut urls = Vec::new();
+        let mut cur = base.to_string();
+        for seg in folder.split('/') {
+            cur = format!("{cur}/{seg}");
+            urls.push(format!("{cur}/"));
+        }
+        (urls, cur)
     };
-    Ok(format!("{base}/{file_name}"))
+
+    Ok((folder_urls, format!("{folder_root}/{file_name}")))
+}
+
+async fn ensure_remote_folders(
+    client: &reqwest::Client,
+    cfg: &WebDavConfig,
+    folder_urls: &[String],
+) -> LukitResult<()> {
+    let mkcol = Method::from_bytes(b"MKCOL")
+        .map_err(|e| LukitError::SyncError(format!("构造 MKCOL 方法失败: {e}")))?;
+
+    for dir_url in folder_urls {
+        let mut req = client.request(mkcol.clone(), dir_url);
+        if !cfg.username.trim().is_empty() {
+            req = req.basic_auth(cfg.username.trim(), Some(cfg.password.as_str()));
+        }
+        let resp = req.send().await?;
+        let code = resp.status().as_u16();
+        // 201 Created / 200 / 204 / 405 Method Not Allowed（目录已存在）均视为正常
+        if !(resp.status().is_success() || code == 405 || code == 301 || code == 302) {
+            return Err(LukitError::SyncError(format!(
+                "创建云端同步目录失败 (HTTP {code}): {dir_url}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn build_http_client() -> LukitResult<reqwest::Client> {
@@ -247,7 +309,11 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> LukitResult<String> {
 
 /// 将软件配置、商店源、启用插件及所有插件的可同步配置上传至 WebDAV
 pub async fn push_sync_bundle(paths: &LukitPaths, cfg: &LukitConfig) -> LukitResult<SyncReport> {
-    let remote_url = resolve_remote_url(&cfg.webdav.url, &cfg.webdav.remote_path)?;
+    let (folder_urls, remote_url) = resolve_remote_urls(
+        &cfg.webdav.url,
+        &cfg.webdav.sync_folder,
+        &cfg.webdav.remote_path,
+    )?;
     let max_bytes = max_plugin_sync_bytes(cfg);
 
     let stores = load_stores(paths)?;
@@ -269,6 +335,7 @@ pub async fn push_sync_bundle(paths: &LukitPaths, cfg: &LukitConfig) -> LukitRes
     let total_bytes = body.len();
 
     let client = build_http_client()?;
+    ensure_remote_folders(&client, &cfg.webdav, &folder_urls).await?;
     let mut req = client
         .put(&remote_url)
         .header("Content-Type", "application/json; charset=utf-8")
@@ -299,7 +366,11 @@ pub async fn pull_sync_bundle(
     paths: &LukitPaths,
     current_cfg: &LukitConfig,
 ) -> LukitResult<(LukitConfig, SyncReport)> {
-    let remote_url = resolve_remote_url(&current_cfg.webdav.url, &current_cfg.webdav.remote_path)?;
+    let (_, remote_url) = resolve_remote_urls(
+        &current_cfg.webdav.url,
+        &current_cfg.webdav.sync_folder,
+        &current_cfg.webdav.remote_path,
+    )?;
     let max_bytes = max_plugin_sync_bytes(current_cfg);
 
     let client = build_http_client()?;
@@ -387,10 +458,19 @@ mod tests {
 
     #[test]
     fn test_resolve_remote_url() {
-        assert_eq!(
-            resolve_remote_url("https://dav.jianguoyun.com/dav/lukit/", "lukit-sync.json").unwrap(),
-            "https://dav.jianguoyun.com/dav/lukit/lukit-sync.json"
-        );
-        assert!(resolve_remote_url("ftp://bad.host", "a.json").is_err());
+        let (dirs1, file1) =
+            resolve_remote_urls("https://dav.jianguoyun.com/dav/", "lukit", "lukit-sync.json")
+                .unwrap();
+        assert_eq!(dirs1, vec!["https://dav.jianguoyun.com/dav/lukit/"]);
+        assert_eq!(file1, "https://dav.jianguoyun.com/dav/lukit/lukit-sync.json");
+
+        // 已以 /lukit 结尾时不重复拼接
+        let (dirs2, file2) =
+            resolve_remote_urls("https://dav.jianguoyun.com/dav/lukit/", "lukit", "lukit-sync.json")
+                .unwrap();
+        assert_eq!(dirs2, vec!["https://dav.jianguoyun.com/dav/lukit/"]);
+        assert_eq!(file2, "https://dav.jianguoyun.com/dav/lukit/lukit-sync.json");
+
+        assert!(resolve_remote_urls("ftp://bad.host", "lukit", "a.json").is_err());
     }
 }

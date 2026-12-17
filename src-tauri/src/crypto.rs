@@ -172,6 +172,75 @@ pub fn decrypt_secret(paths: &LukitPaths, ciphertext: &str) -> LukitResult<Strin
     decrypt_with_passphrase(ciphertext, &passphrase)
 }
 
+
+/// 自动递归加密 JSON 中标记的隐私字段（支持 secretFields 键名列表或 {"$secret": "..."} 包装）
+pub fn encrypt_marked_secrets_in_value(
+    paths: &LukitPaths,
+    val: &mut serde_json::Value,
+    secret_fields: &[String],
+    encrypt_enabled: bool,
+) -> LukitResult<()> {
+    match val {
+        serde_json::Value::Object(map) => {
+            // 若对象本身是 {"$secret": "plaintext"} 形态
+            if map.len() == 1 {
+                if let Some(serde_json::Value::String(plain)) = map.get("$secret") {
+                    let replacement = if encrypt_enabled && !is_encrypted_value(plain) {
+                        encrypt_secret(paths, plain)?
+                    } else {
+                        plain.clone()
+                    };
+                    *val = serde_json::Value::String(replacement);
+                    return Ok(());
+                }
+            }
+
+            for (k, v) in map.iter_mut() {
+                let is_marked = secret_fields.iter().any(|f| f == k);
+                if is_marked {
+                    if let serde_json::Value::String(s) = v {
+                        if encrypt_enabled && !s.is_empty() && !is_encrypted_value(s) {
+                            *s = encrypt_secret(paths, s)?;
+                        }
+                        continue;
+                    }
+                }
+                encrypt_marked_secrets_in_value(paths, v, secret_fields, encrypt_enabled)?;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                encrypt_marked_secrets_in_value(paths, item, secret_fields, encrypt_enabled)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 自动递归解密 JSON 中所有 lukit:enc:v1:... 密文字段
+pub fn decrypt_secrets_in_value(paths: &LukitPaths, val: &mut serde_json::Value) -> LukitResult<()> {
+    match val {
+        serde_json::Value::String(s) => {
+            if is_encrypted_value(s) && has_master_passphrase(paths) {
+                *s = decrypt_secret(paths, s)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                decrypt_secrets_in_value(paths, v)?;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                decrypt_secrets_in_value(paths, item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
