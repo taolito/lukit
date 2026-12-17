@@ -94,6 +94,7 @@ pub fn run() {
             commands::rescan_apps,
             commands::get_config,
             commands::update_config,
+            commands::open_data_dir,
             commands::update_hotkey,
             commands::test_webdav_connection,
             commands::webdav_sync_push,

@@ -1,5 +1,6 @@
 export type ThemeMode = "dark" | "light" | "system";
 export type MaterialMode = "mica" | "acrylic";
+export type SyncProtocol = "webdav" | "git" | "s3";
 
 export interface WindowConfig {
   width: number;
@@ -12,10 +13,12 @@ export interface SearchConfig {
   pinyin: boolean;
   frecency: boolean;
   appsFirst: boolean;
+  regexMatch: boolean;
 }
 
 export interface WebDavConfig {
   enabled: boolean;
+  protocol: SyncProtocol;
   url: string;
   username: string;
   password: string;
@@ -48,6 +51,7 @@ export const DEFAULT_CONFIG: LukitConfig = {
     pinyin: true,
     frecency: true,
     appsFirst: true,
+    regexMatch: true,
   },
   colorScheme: "fluent",
   window: {
@@ -58,6 +62,7 @@ export const DEFAULT_CONFIG: LukitConfig = {
   },
   webdav: {
     enabled: false,
+    protocol: "webdav",
     url: "",
     username: "",
     password: "",
