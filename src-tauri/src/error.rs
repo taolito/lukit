@@ -33,12 +33,6 @@ pub enum LukitError {
     #[error("Clipboard error: {0}")]
     Clipboard(String),
 
-    #[error("Invalid store URL: {0}")]
-    InvalidStoreUrl(String),
-
-    #[error("Store source not found: {0}")]
-    StoreNotFound(String),
-
     #[error("SHA-256 checksum mismatch (expected {expected}, actual {actual})")]
     ChecksumMismatch { expected: String, actual: String },
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -8,8 +8,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
-
-use crate::config::StoreSource;
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
@@ -59,13 +57,16 @@ struct RemoteStoreDocument {
     plugins: Vec<StorePluginEntry>,
 }
 
+pub const DEFAULT_STORE_NAME: &str = "Lukit 官方社区源";
+const DEFAULT_STORE_URL: &str =
+    "https://raw.githubusercontent.com/taolito/lukit-store/main/store.json";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorePluginView {
     #[serde(flatten)]
     pub entry: StorePluginEntry,
     pub source_name: String,
-    pub source_url: String,
     pub installed: bool,
     pub enabled: bool,
 }
@@ -74,7 +75,6 @@ pub struct StorePluginView {
 #[serde(rename_all = "camelCase")]
 pub struct StoreFetchError {
     pub source_name: String,
-    pub source_url: String,
     pub error: String,
 }
 
@@ -95,8 +95,7 @@ struct CachedStoreCatalog {
 }
 
 static SHARED_STORE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-static STORE_CATALOG_CACHE: OnceLock<RwLock<HashMap<Vec<String>, CachedStoreCatalog>>> =
-    OnceLock::new();
+static STORE_CATALOG_CACHE: OnceLock<RwLock<Option<CachedStoreCatalog>>> = OnceLock::new();
 
 fn shared_http_client() -> &'static reqwest::Client {
     SHARED_STORE_HTTP_CLIENT.get_or_init(|| {
@@ -109,27 +108,19 @@ fn shared_http_client() -> &'static reqwest::Client {
     })
 }
 
-fn catalog_cache() -> &'static RwLock<HashMap<Vec<String>, CachedStoreCatalog>> {
-    STORE_CATALOG_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+fn catalog_cache() -> &'static RwLock<Option<CachedStoreCatalog>> {
+    STORE_CATALOG_CACHE.get_or_init(|| RwLock::new(None))
 }
 
-/// 聚合拉取所有已启用的静态插件商店源（多源并发 + 2 分钟目录缓存 + 实时叠加本地安装/启用状态）
-pub async fn fetch_aggregated_catalog(
-    sources: &[StoreSource],
+/// 从内置默认官方源拉取插件目录（2 分钟目录缓存 + 实时叠加本地安装/启用状态）
+pub async fn fetch_default_store_catalog(
     installed_ids: &HashSet<String>,
     enabled_ids: &HashSet<String>,
     force_refresh: bool,
 ) -> LukitResult<StoreCatalogResponse> {
-    let enabled_sources: Vec<StoreSource> = sources
-        .iter()
-        .filter(|s| s.enabled)
-        .cloned()
-        .collect();
-    let cache_key: Vec<String> = enabled_sources.iter().map(|s| s.url.clone()).collect();
-
     if !force_refresh {
         if let Ok(guard) = catalog_cache().read() {
-            if let Some(cached) = guard.get(&cache_key) {
+            if let Some(cached) = guard.as_ref() {
                 if cached.fetched_at.elapsed() < STORE_CATALOG_CACHE_TTL {
                     let plugins = cached
                         .plugins
@@ -150,96 +141,58 @@ pub async fn fetch_aggregated_catalog(
         }
     }
 
-    let client = shared_http_client().clone();
-    let mut handles = Vec::with_capacity(enabled_sources.len());
-    for (idx, source) in enabled_sources.into_iter().enumerate() {
-        let cli = client.clone();
-        handles.push(tauri::async_runtime::spawn(async move {
-            let result = match cli.get(&source.url).send().await {
-                Ok(resp) => match resp.error_for_status() {
-                    Ok(ok_resp) => match ok_resp.json::<RemoteStoreDocument>().await {
-                        Ok(doc) => Ok(doc),
-                        Err(err) => Err(format!("清单 JSON 解析失败: {err}")),
-                    },
-                    Err(err) => Err(format!("HTTP 状态异常: {err}")),
-                },
-                Err(err) => Err(format!("网络请求失败: {err}")),
-            };
-            (idx, source, result)
-        }));
-    }
-
-    let mut ordered = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(item) = h.await {
-            ordered.push(item);
-        }
-    }
-    ordered.sort_by_key(|(idx, _, _)| *idx);
+    let result = match shared_http_client().get(DEFAULT_STORE_URL).send().await {
+        Ok(resp) => match resp.error_for_status() {
+            Ok(ok_resp) => match ok_resp.json::<RemoteStoreDocument>().await {
+                Ok(doc) => Ok(doc),
+                Err(err) => Err(format!("清单 JSON 解析失败: {err}")),
+            },
+            Err(err) => Err(format!("HTTP 状态异常: {err}")),
+        },
+        Err(err) => Err(format!("网络请求失败: {err}")),
+    };
 
     let mut plugins = Vec::new();
     let mut errors = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    for (_, source, result) in ordered {
-        match result {
-            Ok(doc) => {
-                let source_label = doc.name.unwrap_or_else(|| source.name.clone());
-                for entry in doc.plugins {
-                    if validate_plugin_id(&entry.id).is_err() {
-                        continue;
-                    }
-                    if !seen_ids.insert(entry.id.clone()) {
-                        continue;
-                    }
-                    let installed = installed_ids.contains(&entry.id);
-                    let enabled = enabled_ids.contains(&entry.id);
-                    let exposed_url = if source.id == "lukit-official"
-                        || source.url.contains("taolito/lukit-store")
-                    {
-                        String::new()
-                    } else {
-                        source.url.clone()
-                    };
-                    plugins.push(StorePluginView {
-                        entry,
-                        source_name: source_label.clone(),
-                        source_url: exposed_url,
-                        installed,
-                        enabled,
-                    });
+    match result {
+        Ok(doc) => {
+            let source_label = doc
+                .name
+                .unwrap_or_else(|| DEFAULT_STORE_NAME.to_string());
+            for entry in doc.plugins {
+                if validate_plugin_id(&entry.id).is_err() {
+                    continue;
                 }
-            }
-            Err(error) => {
-                let exposed_url = if source.id == "lukit-official"
-                    || source.url.contains("taolito/lukit-store")
-                {
-                    String::new()
-                } else {
-                    source.url
-                };
-                errors.push(StoreFetchError {
-                    source_name: source.name,
-                    source_url: exposed_url,
-                    error,
+                if !seen_ids.insert(entry.id.clone()) {
+                    continue;
+                }
+                let installed = installed_ids.contains(&entry.id);
+                let enabled = enabled_ids.contains(&entry.id);
+                plugins.push(StorePluginView {
+                    entry,
+                    source_name: source_label.clone(),
+                    installed,
+                    enabled,
                 });
             }
+        }
+        Err(error) => {
+            errors.push(StoreFetchError {
+                source_name: DEFAULT_STORE_NAME.to_string(),
+                error,
+            });
         }
     }
 
     if errors.is_empty() || !plugins.is_empty() {
         if let Ok(mut guard) = catalog_cache().write() {
-            if guard.len() > 16 {
-                guard.clear();
-            }
-            guard.insert(
-                cache_key,
-                CachedStoreCatalog {
-                    fetched_at: Instant::now(),
-                    plugins: plugins.clone(),
-                    errors: errors.clone(),
-                },
-            );
+            *guard = Some(CachedStoreCatalog {
+                fetched_at: Instant::now(),
+                plugins: plugins.clone(),
+                errors: errors.clone(),
+            });
         }
     }
 

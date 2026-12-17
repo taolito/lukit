@@ -1105,7 +1105,6 @@ body,
 }
 
 .store-list-view,
-.store-sources-view,
 .store-detail-view {
   display: flex;
   flex-direction: column;
@@ -1558,71 +1557,6 @@ body,
   background: var(--code-bg);
   padding: 1px 6px;
   border-radius: 5px;
-}
-
-/* 商店源管理 */
-.store-sources-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.store-source-card {
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.store-source-info {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.store-source-title-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-primary);
-}
-
-.store-source-name {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.store-default-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent);
-  font-size: 10.5px;
-  font-weight: 500;
-}
-
-.store-add-form {
-  gap: 6px;
-}
-
-.store-add-inputs {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.store-add-name {
-  flex: 0 0 132px;
-}
-
-.store-add-url {
-  flex: 1;
-  min-width: 0;
 }
 
 /* === Host-Managed Secret Vault Overlay (DBX-inspired) === */

@@ -8,8 +8,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    load_enabled_plugins, load_stores, save_config, save_enabled_plugins, save_stores,
-    write_json_atomic, LukitConfig, SearchConfig, StoreSource, WebDavConfig, WindowConfig,
+    load_enabled_plugins, save_config, save_enabled_plugins, write_json_atomic, LukitConfig,
+    SearchConfig, WebDavConfig, WindowConfig,
 };
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
@@ -74,7 +74,6 @@ pub struct SyncBundle {
     pub version: u32,
     pub updated_at: u64,
     pub config: SyncableAppConfig,
-    pub stores: Vec<StoreSource>,
     pub enabled_plugins: Vec<String>,
     /// 插件通过 sync.write API 显式写入的可同步配置（每插件受大小上限约束）
     pub plugin_sync_data: BTreeMap<String, Value>,
@@ -99,14 +98,12 @@ pub fn compute_bundle_content_hash(bundle: &SyncBundle) -> LukitResult<String> {
     struct HashView<'a> {
         version: u32,
         config: &'a SyncableAppConfig,
-        stores: &'a [StoreSource],
         enabled_plugins: &'a [String],
         plugin_sync_data: &'a BTreeMap<String, Value>,
     }
     let bytes = serde_json::to_vec(&HashView {
         version: bundle.version,
         config: &bundle.config,
-        stores: &bundle.stores,
         enabled_plugins: &bundle.enabled_plugins,
         plugin_sync_data: &bundle.plugin_sync_data,
     })?;
@@ -123,7 +120,6 @@ fn save_pre_pull_backup(paths: &LukitPaths, current_cfg: &LukitConfig, ts: u64) 
     let snapshot = serde_json::json!({
         "backedUpAt": ts,
         "config": SyncableAppConfig::from(current_cfg),
-        "stores": load_stores(paths).unwrap_or_default(),
         "enabledPlugins": load_enabled_plugins(paths).unwrap_or_default(),
     });
     if let Ok(bytes) = serde_json::to_vec(&snapshot) {
@@ -419,7 +415,6 @@ pub async fn push_sync_bundle(
     )?;
     let max_bytes = max_plugin_sync_bytes(cfg);
 
-    let stores = load_stores(paths)?;
     let enabled_plugins = load_enabled_plugins(paths)?;
     let plugin_sync_data = collect_all_plugin_sync_data(paths, max_bytes);
     let plugin_count = plugin_sync_data.len();
@@ -429,7 +424,6 @@ pub async fn push_sync_bundle(
         version: 2,
         updated_at: synced_at,
         config: SyncableAppConfig::from(cfg),
-        stores,
         enabled_plugins,
         plugin_sync_data,
     };
@@ -575,7 +569,6 @@ pub async fn pull_sync_bundle(
     merged.webdav.last_sync_etag = etag.clone();
 
     save_config(paths, &merged)?;
-    save_stores(paths, &bundle.stores)?;
     save_enabled_plugins(paths, &bundle.enabled_plugins)?;
     let plugin_count = restore_all_plugin_sync_data(paths, &bundle.plugin_sync_data, max_bytes)?;
 
