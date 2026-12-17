@@ -106,6 +106,30 @@ const PERMISSION_DESCRIPTIONS: Record<
     title: "定位本地文件",
     desc: "在系统文件管理器中打开并高亮指定文件",
   },
+  "window.hideAndPaste": {
+    title: "隐藏并自动粘贴",
+    desc: "隐藏主窗口并向此前焦点应用模拟发送粘贴快捷键",
+  },
+  "clipboardHistory.read": {
+    title: "读取剪贴板历史",
+    desc: "查询、搜索和读取宿主后台记录的剪贴板历史文本与图片",
+  },
+  "clipboardHistory.write": {
+    title: "管理剪贴板历史",
+    desc: "置顶、删除或清空本地剪贴板历史条目",
+  },
+  "storage.read": {
+    title: "读取私有二进制存储",
+    desc: "读取插件沙箱 blobs 目录下的本地图片或二进制缓存",
+  },
+  "storage.write": {
+    title: "写入私有二进制存储",
+    desc: "在插件沙箱 blobs 目录下保存或清理本地二进制缓存（限 50 MB）",
+  },
+  "screen.capture": {
+    title: "屏幕截图",
+    desc: "截取当前屏幕或指定区域图像用于扫码、识别或标注",
+  },
   "fs.read": {
     title: "读取私有数据",
     desc: "读取该插件沙箱目录内的本地 data.json 配置",
