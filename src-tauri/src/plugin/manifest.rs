@@ -21,6 +21,12 @@ pub struct PluginFeature {
     /// 正则匹配规则：当用户输入匹配任一正则时，自动命中该插件并透传输入内容
     #[serde(default, alias = "matchRegex")]
     pub regex_cmds: Vec<String>,
+    /// 功能级独立窗口配置（若设置，则优先于插件级 windowMode）
+    #[serde(default)]
+    pub window_mode: Option<PluginWindowSpec>,
+    /// 功能级推荐全局快捷键（如 "Ctrl+Shift+V"）
+    #[serde(default)]
+    pub suggested_shortcut: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +127,107 @@ pub struct PluginManifest {
     pub suggested_shortcut: Option<String>,
 }
 
+/// 插件功能级摘要（供前端展示并单独绑定全局快捷键）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledPluginFeatureSummary {
+    pub code: String,
+    pub explain: String,
+    pub cmds: Vec<String>,
+    pub regex_cmds: Vec<String>,
+    pub window_mode: Option<PluginWindowSpec>,
+    pub suggested_shortcut: Option<String>,
+    pub bound_shortcut: Option<String>,
+}
+
+/// 构造插件/功能级快捷键存储键：插件级为 "<plugin_id>"，功能级为 "<plugin_id>:<feature_code>"
+pub fn format_shortcut_target(plugin_id: &str, feature_code: Option<&str>) -> String {
+    match feature_code.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fc) => format!("{plugin_id}:{fc}"),
+        None => plugin_id.to_string(),
+    }
+}
+
+/// 解析快捷键存储键 -> (plugin_id, Option<feature_code>)
+pub fn parse_shortcut_target(target: &str) -> (&str, Option<&str>) {
+    if let Some((pid, fc)) = target.split_once(':') {
+        let fc_trim = fc.trim();
+        if !fc_trim.is_empty() {
+            return (pid, Some(fc_trim));
+        }
+        return (pid, None);
+    }
+    (target, None)
+}
+
+/// 辅助函数：将 PluginManifest 转换为 InstalledPluginSummary（统一包含功能级热键绑定）
+pub fn build_installed_summary(
+    m: PluginManifest,
+    enabled: bool,
+    plugin_shortcuts: &HashMap<String, String>,
+) -> InstalledPluginSummary {
+    let mut cmds = Vec::new();
+    let mut regex_cmds = Vec::new();
+    for feat in &m.features {
+        for c in &feat.cmds {
+            if !cmds.contains(c) {
+                cmds.push(c.clone());
+            }
+        }
+        for r in &feat.regex_cmds {
+            if !regex_cmds.contains(r) {
+                regex_cmds.push(r.clone());
+            }
+        }
+    }
+    let default_feature_code = m
+        .features
+        .first()
+        .map(|f| f.code.clone())
+        .unwrap_or_else(|| "default".to_string());
+    let bound_shortcut = plugin_shortcuts.get(&m.id).cloned();
+    let features: Vec<InstalledPluginFeatureSummary> = m
+        .features
+        .iter()
+        .map(|f| {
+            let key = format_shortcut_target(&m.id, Some(&f.code));
+            InstalledPluginFeatureSummary {
+                code: f.code.clone(),
+                explain: if f.explain.is_empty() {
+                    f.code.clone()
+                } else {
+                    f.explain.clone()
+                },
+                cmds: f.cmds.clone(),
+                regex_cmds: f.regex_cmds.clone(),
+                window_mode: f.window_mode.clone().or_else(|| m.window_mode.clone()),
+                suggested_shortcut: f.suggested_shortcut.clone(),
+                bound_shortcut: plugin_shortcuts.get(&key).cloned(),
+            }
+        })
+        .collect();
+
+    InstalledPluginSummary {
+        id: m.id,
+        name: m.name,
+        version: m.version,
+        description: m.description,
+        author: m.author,
+        permissions: m.permissions,
+        enabled,
+        feature_count: m.features.len().max(1),
+        cmds,
+        regex_cmds,
+        default_feature_code,
+        settings_schema: m.settings_schema,
+        has_sidecar: m.sidecar.is_some(),
+        window_mode: m.window_mode,
+        suggested_shortcut: m.suggested_shortcut,
+        bound_shortcut,
+        features,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledPluginSummary {
@@ -140,6 +247,7 @@ pub struct InstalledPluginSummary {
     pub window_mode: Option<PluginWindowSpec>,
     pub suggested_shortcut: Option<String>,
     pub bound_shortcut: Option<String>,
+    pub features: Vec<InstalledPluginFeatureSummary>,
 }
 
 /// 严格校验插件 ID，防止目录穿越攻击
@@ -194,40 +302,8 @@ pub fn list_installed_summaries(
     scan_installed_manifests(paths)
         .into_iter()
         .map(|m| {
-            let cmds: Vec<String> = m
-                .features
-                .iter()
-                .flat_map(|f| f.cmds.iter().cloned())
-                .collect();
-            let regex_cmds: Vec<String> = m
-                .features
-                .iter()
-                .flat_map(|f| f.regex_cmds.iter().cloned())
-                .collect();
-            let default_feature_code = m
-                .features
-                .first()
-                .map(|f| f.code.clone())
-                .unwrap_or_else(|| "default".to_string());
-            let bound_shortcut = plugin_shortcuts.get(&m.id).cloned();
-            InstalledPluginSummary {
-                enabled: enabled_set.contains(m.id.as_str()),
-                feature_count: m.features.len().max(1),
-                id: m.id,
-                name: m.name,
-                version: m.version,
-                description: m.description,
-                author: m.author,
-                permissions: m.permissions,
-                cmds,
-                regex_cmds,
-                default_feature_code,
-                settings_schema: m.settings_schema,
-                has_sidecar: m.sidecar.is_some(),
-                window_mode: m.window_mode,
-                suggested_shortcut: m.suggested_shortcut,
-                bound_shortcut,
-            }
+            let enabled = enabled_set.contains(m.id.as_str());
+            build_installed_summary(m, enabled, plugin_shortcuts)
         })
         .collect()
 }

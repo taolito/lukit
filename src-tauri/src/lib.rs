@@ -159,42 +159,56 @@ pub fn run() {
                             (cfg.shortcut.clone(), cfg.plugin_shortcuts.clone())
                         };
 
-                        // 优先匹配插件专属快捷键
-                        for (plugin_id, raw_key) in plugin_shortcuts {
+                        // 优先匹配插件级或功能级（<plugin_id>:<feature_code>）专属快捷键
+                        for (target_key, raw_key) in plugin_shortcuts {
                             if let Ok((sc, _)) = hotkey::parse_hotkey(&raw_key) {
                                 if sc == *shortcut {
+                                    let (plugin_id, feature_code_opt) =
+                                        crate::plugin::manifest::parse_shortcut_target(&target_key);
                                     let enabled = load_enabled_plugins(&state.paths)
                                         .unwrap_or_default();
-                                    if !enabled.iter().any(|id| id == &plugin_id) {
+                                    if !enabled.iter().any(|id| id == plugin_id) {
                                         return;
                                     }
                                     let manifest_path =
-                                        state.paths.plugin_dir(&plugin_id).join("manifest.json");
+                                        state.paths.plugin_dir(plugin_id).join("manifest.json");
                                     if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
                                         if let Ok(manifest) = serde_json::from_str::<
                                             crate::plugin::manifest::PluginManifest,
                                         >(&raw)
                                         {
-                                            if let Some(spec) = manifest.window_mode.as_ref() {
+                                            let matched_feature = feature_code_opt.and_then(|fc| {
+                                                manifest.features.iter().find(|f| f.code == fc)
+                                            });
+                                            let effective_spec = matched_feature
+                                                .and_then(|f| f.window_mode.as_ref())
+                                                .or(manifest.window_mode.as_ref());
+                                            if let Some(spec) = effective_spec {
                                                 if commands::manifest_allows_standalone_window(
                                                     &manifest, &spec.mode,
                                                 ) {
                                                     let _ =
                                                         window::toggle_plugin_window_for_manifest(
-                                                            app, &manifest, spec,
+                                                            app,
+                                                            &manifest,
+                                                            feature_code_opt,
+                                                            spec,
                                                         );
                                                     return;
                                                 }
                                             }
-                                            let default_feature = manifest
-                                                .features
-                                                .first()
-                                                .map(|f| f.code.as_str())
+                                            let effective_feature = feature_code_opt
+                                                .or_else(|| {
+                                                    manifest
+                                                        .features
+                                                        .first()
+                                                        .map(|f| f.code.as_str())
+                                                })
                                                 .unwrap_or("default");
                                             let _ = window::emit_open_plugin(
                                                 app,
-                                                &plugin_id,
-                                                default_feature,
+                                                plugin_id,
+                                                effective_feature,
                                             );
                                         }
                                     }

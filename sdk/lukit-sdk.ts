@@ -138,6 +138,8 @@ export interface OpenPluginWindowOptions {
   entry?: string;
   /** 可选窗口后缀名（用于同插件区分多窗口，最多 2 个） */
   label?: string;
+  /** 可选功能标识（将注入到独立窗口上下文 lukit.getWindowContext().featureCode） */
+  featureCode?: string;
   title?: string;
   width?: number;
   height?: number;
@@ -164,6 +166,7 @@ export interface PluginWindowInfo {
 export interface StandaloneWindowContext {
   standalone: boolean;
   pluginId?: string;
+  featureCode?: string;
   label?: string;
   mode?: PluginWindowMode;
 }
@@ -402,6 +405,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
   type StandaloneHostWindow = Window & {
     __LUKIT_STANDALONE__?: {
       pluginId?: string;
+      featureCode?: string;
       label?: string;
       mode?: PluginWindowMode;
     };
@@ -493,6 +497,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         return {
           standalone: true,
           pluginId: bridge.__LUKIT_STANDALONE__.pluginId,
+          featureCode: bridge.__LUKIT_STANDALONE__.featureCode,
           label: bridge.__LUKIT_STANDALONE__.label,
           mode: bridge.__LUKIT_STANDALONE__.mode,
         };

@@ -24,6 +24,7 @@ import {
 import { FluentIcon, resolveFluentIconKind } from "./FluentIcons";
 import type { LukitConfig } from "../types/config";
 import type {
+  InstalledPluginFeatureSummary,
   InstalledPluginSummary,
   PluginWindowSpec,
   PluginSettingField,
@@ -59,6 +60,7 @@ interface UnifiedPluginModel {
   windowMode: PluginWindowSpec | null;
   suggestedShortcut: string | null;
   boundShortcut: string | null;
+  features: InstalledPluginFeatureSummary[];
   remoteEntry: StorePluginView | null;
 }
 
@@ -369,7 +371,11 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     {}
   );
   const [savingSettings, setSavingSettings] = useState(false);
-  const [recordingShortcutFor, setRecordingShortcutFor] = useState<string | null>(null);
+  const [recordingShortcutTarget, setRecordingShortcutTarget] = useState<{
+    pluginId: string;
+    featureCode?: string | null;
+    label: string;
+  } | null>(null);
   const [savingShortcut, setSavingShortcut] = useState(false);
 
   const loadAll = useCallback(async () => {
@@ -436,6 +442,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         windowMode: local?.windowMode ?? null,
         suggestedShortcut: local?.suggestedShortcut ?? null,
         boundShortcut: local?.boundShortcut ?? null,
+        features: local?.features ?? [],
         remoteEntry: p,
       };
     });
@@ -485,6 +492,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         windowMode: item.windowMode ?? null,
         suggestedShortcut: item.suggestedShortcut ?? null,
         boundShortcut: item.boundShortcut ?? null,
+        features: item.features ?? [],
         remoteEntry: remote,
       };
     });
@@ -601,12 +609,19 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
 
 
   const handleBindPluginShortcut = useCallback(
-    async (pluginId: string, pluginName: string, hotkey: string | null) => {
+    async (
+      pluginId: string,
+      displayLabel: string,
+      hotkey: string | null,
+      featureCode?: string | null
+    ) => {
       if (savingShortcut) return;
       setSavingShortcut(true);
       try {
+        const cleanFeature = featureCode?.trim() || null;
         const updatedCfg = await invoke<LukitConfig>("set_plugin_shortcut", {
           pluginId,
+          featureCode: cleanFeature,
           hotkey,
         });
         onConfigUpdated?.(updatedCfg);
@@ -614,43 +629,45 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           "list_installed_plugins"
         );
         setInstalled(refreshed);
+        const storageKey = cleanFeature
+          ? `${pluginId}:${cleanFeature}`
+          : pluginId;
         setNotice(
           hotkey
-            ? `已为「${pluginName}」绑定全局快捷键 ${updatedCfg.pluginShortcuts?.[pluginId] || hotkey}`
-            : `已清除「${pluginName}」的全局快捷键`
+            ? `已为「${displayLabel}」绑定全局快捷键 ${updatedCfg.pluginShortcuts?.[storageKey] || hotkey}`
+            : `已清除「${displayLabel}」的全局快捷键`
         );
       } catch (err) {
         setNotice(`设置插件快捷键失败：${String(err)}`);
       } finally {
         setSavingShortcut(false);
-        setRecordingShortcutFor(null);
+        setRecordingShortcutTarget(null);
       }
     },
     [onConfigUpdated, savingShortcut]
   );
 
   useEffect(() => {
-    if (!recordingShortcutFor) {
+    if (!recordingShortcutTarget) {
       delete document.body.dataset.recordingHotkey;
       return;
     }
     document.body.dataset.recordingHotkey = "true";
-    const targetPlugin =
-      installedModels.find((p) => p.id === recordingShortcutFor) ?? null;
 
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
       if (e.key === "Escape") {
-        setRecordingShortcutFor(null);
+        setRecordingShortcutTarget(null);
         return;
       }
       const combo = formatKeyEventToHotkey(e);
       if (!combo) return;
       handleBindPluginShortcut(
-        recordingShortcutFor,
-        targetPlugin?.name || recordingShortcutFor,
-        combo
+        recordingShortcutTarget.pluginId,
+        recordingShortcutTarget.label,
+        combo,
+        recordingShortcutTarget.featureCode
       );
     };
 
@@ -659,7 +676,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       window.removeEventListener("keydown", onKeyDown, true);
       delete document.body.dataset.recordingHotkey;
     };
-  }, [recordingShortcutFor, installedModels, handleBindPluginShortcut]);
+  }, [recordingShortcutTarget, handleBindPluginShortcut]);
 
   const handleSelectNav = (nav: StoreNavKey) => {
     setActiveNav(nav);
@@ -668,7 +685,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     setConfirmDisableId(null);
     setConfirmDisableSourceId(null);
     setConfirmRemoveSourceId(null);
-    setRecordingShortcutFor(null);
+    setRecordingShortcutTarget(null);
   };
 
   const handleInstall = async (
@@ -1135,11 +1152,16 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                     <Keyboard size={14} />
                     <span>全局快捷键与独立窗口</span>
                   </div>
-                  <span className="store-pill" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <span
+                    className="store-pill"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                  >
                     <AppWindow size={11} />
                     {formatWindowModeLabel(selectedPlugin.windowMode)}
                   </span>
                 </div>
+
+                {/* 插件默认入口全局快捷键 */}
                 <div
                   style={{
                     display: "flex",
@@ -1151,7 +1173,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                     <div style={{ fontSize: 12.5, color: "var(--text-primary)" }}>
-                      当前直达热键：
+                      默认入口热键：
                       {selectedPlugin.boundShortcut ? (
                         <span
                           className="kbd-chip"
@@ -1160,7 +1182,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                           {selectedPlugin.boundShortcut}
                         </span>
                       ) : (
-                        <span style={{ marginLeft: 6, color: "var(--text-tertiary)" }}>
+                        <span
+                          style={{ marginLeft: 6, color: "var(--text-tertiary)" }}
+                        >
                           未绑定（可随时录制全局组合键）
                         </span>
                       )}
@@ -1171,22 +1195,37 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                         : "按下热键后将直接唤起 Lukit 并进入该插件视图。"}
                     </div>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
                     <button
                       type="button"
                       className={
-                        recordingShortcutFor === selectedPlugin.id
+                        recordingShortcutTarget?.pluginId === selectedPlugin.id &&
+                        !recordingShortcutTarget?.featureCode
                           ? "fluent-btn primary"
                           : "fluent-btn"
                       }
                       disabled={savingShortcut || !selectedPlugin.enabled}
                       onClick={() =>
-                        setRecordingShortcutFor((prev) =>
-                          prev === selectedPlugin.id ? null : selectedPlugin.id
+                        setRecordingShortcutTarget((prev) =>
+                          prev?.pluginId === selectedPlugin.id && !prev.featureCode
+                            ? null
+                            : {
+                                pluginId: selectedPlugin.id,
+                                featureCode: null,
+                                label: selectedPlugin.name,
+                              }
                         )
                       }
                     >
-                      {recordingShortcutFor === selectedPlugin.id
+                      {recordingShortcutTarget?.pluginId === selectedPlugin.id &&
+                      !recordingShortcutTarget?.featureCode
                         ? "请按下组合键（Esc 取消）..."
                         : selectedPlugin.boundShortcut
                         ? "重新录制"
@@ -1203,7 +1242,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                             handleBindPluginShortcut(
                               selectedPlugin.id,
                               selectedPlugin.name,
-                              selectedPlugin.suggestedShortcut
+                              selectedPlugin.suggestedShortcut,
+                              null
                             )
                           }
                         >
@@ -1219,6 +1259,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                           handleBindPluginShortcut(
                             selectedPlugin.id,
                             selectedPlugin.name,
+                            null,
                             null
                           )
                         }
@@ -1228,6 +1269,171 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                     )}
                   </div>
                 </div>
+
+                {/* 功能级独立快捷键列表（支持为插件的每个具体功能单独绑定热键，如屏幕下方剪贴板条） */}
+                {selectedPlugin.features.length > 0 && (
+                  <div
+                    style={{
+                      marginTop: 12,
+                      paddingTop: 10,
+                      borderTop: "1px solid var(--stroke-divider)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      按功能单独绑定全局快捷键（直达具体功能）
+                    </div>
+                    {selectedPlugin.features.map((feat) => {
+                      const isRec =
+                        recordingShortcutTarget?.pluginId === selectedPlugin.id &&
+                        recordingShortcutTarget?.featureCode === feat.code;
+                      const featLabel = `${selectedPlugin.name} · ${feat.explain}`;
+                      return (
+                        <div
+                          key={feat.code}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            flexWrap: "wrap",
+                            padding: "8px 10px",
+                            borderRadius: 9,
+                            background: "var(--layer-sub)",
+                            border: "1px solid var(--stroke-soft)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 3,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                flexWrap: "wrap",
+                                fontSize: 12.5,
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <span style={{ fontWeight: 500 }}>{feat.explain}</span>
+                              <code
+                                style={{
+                                  fontSize: 11,
+                                  color: "var(--text-tertiary)",
+                                }}
+                              >
+                                {feat.code}
+                              </code>
+                              {feat.windowMode && (
+                                <span className="store-pill">
+                                  {formatWindowModeLabel(feat.windowMode)}
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: "var(--text-tertiary)" }}>
+                              热键：
+                              {feat.boundShortcut ? (
+                                <span
+                                  className="kbd-chip"
+                                  style={{ marginLeft: 4, fontWeight: 600 }}
+                                >
+                                  {feat.boundShortcut}
+                                </span>
+                              ) : (
+                                <span style={{ marginLeft: 4 }}>未绑定</span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className={
+                                isRec ? "fluent-btn primary" : "fluent-btn"
+                              }
+                              disabled={savingShortcut || !selectedPlugin.enabled}
+                              onClick={() =>
+                                setRecordingShortcutTarget((prev) =>
+                                  prev?.pluginId === selectedPlugin.id &&
+                                  prev.featureCode === feat.code
+                                    ? null
+                                    : {
+                                        pluginId: selectedPlugin.id,
+                                        featureCode: feat.code,
+                                        label: featLabel,
+                                      }
+                                )
+                              }
+                            >
+                              {isRec
+                                ? "请按下组合键（Esc 取消）..."
+                                : feat.boundShortcut
+                                ? "重新录制"
+                                : "录制快捷键"}
+                            </button>
+                            {feat.suggestedShortcut &&
+                              feat.suggestedShortcut !== feat.boundShortcut && (
+                                <button
+                                  type="button"
+                                  className="fluent-btn"
+                                  disabled={
+                                    savingShortcut || !selectedPlugin.enabled
+                                  }
+                                  onClick={() =>
+                                    handleBindPluginShortcut(
+                                      selectedPlugin.id,
+                                      featLabel,
+                                      feat.suggestedShortcut ?? null,
+                                      feat.code
+                                    )
+                                  }
+                                >
+                                  采用推荐 ({feat.suggestedShortcut})
+                                </button>
+                              )}
+                            {feat.boundShortcut && (
+                              <button
+                                type="button"
+                                className="text-danger-btn"
+                                disabled={savingShortcut}
+                                onClick={() =>
+                                  handleBindPluginShortcut(
+                                    selectedPlugin.id,
+                                    featLabel,
+                                    null,
+                                    feat.code
+                                  )
+                                }
+                              >
+                                清除
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 

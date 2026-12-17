@@ -133,6 +133,7 @@
           return {
             standalone: true,
             pluginId: globalScope.__LUKIT_STANDALONE__.pluginId,
+            featureCode: globalScope.__LUKIT_STANDALONE__.featureCode,
             label: globalScope.__LUKIT_STANDALONE__.label,
             mode: globalScope.__LUKIT_STANDALONE__.mode,
           };
