@@ -27,6 +27,8 @@ export interface WebDavConfig {
   encryptEnabled: boolean;
   maxPluginSyncKb: number;
   lastSyncAt: number | null;
+  autoSyncEnabled: boolean;
+  autoSyncIntervalMinutes: number;
   gitRepoUrl: string;
   gitBranch: string;
   gitToken: string;
@@ -79,6 +81,8 @@ export const DEFAULT_CONFIG: LukitConfig = {
     encryptEnabled: false,
     maxPluginSyncKb: 64,
     lastSyncAt: null,
+    autoSyncEnabled: false,
+    autoSyncIntervalMinutes: 30,
     gitRepoUrl: "",
     gitBranch: "main",
     gitToken: "",

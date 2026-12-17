@@ -47,6 +47,10 @@ fn default_s3_region() -> String {
     "auto".to_string()
 }
 
+fn default_auto_sync_interval_minutes() -> u64 {
+    30
+}
+
 fn default_webdav_sync_folder() -> String {
     "lukit".to_string()
 }
@@ -131,6 +135,10 @@ pub struct WebDavConfig {
     #[serde(default)]
     pub last_sync_at: Option<u64>,
     #[serde(default)]
+    pub auto_sync_enabled: bool,
+    #[serde(default = "default_auto_sync_interval_minutes")]
+    pub auto_sync_interval_minutes: u64,
+    #[serde(default)]
     pub git_repo_url: String,
     #[serde(default = "default_git_branch")]
     pub git_branch: String,
@@ -161,6 +169,8 @@ impl Default for WebDavConfig {
             encrypt_enabled: false,
             max_plugin_sync_kb: default_max_plugin_sync_kb(),
             last_sync_at: None,
+            auto_sync_enabled: false,
+            auto_sync_interval_minutes: default_auto_sync_interval_minutes(),
             git_repo_url: String::new(),
             git_branch: default_git_branch(),
             git_token: String::new(),
