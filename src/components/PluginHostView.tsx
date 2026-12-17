@@ -8,6 +8,7 @@ interface PluginHostViewProps {
   pluginInput: string;
   resolvedTheme: "dark" | "light";
   material: "mica" | "acrylic";
+  active?: boolean;
   onBack: () => void;
   onNotify: (message: string, ms?: number) => void;
 }
@@ -36,6 +37,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
   pluginInput,
   resolvedTheme,
   material,
+  active = true,
   onBack,
   onNotify,
 }) => {
@@ -113,7 +115,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
       if (!data || typeof data !== "object") return;
 
       if (data.type === "lukit:escape") {
-        onBack();
+        if (active) onBack();
         return;
       }
 
@@ -226,9 +228,9 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
   }, [session.pluginId, session.permissions, onBack, onNotify, resolvedTheme, material]);
 
   useEffect(() => {
-    if (!loadedRef.current) return;
+    if (!loadedRef.current || !active) return;
     postToSandbox({ type: "lukit:input", value: pluginInput });
-  }, [pluginInput]);
+  }, [pluginInput, active]);
 
   useEffect(() => {
     if (!loadedRef.current) return;

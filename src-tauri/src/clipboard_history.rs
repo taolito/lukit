@@ -325,8 +325,24 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
         .spawn(move || {
             let mut last_text_hash = String::new();
             let mut last_img_hash = String::new();
+            #[cfg(target_os = "windows")]
+            let mut last_seq: u32 = unsafe {
+                windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+            };
 
             loop {
+                #[cfg(target_os = "windows")]
+                {
+                    let seq = unsafe {
+                        windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+                    };
+                    if seq != 0 && seq == last_seq {
+                        std::thread::sleep(Duration::from_millis(650));
+                        continue;
+                    }
+                    last_seq = seq;
+                }
+
                 if let Ok(mut clipboard) = arboard::Clipboard::new() {
                     if let Ok(text) = clipboard.get_text() {
                         if !text.is_empty() && text.len() <= MAX_TEXT_BYTES {

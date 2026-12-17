@@ -68,7 +68,16 @@ pub fn run() {
         .map(IndexedItem::from_item)
         .collect();
 
+    let mut cache_is_fresh = false;
     if let Some(cached) = load_app_index(&paths.app_index_cache_path()) {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // 30 分钟内已扫描且缓存非空时，冷启动跳过全量后台扫描，避免开机 CPU/磁盘抖动
+        if !cached.items.is_empty() && now_secs.saturating_sub(cached.updated_at_secs) < 1800 {
+            cache_is_fresh = true;
+        }
         initial_indexed.extend(cached.items);
     }
 
@@ -102,6 +111,7 @@ pub fn run() {
             commands::plugin_invoke,
             commands::hide_window,
             commands::get_app_icon,
+            commands::get_app_icons_batch,
             commands::resize_window,
             commands::get_index_stats,
             commands::rescan_apps,
@@ -326,7 +336,9 @@ pub fn run() {
                 if let Err(err) = commands::reregister_all_shortcuts(app.handle(), &startup_cfg) {
                     eprintln!("[lukit] failed to register global shortcuts: {err}");
                 }
-                spawn_background_app_scan(app.handle().clone());
+                if !cache_is_fresh {
+                    spawn_background_app_scan(app.handle().clone());
+                }
                 // 后台预热最近打开的前 10 个应用图标至内存/磁盘缓存，避免首次展开主窗时图标闪烁
                 {
                     let warm_handle = app.handle().clone();

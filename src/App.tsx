@@ -82,6 +82,7 @@ function computeWindowHeight(
 export function App() {
   const [mode, setMode] = useState<ActiveMode>("search");
   const [activePlugin, setActivePlugin] = useState<PluginSession | null>(null);
+  const [mountedPlugins, setMountedPlugins] = useState<PluginSession[]>([]);
   const [config, setConfig] = useState<LukitConfig>(DEFAULT_CONFIG);
   const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">("dark");
 
@@ -414,7 +415,12 @@ export function App() {
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.openView === "plugin" && resp.pluginSession) {
-          setActivePlugin(resp.pluginSession);
+          const nextSession = resp.pluginSession;
+          setActivePlugin(nextSession);
+          setMountedPlugins((prev) => {
+            const filtered = prev.filter((p) => p.pluginId !== nextSession.pluginId);
+            return [nextSession, ...filtered].slice(0, 3);
+          });
           setMode("plugin");
           setQuery("");
           setPluginInput(carryInput);
@@ -565,17 +571,7 @@ export function App() {
           />
         </Suspense>
       ) : mode === "plugin" && activePlugin ? (
-        <>
-          <PluginHostView
-            session={activePlugin}
-            pluginInput={pluginInput}
-            resolvedTheme={resolvedTheme}
-            material={config.material || "mica"}
-            onBack={exitPluginMode}
-            onNotify={flashStatus}
-          />
-          {statusMessage && <div className="status-strip">{statusMessage}</div>}
-        </>
+        <>{statusMessage && <div className="status-strip">{statusMessage}</div>}</>
       ) : (
         <>
           {(hasQuery || recentItems.length > 0) && (
@@ -590,6 +586,32 @@ export function App() {
           {statusMessage && <div className="status-strip">{statusMessage}</div>}
         </>
       )}
+      {/* LRU 内嵌插件保活池（最多保留 3 个高频插件实例，切回 0ms 瞬开并保留草稿状态） */}
+      {mountedPlugins.map((session) => {
+        const isCurrent =
+          mode === "plugin" && activePlugin?.pluginId === session.pluginId;
+        return (
+          <div
+            key={session.pluginId}
+            style={{
+              display: isCurrent ? "flex" : "none",
+              flex: 1,
+              minHeight: 0,
+              flexDirection: "column",
+            }}
+          >
+            <PluginHostView
+              session={session}
+              pluginInput={isCurrent ? pluginInput : ""}
+              resolvedTheme={resolvedTheme}
+              material={config.material || "mica"}
+              active={isCurrent}
+              onBack={exitPluginMode}
+              onNotify={flashStatus}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 }
