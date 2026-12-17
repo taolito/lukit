@@ -39,6 +39,14 @@ fn default_sync_protocol() -> String {
     "webdav".to_string()
 }
 
+fn default_git_branch() -> String {
+    "main".to_string()
+}
+
+fn default_s3_region() -> String {
+    "auto".to_string()
+}
+
 fn default_webdav_sync_folder() -> String {
     "lukit".to_string()
 }
@@ -122,6 +130,22 @@ pub struct WebDavConfig {
     pub max_plugin_sync_kb: usize,
     #[serde(default)]
     pub last_sync_at: Option<u64>,
+    #[serde(default)]
+    pub git_repo_url: String,
+    #[serde(default = "default_git_branch")]
+    pub git_branch: String,
+    #[serde(default)]
+    pub git_token: String,
+    #[serde(default)]
+    pub s3_endpoint: String,
+    #[serde(default)]
+    pub s3_bucket: String,
+    #[serde(default = "default_s3_region")]
+    pub s3_region: String,
+    #[serde(default)]
+    pub s3_access_key: String,
+    #[serde(default)]
+    pub s3_secret_key: String,
 }
 
 impl Default for WebDavConfig {
@@ -137,6 +161,14 @@ impl Default for WebDavConfig {
             encrypt_enabled: false,
             max_plugin_sync_kb: default_max_plugin_sync_kb(),
             last_sync_at: None,
+            git_repo_url: String::new(),
+            git_branch: default_git_branch(),
+            git_token: String::new(),
+            s3_endpoint: String::new(),
+            s3_bucket: String::new(),
+            s3_region: default_s3_region(),
+            s3_access_key: String::new(),
+            s3_secret_key: String::new(),
         }
     }
 }

@@ -18,6 +18,7 @@ import {
   Palette,
   RefreshCw,
   RotateCcw,
+  Save,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -146,10 +147,25 @@ const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[] }> = 
   },
 ];
 
-const PROTOCOL_PLACEHOLDERS: Record<SyncProtocol, string> = {
-  webdav: "https://dav.example.com/dav/",
-  git: "https://github.com/yourname/lukit-sync.git",
-  s3: "s3://your-bucket/lukit-sync/",
+const PROTOCOL_META: Record<
+  SyncProtocol,
+  { name: string; statusText: string; nativeReady: boolean }
+> = {
+  webdav: {
+    name: "WebDAV",
+    statusText: "支持原生加密直连",
+    nativeReady: true,
+  },
+  git: {
+    name: "Git 仓库",
+    statusText: "独立配置托管（直连开发中）",
+    nativeReady: false,
+  },
+  s3: {
+    name: "S3 对象存储",
+    statusText: "独立配置托管（直连开发中）",
+    nativeReady: false,
+  },
 };
 
 function formatKeyEventToHotkey(e: KeyboardEvent): string | null {
@@ -216,17 +232,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [hotkeyFeedback, setHotkeyFeedback] = useState<string | null>(null);
 
-  // 云同步与加密
-  const protocol: SyncProtocol =
+  // 云同步与加密：按协议独立状态，互不干扰
+  const activeProtocol: SyncProtocol =
     config.webdav?.protocol === "git" || config.webdav?.protocol === "s3"
       ? config.webdav.protocol
       : "webdav";
+
+  // WebDAV 字段
   const [davUrl, setDavUrl] = useState(config.webdav?.url ?? "");
   const [davUser, setDavUser] = useState(config.webdav?.username ?? "");
   const [davPass, setDavPass] = useState(config.webdav?.password ?? "");
+  const [davFolder, setDavFolder] = useState(
+    config.webdav?.syncFolder || "lukit"
+  );
+
+  // Git 仓库字段
+  const [gitRepoUrl, setGitRepoUrl] = useState(
+    config.webdav?.gitRepoUrl ?? ""
+  );
+  const [gitBranch, setGitBranch] = useState(
+    config.webdav?.gitBranch || "main"
+  );
+  const [gitToken, setGitToken] = useState(config.webdav?.gitToken ?? "");
+
+  // S3 对象存储字段
+  const [s3Endpoint, setS3Endpoint] = useState(
+    config.webdav?.s3Endpoint ?? ""
+  );
+  const [s3Bucket, setS3Bucket] = useState(config.webdav?.s3Bucket ?? "");
+  const [s3Region, setS3Region] = useState(config.webdav?.s3Region || "auto");
+  const [s3AccessKey, setS3AccessKey] = useState(
+    config.webdav?.s3AccessKey ?? ""
+  );
+  const [s3SecretKey, setS3SecretKey] = useState(
+    config.webdav?.s3SecretKey ?? ""
+  );
+
   const [syncBusy, setSyncBusy] = useState<"push" | "pull" | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [showAdvancedSync, setShowAdvancedSync] = useState(false);
+
+  // 关键操作二次确认状态
+  const [confirmPullSync, setConfirmPullSync] = useState(false);
+  const [confirmClearKey, setConfirmClearKey] = useState(false);
 
   const [encStatus, setEncStatus] = useState<SyncEncryptionStatus | null>(null);
   const [masterKeyInput, setMasterKeyInput] = useState("");
@@ -236,6 +284,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setDavUrl(config.webdav?.url ?? "");
     setDavUser(config.webdav?.username ?? "");
     setDavPass(config.webdav?.password ?? "");
+    setDavFolder(config.webdav?.syncFolder || "lukit");
+    setGitRepoUrl(config.webdav?.gitRepoUrl ?? "");
+    setGitBranch(config.webdav?.gitBranch || "main");
+    setGitToken(config.webdav?.gitToken ?? "");
+    setS3Endpoint(config.webdav?.s3Endpoint ?? "");
+    setS3Bucket(config.webdav?.s3Bucket ?? "");
+    setS3Region(config.webdav?.s3Region || "auto");
+    setS3AccessKey(config.webdav?.s3AccessKey ?? "");
+    setS3SecretKey(config.webdav?.s3SecretKey ?? "");
   }, [config.webdav]);
 
   useEffect(() => {
@@ -305,6 +362,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       webdav: {
         ...config.webdav,
         password: config.webdav?.password ? "••••••••" : "",
+        gitToken: config.webdav?.gitToken ? "••••••••" : "",
+        s3SecretKey: config.webdav?.s3SecretKey ? "••••••••" : "",
       },
     };
     return JSON.stringify(redacted, null, 2);
@@ -317,6 +376,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       .map((s) => s.trim())
       .filter(Boolean);
   }, [config.shortcut]);
+
+  const buildMergedWebDav = (overrides?: Partial<LukitConfig["webdav"]>) => ({
+    ...config.webdav,
+    protocol: activeProtocol,
+    url: davUrl.trim(),
+    username: davUser.trim(),
+    password: davPass,
+    syncFolder: davFolder.trim().replace(/^\/+|\/+$/g, "") || "lukit",
+    remotePath: config.webdav?.remotePath || "lukit-sync.json",
+    gitRepoUrl: gitRepoUrl.trim(),
+    gitBranch: gitBranch.trim() || "main",
+    gitToken: gitToken.trim(),
+    s3Endpoint: s3Endpoint.trim(),
+    s3Bucket: s3Bucket.trim(),
+    s3Region: s3Region.trim() || "auto",
+    s3AccessKey: s3AccessKey.trim(),
+    s3SecretKey: s3SecretKey.trim(),
+    ...overrides,
+  });
 
   const handleThemeChange = (theme: ThemeMode) => {
     onUpdateConfig({ ...config, theme });
@@ -362,58 +440,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleToggleSyncEnabled = (enabled: boolean) => {
+    setConfirmPullSync(false);
     onUpdateConfig({
       ...config,
-      webdav: {
-        ...config.webdav,
-        protocol,
-        url: davUrl.trim(),
-        username: davUser.trim(),
-        password: davPass,
+      webdav: buildMergedWebDav({
         enabled,
         encryptEnabled: enabled ? true : config.webdav.encryptEnabled,
-      },
+      }),
     });
   };
 
   const handleProtocolChange = (nextProtocol: SyncProtocol) => {
     setSyncNotice(null);
+    setConfirmPullSync(false);
     onUpdateConfig({
       ...config,
-      webdav: {
-        ...config.webdav,
-        protocol: nextProtocol,
-        url: davUrl.trim(),
-        username: davUser.trim(),
-        password: davPass,
-      },
+      webdav: buildMergedWebDav({ protocol: nextProtocol }),
     });
   };
 
-  const handleSyncNow = async () => {
-    const trimmedUrl = davUrl.trim();
-    const nextWebdav = {
-      ...config.webdav,
-      enabled: true,
-      protocol,
-      url: trimmedUrl,
-      username: davUser.trim(),
-      password: davPass,
-      syncFolder: config.webdav?.syncFolder || "lukit",
-      remotePath: config.webdav?.remotePath || "lukit-sync.json",
-    };
-
+  const handleSyncOrSave = async () => {
+    const nextWebdav = buildMergedWebDav({ enabled: true });
     await onUpdateConfig({ ...config, webdav: nextWebdav });
 
-    if (protocol !== "webdav") {
+    if (activeProtocol === "git") {
       setSyncNotice(
-        `已保存 ${protocol === "git" ? "Git 仓库" : "S3 对象存储"} 同步配置，当前版本原生直连仅支持 WebDAV 协议。`
+        nextWebdav.gitRepoUrl
+          ? `已保存 Git 仓库配置（${nextWebdav.gitBranch} 分支）；当前版本原生直连仅支持 WebDAV。`
+          : "请先填写 Git 仓库地址"
       );
       return;
     }
 
-    if (!trimmedUrl) {
-      setSyncNotice("请先输入有效的 WebDAV 远端地址");
+    if (activeProtocol === "s3") {
+      setSyncNotice(
+        nextWebdav.s3Endpoint && nextWebdav.s3Bucket
+          ? `已保存 S3 对象存储配置（Bucket: ${nextWebdav.s3Bucket}）；当前版本原生直连仅支持 WebDAV。`
+          : "请先填写 S3 Endpoint 与 Bucket 名称"
+      );
+      return;
+    }
+
+    if (!nextWebdav.url) {
+      setSyncNotice("请先输入有效的 WebDAV 服务器地址");
       return;
     }
 
@@ -424,7 +493,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const refreshed = await invoke<LukitConfig>("get_config");
       onApplyRemoteConfig(refreshed);
       setSyncNotice(
-        `同步成功：已上传配置与 ${report.pluginCount} 个插件数据（${(report.totalBytes / 1024).toFixed(1)} KB）`
+        `WebDAV 同步成功：已上传配置与 ${report.pluginCount} 个插件数据（${(report.totalBytes / 1024).toFixed(1)} KB）`
       );
     } catch (err) {
       setSyncNotice(String(err));
@@ -433,9 +502,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handlePullSync = async () => {
-    if (protocol !== "webdav" || !davUrl.trim()) {
-      setSyncNotice("拉取恢复需要已配置的 WebDAV 远端地址");
+  const handleConfirmPullSync = async () => {
+    setConfirmPullSync(false);
+    if (activeProtocol !== "webdav" || !davUrl.trim()) {
+      setSyncNotice("拉取恢复需要已配置的 WebDAV 服务器地址");
       return;
     }
     setSyncBusy("pull");
@@ -443,19 +513,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       await onUpdateConfig({
         ...config,
-        webdav: {
-          ...config.webdav,
-          enabled: true,
-          protocol,
-          url: davUrl.trim(),
-          username: davUser.trim(),
-          password: davPass,
-        },
+        webdav: buildMergedWebDav({ enabled: true }),
       });
       const resp = await invoke<PullSyncResponse>("webdav_sync_pull");
       onApplyRemoteConfig(resp.config);
       setSyncNotice(
-        `拉取成功：已恢复软件配置及 ${resp.report.pluginCount} 个插件同步数据`
+        `拉取成功：已覆盖恢复软件配置及 ${resp.report.pluginCount} 个插件同步数据`
       );
     } catch (err) {
       setSyncNotice(String(err));
@@ -465,6 +528,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleSaveMasterKey = async () => {
+    if (!masterKeyInput.trim() && encStatus?.configured) {
+      setConfirmClearKey(true);
+      return;
+    }
     setCryptoNotice(null);
     try {
       const configured = await invoke<boolean>("set_sync_encryption_key", {
@@ -476,8 +543,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       );
       setEncStatus(status);
       setCryptoNotice(
-        configured ? "端到端加密主密钥已更新（仅存本机）" : "已清除本机加密主密钥"
+        configured ? "端到端加密主密钥已更新（仅存本机）" : "未设置主密钥"
       );
+    } catch (err) {
+      setCryptoNotice(String(err));
+    }
+  };
+
+  const handleConfirmClearKey = async () => {
+    setConfirmClearKey(false);
+    setCryptoNotice(null);
+    try {
+      await invoke<boolean>("set_sync_encryption_key", { passphrase: "" });
+      const status = await invoke<SyncEncryptionStatus>(
+        "get_sync_encryption_status"
+      );
+      setEncStatus(status);
+      setCryptoNotice("已清除本机加密主密钥");
     } catch (err) {
       setCryptoNotice(String(err));
     }
@@ -514,6 +596,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const syncEnabled = Boolean(config.webdav?.enabled);
+  const activeMeta = PROTOCOL_META[activeProtocol];
 
   return (
     <div className="win-settings-layout">
@@ -721,7 +804,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="win-pane-header-text">
                 <h2 className="win-pane-title">云同步与加密</h2>
                 <p className="win-pane-subtitle">
-                  跨设备加密同步本地配置与插件清单，主密钥仅保留在本机
+                  跨设备加密同步本地配置与插件清单，各协议配置独立保存、互不覆盖
                 </p>
               </div>
               <span className="win-security-badge">
@@ -733,7 +816,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <SettingsCard
               icon={<Cloud size={16} />}
               title="启用端到端加密同步"
-              description={formatTimestamp(config.webdav?.lastSyncAt ?? null)}
+              description={`当前生效协议：${activeMeta.name} · ${formatTimestamp(config.webdav?.lastSyncAt ?? null)}`}
               action={
                 <WinToggleSwitch
                   checked={syncEnabled}
@@ -748,9 +831,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               aria-disabled={!syncEnabled}
             >
               <div className="win-sync-row">
-                <span className="win-sync-label">同步后端协议</span>
+                <div className="win-sync-protocol-info">
+                  <span className="win-sync-label">同步后端协议</span>
+                  <span
+                    className={`win-protocol-pill ${activeMeta.nativeReady ? "is-ready" : "is-staged"}`}
+                  >
+                    <span className="win-protocol-dot" />
+                    <span>
+                      当前：{activeMeta.name}（{activeMeta.statusText}）
+                    </span>
+                  </span>
+                </div>
                 <SegmentedControl<SyncProtocol>
-                  value={protocol}
+                  value={activeProtocol}
                   onChange={handleProtocolChange}
                   options={[
                     { value: "webdav", label: "WebDAV" },
@@ -760,25 +853,111 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
               </div>
 
-              <div className="win-sync-url-row">
-                <input
-                  type="text"
-                  className="win-mono-input"
-                  value={davUrl}
-                  onChange={(e) => setDavUrl(e.target.value)}
-                  placeholder={PROTOCOL_PLACEHOLDERS[protocol]}
-                  spellCheck={false}
-                />
-                <button
-                  type="button"
-                  className="win-btn-primary"
-                  disabled={syncBusy !== null}
-                  onClick={handleSyncNow}
-                >
-                  <CloudUpload size={13} />
-                  <span>{syncBusy === "push" ? "同步中..." : "立即同步"}</span>
-                </button>
-              </div>
+              {/* 按协议彻底隔离的专属表单区 */}
+              {activeProtocol === "webdav" && (
+                <>
+                  <div className="win-sync-field-label">WebDAV 服务器地址</div>
+                  <div className="win-sync-url-row">
+                    <input
+                      type="text"
+                      className="win-mono-input"
+                      value={davUrl}
+                      onChange={(e) => setDavUrl(e.target.value)}
+                      placeholder="https://dav.jianguoyun.com/dav/"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="win-btn-primary"
+                      disabled={syncBusy !== null}
+                      onClick={handleSyncOrSave}
+                    >
+                      <CloudUpload size={13} />
+                      <span>
+                        {syncBusy === "push" ? "同步中..." : "立即同步"}
+                      </span>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {activeProtocol === "git" && (
+                <>
+                  <div className="win-sync-field-label">
+                    Git 远端仓库地址与分支
+                  </div>
+                  <div className="win-sync-url-row">
+                    <input
+                      type="text"
+                      className="win-mono-input"
+                      value={gitRepoUrl}
+                      onChange={(e) => setGitRepoUrl(e.target.value)}
+                      placeholder="https://github.com/yourname/lukit-sync.git"
+                      spellCheck={false}
+                    />
+                    <input
+                      type="text"
+                      className="win-mono-input win-branch-input"
+                      value={gitBranch}
+                      onChange={(e) => setGitBranch(e.target.value)}
+                      placeholder="main"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="win-btn-primary"
+                      onClick={handleSyncOrSave}
+                    >
+                      <Save size={13} />
+                      <span>保存配置</span>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {activeProtocol === "s3" && (
+                <>
+                  <div className="win-sync-field-label">
+                    S3 Endpoint、Bucket 与 Region
+                  </div>
+                  <div className="win-sync-url-row">
+                    <input
+                      type="text"
+                      className="win-mono-input"
+                      value={s3Endpoint}
+                      onChange={(e) => setS3Endpoint(e.target.value)}
+                      placeholder="https://<account>.r2.cloudflarestorage.com"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="win-btn-primary"
+                      onClick={handleSyncOrSave}
+                    >
+                      <Save size={13} />
+                      <span>保存配置</span>
+                    </button>
+                  </div>
+                  <div className="win-sync-two-col">
+                    <input
+                      type="text"
+                      className="win-mono-input"
+                      value={s3Bucket}
+                      onChange={(e) => setS3Bucket(e.target.value)}
+                      placeholder="Bucket 名称（如 lukit-backup）"
+                      spellCheck={false}
+                    />
+                    <input
+                      type="text"
+                      className="win-mono-input"
+                      value={s3Region}
+                      onChange={(e) => setS3Region(e.target.value)}
+                      placeholder="Region（默认 auto）"
+                      spellCheck={false}
+                    />
+                  </div>
+                </>
+              )}
 
               <div className="win-sync-footer">
                 <div className="win-sync-scope">
@@ -792,38 +971,103 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   className="win-link-btn"
                   onClick={() => setShowAdvancedSync((v) => !v)}
                 >
-                  {showAdvancedSync ? "收起凭据与密钥" : "凭据 / 拉取 / 主密钥"}
+                  {showAdvancedSync
+                    ? "收起凭据与密钥"
+                    : activeProtocol === "webdav"
+                      ? "账号密码 / 拉取 / 主密钥"
+                      : "访问令牌 / 本机主密钥"}
                 </button>
               </div>
 
               {showAdvancedSync && (
                 <div className="win-sync-advanced">
-                  <div className="win-sync-cred-grid">
-                    <input
-                      type="text"
-                      className="win-mono-input"
-                      value={davUser}
-                      onChange={(e) => setDavUser(e.target.value)}
-                      placeholder="账号 / Access Key"
-                      spellCheck={false}
-                    />
-                    <input
-                      type="password"
-                      className="win-mono-input"
-                      value={davPass}
-                      onChange={(e) => setDavPass(e.target.value)}
-                      placeholder="应用密码 / Secret Key"
-                    />
-                    <button
-                      type="button"
-                      className="win-btn-secondary"
-                      disabled={syncBusy !== null}
-                      onClick={handlePullSync}
-                    >
-                      <CloudDownload size={13} />
-                      <span>{syncBusy === "pull" ? "拉取中..." : "拉取恢复"}</span>
-                    </button>
-                  </div>
+                  {activeProtocol === "webdav" && (
+                    <div className="win-sync-cred-grid">
+                      <input
+                        type="text"
+                        className="win-mono-input"
+                        value={davUser}
+                        onChange={(e) => setDavUser(e.target.value)}
+                        placeholder="WebDAV 账号"
+                        spellCheck={false}
+                      />
+                      <input
+                        type="password"
+                        className="win-mono-input"
+                        value={davPass}
+                        onChange={(e) => setDavPass(e.target.value)}
+                        placeholder="WebDAV 应用密码"
+                      />
+                      {confirmPullSync ? (
+                        <div className="win-confirm-inline">
+                          <button
+                            type="button"
+                            className="win-btn-warn"
+                            disabled={syncBusy !== null}
+                            onClick={handleConfirmPullSync}
+                          >
+                            {syncBusy === "pull" ? "恢复中..." : "确认覆盖本地"}
+                          </button>
+                          <button
+                            type="button"
+                            className="win-btn-secondary"
+                            onClick={() => setConfirmPullSync(false)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="win-btn-secondary"
+                          disabled={syncBusy !== null}
+                          onClick={() => setConfirmPullSync(true)}
+                        >
+                          <CloudDownload size={13} />
+                          <span>拉取恢复</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {activeProtocol === "git" && (
+                    <div className="win-sync-key-row">
+                      <input
+                        type="password"
+                        className="win-mono-input"
+                        value={gitToken}
+                        onChange={(e) => setGitToken(e.target.value)}
+                        placeholder="Git Personal Access Token（PAT）"
+                      />
+                      <button
+                        type="button"
+                        className="win-btn-secondary"
+                        onClick={handleSyncOrSave}
+                      >
+                        保存 Token
+                      </button>
+                    </div>
+                  )}
+
+                  {activeProtocol === "s3" && (
+                    <div className="win-sync-two-col">
+                      <input
+                        type="text"
+                        className="win-mono-input"
+                        value={s3AccessKey}
+                        onChange={(e) => setS3AccessKey(e.target.value)}
+                        placeholder="S3 Access Key ID"
+                        spellCheck={false}
+                      />
+                      <input
+                        type="password"
+                        className="win-mono-input"
+                        value={s3SecretKey}
+                        onChange={(e) => setS3SecretKey(e.target.value)}
+                        placeholder="S3 Secret Access Key"
+                      />
+                    </div>
+                  )}
 
                   <div className="win-sync-key-row">
                     <Lock size={13} className="win-muted-icon" />
@@ -831,20 +1075,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       type="password"
                       className="win-mono-input"
                       value={masterKeyInput}
-                      onChange={(e) => setMasterKeyInput(e.target.value)}
+                      onChange={(e) => {
+                        setMasterKeyInput(e.target.value);
+                        setConfirmClearKey(false);
+                      }}
                       placeholder={
                         encStatus?.configured
-                          ? "已配置本机主密钥（输入新密码可更新）"
+                          ? "已配置本机主密钥（留空点击可清除，输入新密码可更新）"
                           : "设置端到端加密主密钥（仅存本机）"
                       }
                     />
-                    <button
-                      type="button"
-                      className="win-btn-secondary"
-                      onClick={handleSaveMasterKey}
-                    >
-                      保存密钥
-                    </button>
+                    {confirmClearKey ? (
+                      <div className="win-confirm-inline">
+                        <button
+                          type="button"
+                          className="win-btn-warn"
+                          onClick={handleConfirmClearKey}
+                        >
+                          确认清除
+                        </button>
+                        <button
+                          type="button"
+                          className="win-btn-secondary"
+                          onClick={() => setConfirmClearKey(false)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="win-btn-secondary"
+                        onClick={handleSaveMasterKey}
+                      >
+                        {!masterKeyInput.trim() && encStatus?.configured
+                          ? "清除密钥"
+                          : "保存密钥"}
+                      </button>
+                    )}
                   </div>
                   {cryptoNotice && (
                     <div className="win-inline-notice">{cryptoNotice}</div>

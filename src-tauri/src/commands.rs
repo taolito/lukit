@@ -886,3 +886,95 @@ pub fn open_data_dir(state: State<'_, AppState>) -> LukitResult<()> {
     }
     Ok(())
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalImportResult {
+    pub canceled: bool,
+    pub upgraded: bool,
+    pub plugin: Option<InstalledPluginSummary>,
+}
+
+#[tauri::command]
+pub async fn import_local_plugin_package(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<LocalImportResult> {
+    let picked = tauri::async_runtime::spawn_blocking(|| {
+        let filters = vec![crate::plugin::gateway::FileDialogFilter {
+            name: "Lukit 插件包 (*.zip)".to_string(),
+            extensions: vec!["zip".to_string()],
+        }];
+        crate::plugin::gateway::pick_open_file(Some("选择 Lukit 本地插件包 (.zip)"), &filters)
+    })
+    .await
+    .map_err(|e| LukitError::InvalidPluginAction(format!("打开文件选择器失败：{e}")))??;
+
+    let Some(zip_path) = picked else {
+        return Ok(LocalImportResult {
+            canceled: true,
+            upgraded: false,
+            plugin: None,
+        });
+    };
+
+    let meta = std::fs::metadata(&zip_path)?;
+    if meta.len() > 50 * 1024 * 1024 {
+        return Err(LukitError::InvalidPluginPackage(
+            "本地插件包体积超出 50 MB 上限".to_string(),
+        ));
+    }
+
+    let bytes = std::fs::read(&zip_path)?;
+    let paths = state.paths.clone();
+    let (manifest, upgraded) =
+        crate::store::install_local_plugin_from_zip_bytes(&paths, &bytes)?;
+
+    let mut enabled = load_enabled_plugins(&paths)?;
+    if !enabled.iter().any(|id| id == &manifest.id) {
+        enabled.push(manifest.id.clone());
+        save_enabled_plugins(&paths, &enabled)?;
+    }
+
+    hot_reload_plugins(&app, &state)?;
+
+    let mut cmds = Vec::new();
+    let mut regex_cmds = Vec::new();
+    for feat in &manifest.features {
+        for c in &feat.cmds {
+            if !cmds.contains(c) {
+                cmds.push(c.clone());
+            }
+        }
+        for r in &feat.regex_cmds {
+            if !regex_cmds.contains(r) {
+                regex_cmds.push(r.clone());
+            }
+        }
+    }
+    let default_feature_code = manifest
+        .features
+        .first()
+        .map(|f| f.code.clone())
+        .unwrap_or_else(|| "default".to_string());
+
+    Ok(LocalImportResult {
+        canceled: false,
+        upgraded,
+        plugin: Some(InstalledPluginSummary {
+            id: manifest.id,
+            name: manifest.name,
+            version: manifest.version,
+            description: manifest.description,
+            author: manifest.author,
+            permissions: manifest.permissions,
+            enabled: true,
+            feature_count: manifest.features.len().max(1),
+            cmds,
+            regex_cmds,
+            default_feature_code,
+            settings_schema: manifest.settings_schema,
+            has_sidecar: manifest.sidecar.is_some(),
+        }),
+    })
+}

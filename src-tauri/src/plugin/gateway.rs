@@ -543,9 +543,9 @@ fn reveal_in_explorer(path: &Path) -> LukitResult<()> {
 }
 
 #[derive(Debug, Default)]
-struct FileDialogFilter {
-    name: String,
-    extensions: Vec<String>,
+pub(crate) struct FileDialogFilter {
+    pub(crate) name: String,
+    pub(crate) extensions: Vec<String>,
 }
 
 fn parse_filters(payload: &Value) -> Vec<FileDialogFilter> {
@@ -600,7 +600,7 @@ fn build_win_filter(filters: &[FileDialogFilter]) -> Vec<u16> {
 }
 
 #[cfg(target_os = "windows")]
-fn pick_open_file(title: Option<&str>, filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
+pub(crate) fn pick_open_file(title: Option<&str>, filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
@@ -676,7 +676,7 @@ fn pick_save_file(
 }
 
 #[cfg(target_os = "macos")]
-fn pick_open_file(title: Option<&str>, _filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
+pub(crate) fn pick_open_file(title: Option<&str>, _filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
     let prompt = title.unwrap_or("选择文件").replace('"', "\\\"");
     let script = format!(r#"POSIX path of (choose file with prompt "{prompt}")"#);
     let out = Command::new("osascript").args(["-e", &script]).output()?;
@@ -707,7 +707,7 @@ fn pick_save_file(
 }
 
 #[cfg(target_os = "linux")]
-fn pick_open_file(title: Option<&str>, filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
+pub(crate) fn pick_open_file(title: Option<&str>, filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
     let mut cmd = Command::new("zenity");
     cmd.arg("--file-selection");
     if let Some(t) = title {

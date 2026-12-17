@@ -7,6 +7,7 @@ import {
   Compass,
   Download,
   ExternalLink,
+  FolderUp,
   Globe,
   Package,
   Palette,
@@ -52,6 +53,12 @@ interface UnifiedPluginModel {
   settingsSchema: PluginSettingField[];
   hasSidecar: boolean;
   remoteEntry: StorePluginView | null;
+}
+
+interface LocalImportResult {
+  canceled: boolean;
+  upgraded: boolean;
+  plugin: InstalledPluginSummary | null;
 }
 
 interface PluginStoreViewProps {
@@ -246,6 +253,14 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(
     null
   );
+  const [confirmDisableId, setConfirmDisableId] = useState<string | null>(null);
+  const [confirmDisableSourceId, setConfirmDisableSourceId] = useState<
+    string | null
+  >(null);
+  const [confirmRemoveSourceId, setConfirmRemoveSourceId] = useState<
+    string | null
+  >(null);
+  const [importingLocal, setImportingLocal] = useState(false);
 
   const [catalog, setCatalog] = useState<StoreCatalogResponse>({
     plugins: [],
@@ -493,6 +508,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     setActiveNav(nav);
     setSelectedPluginId(null);
     setConfirmUninstallId(null);
+    setConfirmDisableId(null);
+    setConfirmDisableSourceId(null);
+    setConfirmRemoveSourceId(null);
   };
 
   const handleInstall = async (
@@ -530,6 +548,32 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     }
   };
 
+  const handleImportLocalPackage = async () => {
+    if (importingLocal) return;
+    setImportingLocal(true);
+    try {
+      const res = await invoke<LocalImportResult>("import_local_plugin_package");
+      if (res.canceled || !res.plugin) {
+        return;
+      }
+      await loadAll();
+      setActiveNav("installed");
+      setSelectedPluginId(res.plugin.id);
+      setConfirmUninstallId(null);
+      setConfirmDisableId(null);
+      setNotice(
+        res.upgraded
+          ? `已覆盖升级本地插件「${res.plugin.name}」v${res.plugin.version}（已保留本地数据）`
+          : `已导入并启用本地插件「${res.plugin.name}」v${res.plugin.version}`
+      );
+    } catch (err) {
+      setNotice(`导入本地插件包失败：${String(err)}`);
+    } finally {
+      setImportingLocal(false);
+    }
+  };
+
+
   const handleToggleEnabled = async (plugin: UnifiedPluginModel) => {
     if (togglingId === plugin.id) return;
     setTogglingId(plugin.id);
@@ -540,6 +584,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         { pluginId: plugin.id, enabled: nextEnabled }
       );
       setInstalled(updated);
+      setConfirmDisableId(null);
       setNotice(nextEnabled ? `已启用 ${plugin.name}` : `已禁用 ${plugin.name}`);
     } catch (err) {
       setNotice(`切换状态失败：${String(err)}`);
@@ -595,6 +640,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         enabled,
       });
       setSources(updated);
+      setConfirmDisableSourceId(null);
       await loadAll();
     } catch (err) {
       setNotice(`更新源失败：${String(err)}`);
@@ -605,6 +651,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     try {
       const updated = await invoke<StoreSource[]>("remove_store", { id });
       setSources(updated);
+      setConfirmRemoveSourceId(null);
       setNotice("已移除自定义商店源");
       await loadAll();
     } catch (err) {
@@ -684,6 +731,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                 onClick={() => {
                   setSelectedPluginId(null);
                   setConfirmUninstallId(null);
+                  setConfirmDisableId(null);
                 }}
               >
                 <ArrowLeft size={13} />
@@ -756,16 +804,46 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                       <ExternalLink size={13} />
                       <span>打开</span>
                     </button>
-                    <button
-                      type="button"
-                      className="fluent-btn"
-                      disabled={togglingId === selectedPlugin.id}
-                      onClick={() => handleToggleEnabled(selectedPlugin)}
-                    >
-                      <span>
-                        {selectedPlugin.enabled ? "已启用" : "已禁用"}
-                      </span>
-                    </button>
+                    {selectedPlugin.enabled &&
+                    confirmDisableId === selectedPlugin.id ? (
+                      <div className="uninstall-confirm-group">
+                        <button
+                          type="button"
+                          className="fluent-btn warn-solid"
+                          disabled={togglingId === selectedPlugin.id}
+                          onClick={() => handleToggleEnabled(selectedPlugin)}
+                        >
+                          {togglingId === selectedPlugin.id
+                            ? "禁用中..."
+                            : "确认禁用"}
+                        </button>
+                        <button
+                          type="button"
+                          className="fluent-btn"
+                          onClick={() => setConfirmDisableId(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="fluent-btn"
+                        disabled={togglingId === selectedPlugin.id}
+                        onClick={() => {
+                          if (selectedPlugin.enabled) {
+                            setConfirmUninstallId(null);
+                            setConfirmDisableId(selectedPlugin.id);
+                          } else {
+                            handleToggleEnabled(selectedPlugin);
+                          }
+                        }}
+                      >
+                        <span>
+                          {selectedPlugin.enabled ? "禁用" : "启用插件"}
+                        </span>
+                      </button>
+                    )}
 
                     {confirmUninstallId === selectedPlugin.id ? (
                       <div className="uninstall-confirm-group">
@@ -791,7 +869,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                       <button
                         type="button"
                         className="text-danger-btn"
-                        onClick={() => setConfirmUninstallId(selectedPlugin.id)}
+                        onClick={() => { setConfirmDisableId(null); setConfirmUninstallId(selectedPlugin.id); }}
                       >
                         卸载
                       </button>
@@ -1035,23 +1113,70 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                       <div className="mono-url">{s.url}</div>
                     </div>
                     <div className="store-actions">
-                      <button
-                        type="button"
-                        className={`fluent-btn ${s.enabled ? "primary" : ""}`}
-                        onClick={() => handleToggleSource(s.id, !s.enabled)}
-                      >
-                        {s.enabled ? "已启用" : "已停用"}
-                      </button>
-                      {!isDefault && (
+                      {s.enabled && confirmDisableSourceId === s.id ? (
+                        <div className="uninstall-confirm-group">
+                          <button
+                            type="button"
+                            className="fluent-btn warn-solid"
+                            onClick={() => handleToggleSource(s.id, false)}
+                          >
+                            确认停用
+                          </button>
+                          <button
+                            type="button"
+                            className="fluent-btn"
+                            onClick={() => setConfirmDisableSourceId(null)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
-                          className="fluent-btn danger"
-                          title="移除该自定义源"
-                          onClick={() => handleRemoveSource(s.id)}
+                          className={`fluent-btn ${s.enabled ? "primary" : ""}`}
+                          onClick={() => {
+                            if (s.enabled) {
+                              setConfirmRemoveSourceId(null);
+                              setConfirmDisableSourceId(s.id);
+                            } else {
+                              handleToggleSource(s.id, true);
+                            }
+                          }}
                         >
-                          <Trash2 size={13} />
+                          {s.enabled ? "已启用" : "已停用"}
                         </button>
                       )}
+                      {!isDefault &&
+                        (confirmRemoveSourceId === s.id ? (
+                          <div className="uninstall-confirm-group">
+                            <button
+                              type="button"
+                              className="fluent-btn danger-solid"
+                              onClick={() => handleRemoveSource(s.id)}
+                            >
+                              确认移除
+                            </button>
+                            <button
+                              type="button"
+                              className="fluent-btn"
+                              onClick={() => setConfirmRemoveSourceId(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="fluent-btn danger"
+                            title="移除该自定义源"
+                            onClick={() => {
+                              setConfirmDisableSourceId(null);
+                              setConfirmRemoveSourceId(s.id);
+                            }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        ))}
                     </div>
                   </div>
                 );
@@ -1096,16 +1221,28 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                   ? "已安装插件"
                   : getCategoryLabel(activeNav)}
               </div>
-              <button
-                type="button"
-                className="fluent-btn"
-                onClick={loadAll}
-                disabled={loading}
-                title="重新拉取远程商店清单"
-              >
-                <RefreshCw size={12} className={loading ? "spin" : ""} />
-                <span>刷新</span>
-              </button>
+              <div className="store-header-actions">
+                <button
+                  type="button"
+                  className="fluent-btn"
+                  onClick={handleImportLocalPackage}
+                  disabled={importingLocal}
+                  title="从本地选择 .zip 插件包直接导入安装"
+                >
+                  <FolderUp size={12} />
+                  <span>{importingLocal ? "导入中..." : "导入本地包"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="fluent-btn"
+                  onClick={loadAll}
+                  disabled={loading}
+                  title="重新拉取远程商店清单"
+                >
+                  <RefreshCw size={12} className={loading ? "spin" : ""} />
+                  <span>刷新</span>
+                </button>
+              </div>
             </div>
 
             {catalog.errors.length > 0 && activeNav !== "installed" && (

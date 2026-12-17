@@ -196,11 +196,32 @@ pub fn install_plugin_from_zip_bytes(
     zip_bytes: &[u8],
 ) -> LukitResult<PluginManifest> {
     validate_plugin_id(expected_plugin_id)?;
+    let (manifest, _) = install_plugin_from_zip_bytes_inner(paths, Some(expected_plugin_id), zip_bytes)?;
+    Ok(manifest)
+}
+
+/// 导入本地插件包（.zip）：自动读取包内 manifest.json，支持安全解压与覆盖升级保留用户数据
+pub fn install_local_plugin_from_zip_bytes(
+    paths: &LukitPaths,
+    zip_bytes: &[u8],
+) -> LukitResult<(PluginManifest, bool)> {
+    install_plugin_from_zip_bytes_inner(paths, None, zip_bytes)
+}
+
+fn install_plugin_from_zip_bytes_inner(
+    paths: &LukitPaths,
+    expected_plugin_id: Option<&str>,
+    zip_bytes: &[u8],
+) -> LukitResult<(PluginManifest, bool)> {
+    if let Some(id) = expected_plugin_id {
+        validate_plugin_id(id)?;
+    }
     paths.ensure_dirs()?;
 
+    let staging_tag = expected_plugin_id.unwrap_or("local-import");
     let staging_dir = paths.plugins_dir.join(format!(
         ".staging-{}-{}",
-        expected_plugin_id,
+        staging_tag,
         std::process::id()
     ));
     if staging_dir.exists() {
@@ -208,7 +229,7 @@ pub fn install_plugin_from_zip_bytes(
     }
     fs::create_dir_all(&staging_dir)?;
 
-    let extract_result = (|| -> LukitResult<PluginManifest> {
+    let extract_result = (|| -> LukitResult<(PluginManifest, bool)> {
         let cursor = Cursor::new(zip_bytes);
         let mut archive = ZipArchive::new(cursor)?;
 
@@ -260,17 +281,20 @@ pub fn install_plugin_from_zip_bytes(
         let manifest: PluginManifest = serde_json::from_str(&manifest_raw)?;
         validate_plugin_id(&manifest.id)?;
 
-        if manifest.id != expected_plugin_id {
-            return Err(LukitError::InvalidPluginPackage(format!(
-                "manifest.id ({}) 与商店声明 ID ({}) 不一致",
-                manifest.id, expected_plugin_id
-            )));
+        if let Some(expected) = expected_plugin_id {
+            if manifest.id != expected {
+                return Err(LukitError::InvalidPluginPackage(format!(
+                    "manifest.id ({}) 与商店声明 ID ({}) 不一致",
+                    manifest.id, expected
+                )));
+            }
         }
 
-        let target_dir = paths.plugin_dir(expected_plugin_id);
+        let plugin_id = manifest.id.as_str();
+        let target_dir = paths.plugin_dir(plugin_id);
         let backup_dir = paths.plugins_dir.join(format!(
             ".backup-{}-{}",
-            expected_plugin_id,
+            plugin_id,
             std::process::id()
         ));
         if backup_dir.exists() {
@@ -304,7 +328,7 @@ pub fn install_plugin_from_zip_bytes(
             let _ = fs::remove_dir_all(&backup_dir);
         }
 
-        Ok(manifest)
+        Ok((manifest, had_existing))
     })();
 
     let _ = fs::remove_dir_all(&staging_dir);
@@ -436,5 +460,47 @@ mod tests {
         assert_eq!(ext.cmds, vec!["json", "format"]);
         assert_eq!(ext.regex_cmds.len(), 1);
         assert!(ext.detail_description.is_some());
+    }
+
+    #[test]
+    fn test_import_local_plugin_zip_and_upgrade_preserves_data() {
+        let tmp = std::env::temp_dir().join(format!("lukit_local_import_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = LukitPaths::from_root(tmp.clone());
+
+        let v1_zip = build_test_zip(&[
+            (
+                "my-local-pkg/manifest.json",
+                r#"{"id":"local-qr","name":"Local QR","version":"1.0.0","entry":"index.html"}"#,
+            ),
+            ("my-local-pkg/index.html", "<h1>v1</h1>"),
+        ]);
+
+        let (m1, upgraded1) =
+            install_local_plugin_from_zip_bytes(&paths, &v1_zip).expect("import v1");
+        assert_eq!(m1.id, "local-qr");
+        assert!(!upgraded1);
+
+        // 模拟写入用户私有数据
+        fs::write(paths.plugin_dir("local-qr").join("data.json"), r#"{"size":320}"#)
+            .expect("write user data");
+
+        let v2_zip = build_test_zip(&[
+            (
+                "manifest.json",
+                r#"{"id":"local-qr","name":"Local QR","version":"1.1.0","entry":"index.html"}"#,
+            ),
+            ("index.html", "<h1>v2</h1>"),
+        ]);
+
+        let (m2, upgraded2) =
+            install_local_plugin_from_zip_bytes(&paths, &v2_zip).expect("import v2");
+        assert_eq!(m2.version, "1.1.0");
+        assert!(upgraded2);
+        let preserved = fs::read_to_string(paths.plugin_dir("local-qr").join("data.json"))
+            .expect("preserved data.json");
+        assert!(preserved.contains("320"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
