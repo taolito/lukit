@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::config::write_json_atomic;
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
-use crate::plugin::gateway::rgba_to_png_base64;
+use crate::plugin::gateway::rgba_to_png_bytes;
 
 const MAX_HISTORY_ITEMS: usize = 200;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
@@ -28,6 +28,8 @@ pub struct ClipboardHistoryItem {
     pub preview: String,
     #[serde(default)]
     pub image_file: Option<String>,
+    #[serde(default)]
+    pub thumb_file: Option<String>,
     #[serde(default)]
     pub width: Option<u32>,
     #[serde(default)]
@@ -108,6 +110,9 @@ impl ClipboardHistoryStore {
                 if let Some(img_file) = removed.image_file {
                     let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(img_file));
                 }
+                if let Some(thumb) = removed.thumb_file {
+                    let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(thumb));
+                }
                 to_remove -= 1;
             }
         }
@@ -149,6 +154,7 @@ impl ClipboardHistoryStore {
             text: Some(text.to_string()),
             preview: build_text_preview(text),
             image_file: None,
+            thumb_file: None,
             width: None,
             height: None,
             size_bytes: text.len(),
@@ -169,6 +175,7 @@ impl ClipboardHistoryStore {
         width: u32,
         height: u32,
         png_bytes: &[u8],
+        rgba_bytes: Option<&[u8]>,
     ) -> LukitResult<Option<ClipboardHistoryItem>> {
         if png_bytes.is_empty() || png_bytes.len() > MAX_IMAGE_BYTES {
             return Ok(None);
@@ -194,6 +201,21 @@ impl ClipboardHistoryStore {
         fs::create_dir_all(&img_dir)?;
         fs::write(img_dir.join(&file_name), png_bytes)?;
 
+        // 直接从内存 RGBA 下采样生成轻量缩略图（最大边 280px），零额外依赖与解码开销
+        let thumb_file = if width > 280 || height > 280 {
+            rgba_bytes
+                .and_then(|rgba| downscale_rgba_thumbnail(width, height, rgba, 280))
+                .and_then(|(tw, th, thumb_rgba)| rgba_to_png_bytes(tw, th, &thumb_rgba).ok())
+                .and_then(|thumb_png| {
+                    let thumb_name = format!("{id}_thumb.png");
+                    fs::write(img_dir.join(&thumb_name), &thumb_png)
+                        .ok()
+                        .map(|_| thumb_name)
+                })
+        } else {
+            None
+        };
+
         let item = ClipboardHistoryItem {
             id,
             kind: "image".to_string(),
@@ -201,6 +223,7 @@ impl ClipboardHistoryStore {
             text: None,
             preview: format!("图片 {width}×{height}"),
             image_file: Some(file_name),
+            thumb_file,
             width: Some(width),
             height: Some(height),
             size_bytes: png_bytes.len(),
@@ -262,16 +285,24 @@ impl ClipboardHistoryStore {
         Ok(guard.iter().find(|i| i.id == id).cloned())
     }
 
-    pub fn get_image_base64(&self, id: &str) -> LukitResult<(u32, u32, String)> {
+    pub fn get_image_bytes(&self, id: &str, prefer_thumb: bool) -> LukitResult<(u32, u32, Vec<u8>)> {
         let item = self
             .get_item(id)?
             .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
-        let file = item
-            .image_file
-            .ok_or_else(|| LukitError::InvalidPluginAction("该剪贴板记录不是图片类型".into()))?;
+        let file = if prefer_thumb {
+            item.thumb_file.or(item.image_file)
+        } else {
+            item.image_file
+        }
+        .ok_or_else(|| LukitError::InvalidPluginAction("该剪贴板记录不是图片类型".into()))?;
         let bytes = fs::read(self.paths.clipboard_history_images_dir().join(file))?;
+        Ok((item.width.unwrap_or(0), item.height.unwrap_or(0), bytes))
+    }
+
+    pub fn get_image_base64(&self, id: &str, prefer_thumb: bool) -> LukitResult<(u32, u32, String)> {
+        let (w, h, bytes) = self.get_image_bytes(id, prefer_thumb)?;
         let b64 = BASE64_STANDARD.encode(&bytes);
-        Ok((item.width.unwrap_or(0), item.height.unwrap_or(0), b64))
+        Ok((w, h, b64))
     }
 
     pub fn set_pinned(&self, id: &str, pinned: bool) -> LukitResult<ClipboardHistoryItem> {
@@ -296,6 +327,9 @@ impl ClipboardHistoryStore {
         if let Some(img_file) = removed.image_file {
             let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(img_file));
         }
+        if let Some(thumb) = removed.thumb_file {
+            let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(thumb));
+        }
         self.persist_locked(&guard)?;
         Ok(true)
     }
@@ -307,8 +341,13 @@ impl ClipboardHistoryStore {
         for item in guard.drain(..) {
             if !include_pinned && item.pinned {
                 kept.push(item);
-            } else if let Some(img_file) = item.image_file {
-                let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(img_file));
+            } else {
+                if let Some(img_file) = item.image_file {
+                    let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(img_file));
+                }
+                if let Some(thumb) = item.thumb_file {
+                    let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(thumb));
+                }
             }
         }
         *guard = kept;
@@ -356,18 +395,17 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
                         let raw_hash = sha256_hex(&img.bytes);
                         if raw_hash != last_img_hash {
                             last_img_hash = raw_hash;
-                            if let Ok(b64) = rgba_to_png_base64(
+                            if let Ok(png_bytes) = rgba_to_png_bytes(
                                 img.width as u32,
                                 img.height as u32,
                                 &img.bytes,
                             ) {
-                                if let Ok(png_bytes) = BASE64_STANDARD.decode(&b64) {
-                                    let _ = store.record_png_image(
-                                        img.width as u32,
-                                        img.height as u32,
-                                        &png_bytes,
-                                    );
-                                }
+                                let _ = store.record_png_image(
+                                    img.width as u32,
+                                    img.height as u32,
+                                    &png_bytes,
+                                    Some(&img.bytes),
+                                );
                             }
                         }
                     }
@@ -376,6 +414,64 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
             }
         })
         .ok();
+}
+
+/// 纯 Rust 盒式平均下采样 RGBA 图像至 max_dim 以内（零外部依赖、零 PNG 二次解码）
+fn downscale_rgba_thumbnail(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if width == 0 || height == 0 || max_dim == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let (tw, th) = if width >= height {
+        let tw = max_dim.min(width);
+        let th = ((height as u64 * tw as u64) / width as u64).max(1) as u32;
+        (tw, th)
+    } else {
+        let th = max_dim.min(height);
+        let tw = ((width as u64 * th as u64) / height as u64).max(1) as u32;
+        (tw, th)
+    };
+    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+    for ty in 0..th {
+        let sy0 = (ty as u64 * height as u64 / th as u64) as u32;
+        let sy1 = (((ty + 1) as u64 * height as u64 / th as u64) as u32).max(sy0 + 1).min(height);
+        for tx in 0..tw {
+            let sx0 = (tx as u64 * width as u64 / tw as u64) as u32;
+            let sx1 = (((tx + 1) as u64 * width as u64 / tw as u64) as u32).max(sx0 + 1).min(width);
+            let mut r = 0u64;
+            let mut g = 0u64;
+            let mut b = 0u64;
+            let mut a = 0u64;
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                let row = (sy as usize) * (width as usize) * 4;
+                for sx in sx0..sx1 {
+                    let idx = row + (sx as usize) * 4;
+                    r += rgba[idx] as u64;
+                    g += rgba[idx + 1] as u64;
+                    b += rgba[idx + 2] as u64;
+                    a += rgba[idx + 3] as u64;
+                    count += 1;
+                }
+            }
+            let dst = ((ty as usize) * (tw as usize) + (tx as usize)) * 4;
+            if count > 0 {
+                out[dst] = (r / count) as u8;
+                out[dst + 1] = (g / count) as u8;
+                out[dst + 2] = (b / count) as u8;
+                out[dst + 3] = (a / count) as u8;
+            }
+        }
+    }
+    Some((tw, th, out))
 }
 
 #[cfg(test)]
@@ -410,6 +506,32 @@ mod tests {
         let (remaining, _) = store.list(10, 0, None).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, b.id);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_clipboard_image_thumbnail_generation() {
+        let tmp = std::env::temp_dir().join(format!("lukit_cb_thumb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = LukitPaths::from_root(tmp.clone());
+        let store = ClipboardHistoryStore::load_or_init(paths.clone());
+
+        let (w, h) = (560u32, 280u32);
+        let rgba = vec![128u8; (w * h * 4) as usize];
+        let png_bytes = rgba_to_png_bytes(w, h, &rgba).unwrap();
+        let item = store
+            .record_png_image(w, h, &png_bytes, Some(&rgba))
+            .unwrap()
+            .unwrap();
+        assert!(item.thumb_file.is_some());
+        let thumb_path = paths
+            .clipboard_history_images_dir()
+            .join(item.thumb_file.as_ref().unwrap());
+        assert!(thumb_path.exists());
+        let (_, _, thumb_bytes) = store.get_image_bytes(&item.id, true).unwrap();
+        let (_, _, full_bytes) = store.get_image_bytes(&item.id, false).unwrap();
+        assert!(thumb_bytes.len() <= full_bytes.len());
 
         let _ = fs::remove_dir_all(&tmp);
     }
