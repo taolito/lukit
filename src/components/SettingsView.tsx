@@ -77,6 +77,13 @@ const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[] }> = 
   {
     section: "appearance",
     keywords: [
+      "常规",
+      "开机",
+      "自启",
+      "自启动",
+      "启动",
+      "autostart",
+      "startup",
       "外观",
       "材质",
       "主题",
@@ -99,12 +106,6 @@ const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[] }> = 
     keywords: [
       "最近",
       "上限",
-      "启动",
-      "开机",
-      "自启",
-      "自启动",
-      "autostart",
-      "startup",
       "检索",
       "拼音",
       "正则",
@@ -672,7 +673,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onClick={() => setSection("appearance")}
           >
             <Palette size={15} />
-            <span>外观与材质</span>
+            <span>常规与外观</span>
           </button>
           <button
             type="button"
@@ -680,7 +681,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onClick={() => setSection("behavior")}
           >
             <SlidersHorizontal size={15} />
-            <span>启动与检索</span>
+            <span>检索与索引</span>
           </button>
         </div>
 
@@ -719,12 +720,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <>
             <header className="win-pane-header">
               <div className="win-pane-header-text">
-                <h2 className="win-pane-title">外观与材质</h2>
+                <h2 className="win-pane-title">常规与外观</h2>
                 <p className="win-pane-subtitle">
-                  自定义色彩主题、窗口柔雾表面材质与失焦隐藏行为，变更实时生效
+                  管理开机自启动、色彩主题、窗口柔雾表面材质与失焦隐藏行为，变更实时生效
                 </p>
               </div>
             </header>
+
+            <SettingsCard
+              icon={<Power size={16} />}
+              title="开机自动启动"
+              description={
+                autostartNotice ||
+                "默认开启，可随时自定义关闭；登录系统时自动在后台静默启动并驻留系统托盘"
+              }
+              action={
+                <WinToggleSwitch
+                  checked={autostartEnabled}
+                  disabled={togglingAutostart}
+                  onChange={handleToggleAutostart}
+                  ariaLabel="开机自动启动"
+                />
+              }
+            />
 
             <div className="win-section-block">
               <div className="win-block-label">色彩模式</div>
@@ -785,29 +803,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <>
             <header className="win-pane-header">
               <div className="win-pane-header-text">
-                <h2 className="win-pane-title">启动与检索</h2>
+                <h2 className="win-pane-title">检索与索引</h2>
                 <p className="win-pane-subtitle">
-                  控制开机静默自启动、最近打开磁贴数量、中文拼音检索、插件正则直达与本地应用索引
+                  控制最近打开磁贴数量、中文拼音检索、插件正则直达与本地应用索引
                 </p>
               </div>
             </header>
-
-            <SettingsCard
-              icon={<Power size={16} />}
-              title="开机自动启动"
-              description={
-                autostartNotice ||
-                "默认开启，可随时自定义关闭；登录系统时自动在后台静默启动并驻留系统托盘"
-              }
-              action={
-                <WinToggleSwitch
-                  checked={autostartEnabled}
-                  disabled={togglingAutostart}
-                  onChange={handleToggleAutostart}
-                  ariaLabel="开机自动启动"
-                />
-              }
-            />
 
             <SettingsCard
               icon={<History size={16} />}

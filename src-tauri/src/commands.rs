@@ -402,7 +402,17 @@ pub async fn execute_item(
     let elevate = as_admin.unwrap_or(false);
     if let Some(exec) = item.exec.as_deref() {
         if elevate {
-            scanner::launch_app_as_admin(exec, &item.args, item.working_dir.as_deref())?;
+            let exec_owned = exec.to_string();
+            let args_owned = item.args.clone();
+            let dir_owned = item.working_dir.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                scanner::launch_app_as_admin(&exec_owned, &args_owned, dir_owned.as_deref())
+            })
+            .await
+            .map_err(|e| LukitError::LaunchFailed {
+                exec: exec.to_string(),
+                reason: format!("提权启动线程异常：{e}"),
+            })??;
         } else {
             scanner::launch_app(exec, &item.args, item.working_dir.as_deref())?;
         }
