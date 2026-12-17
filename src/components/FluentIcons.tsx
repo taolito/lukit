@@ -1,6 +1,13 @@
 import React, { useId } from "react";
 
-export type FluentIconKind = "settings" | "store" | "json" | "plugin" | "refresh" | "app";
+export type FluentIconKind =
+  | "settings"
+  | "store"
+  | "json"
+  | "calculator"
+  | "plugin"
+  | "refresh"
+  | "app";
 
 interface FluentIconProps {
   kind: FluentIconKind;
@@ -129,6 +136,38 @@ export const FluentIcon: React.FC<FluentIconProps> = ({
     );
   }
 
+  if (kind === "calculator") {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 32 32"
+        fill="none"
+        className={`fluent-svg-icon ${className}`}
+        aria-hidden="true"
+      >
+        <defs>
+          <linearGradient id={`ca-body-${uid}`} x1="6" y1="3" x2="26" y2="29" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#72D8FF" />
+            <stop offset="55%" stopColor="#3B82F6" />
+            <stop offset="100%" stopColor="#1D4ED8" />
+          </linearGradient>
+          <linearGradient id={`ca-eq-${uid}`} x1="18" y1="18" x2="24" y2="26" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FDE68A" />
+            <stop offset="100%" stopColor="#F59E0B" />
+          </linearGradient>
+        </defs>
+        <rect x="6" y="3.5" width="20" height="25" rx="5" fill={`url(#ca-body-${uid})`} />
+        <rect x="9" y="6.8" width="14" height="5.2" rx="1.8" fill="#E0F2FE" fillOpacity="0.92" />
+        <circle cx="11" cy="16" r="1.7" fill="#FFFFFF" fillOpacity="0.9" />
+        <circle cx="16" cy="16" r="1.7" fill="#FFFFFF" fillOpacity="0.9" />
+        <circle cx="11" cy="21" r="1.7" fill="#FFFFFF" fillOpacity="0.9" />
+        <circle cx="16" cy="21" r="1.7" fill="#FFFFFF" fillOpacity="0.9" />
+        <rect x="19.2" y="14.3" width="3.8" height="8.5" rx="1.6" fill={`url(#ca-eq-${uid})`} />
+      </svg>
+    );
+  }
+
   if (kind === "refresh") {
     return (
       <svg
@@ -201,7 +240,6 @@ export const FluentIcon: React.FC<FluentIconProps> = ({
     );
   }
 
-  // 默认应用矢量回退图标（当未提取到原生系统图标时使用）
   return (
     <svg
       width={size}
@@ -227,11 +265,16 @@ export const FluentIcon: React.FC<FluentIconProps> = ({
   );
 };
 
-export function resolveFluentIconKind(itemId: string, iconKey: string, category: string): FluentIconKind {
+export function resolveFluentIconKind(
+  itemId: string,
+  iconKey: string,
+  category: string
+): FluentIconKind {
   if (itemId === "cmd:settings" || iconKey === "settings") return "settings";
   if (itemId === "cmd:plugin-store" || iconKey === "store") return "store";
   if (itemId === "cmd:rescan-apps" || iconKey === "refresh") return "refresh";
   if (itemId.includes("json-formatter")) return "json";
+  if (itemId.includes("calculator") || iconKey === "calculator") return "calculator";
   if (category === "plugin") return "plugin";
   return "app";
 }

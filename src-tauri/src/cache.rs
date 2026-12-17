@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::LukitResult;
 use crate::search::engine::IndexedItem;
 
-pub const APP_INDEX_CACHE_VERSION: u32 = 1;
+pub const APP_INDEX_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppIndexCache {
@@ -59,25 +59,23 @@ mod tests {
 
     #[test]
     fn test_app_index_cache_atomic_roundtrip() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "lukit_cache_test_{}",
+        let tmp = std::env::temp_dir().join(format!(
+            "lukit_cache_test_{}.bin",
             std::process::id()
         ));
-        let cache_path = tmp_dir.join("app-index.bin");
+        let _ = fs::remove_file(&tmp);
 
-        let indexed: Vec<IndexedItem> = builtin_items()
+        let items: Vec<IndexedItem> = builtin_items()
             .into_iter()
             .map(IndexedItem::from_item)
             .collect();
-        let expected_len = indexed.len();
+        let cache = AppIndexCache::new(items.clone());
 
-        let cache = AppIndexCache::new(indexed);
-        save_app_index(&cache_path, &cache).expect("save cache");
-
-        let loaded = load_app_index(&cache_path).expect("load cache");
+        save_app_index(&tmp, &cache).expect("save cache");
+        let loaded = load_app_index(&tmp).expect("load cache");
         assert_eq!(loaded.version, APP_INDEX_CACHE_VERSION);
-        assert_eq!(loaded.items.len(), expected_len);
+        assert_eq!(loaded.items.len(), items.len());
 
-        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_file(&tmp);
     }
 }

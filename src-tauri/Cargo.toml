@@ -21,6 +21,7 @@ walkdir = "2"
 thiserror = "2"
 nucleo-matcher = "0.3"
 pinyin = "0.11"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sha2 = "0.10"
 hex = "0.4"

@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
@@ -18,9 +25,9 @@ import type {
 type ActiveMode = "search" | "settings" | "store" | "plugin";
 
 const GRID_COLUMNS = 6;
-const MIN_HEIGHT = 64;
-const EXPANDED_PLUGIN_HEIGHT = 486;
-const MAX_ADAPTIVE_HEIGHT = 468;
+const BAR_HEIGHT = 64;
+const EXPANDED_PLUGIN_HEIGHT = 492;
+const MAX_VISIBLE_ROWS = 4;
 
 function resolveThemeMode(theme: LukitConfig["theme"]): "dark" | "light" {
   if (theme === "light") return "light";
@@ -36,6 +43,32 @@ function applyAppearanceToRoot(cfg: LukitConfig): "dark" | "light" {
   root.setAttribute("data-resolved-theme", resolved);
   root.setAttribute("data-material", cfg.material || "mica");
   return resolved;
+}
+
+/**
+ * 按当前内容状态直接算出精确目标高度，单次同步窗口大小，彻底消除缓慢拉长感
+ */
+function computeWindowHeight(
+  mode: ActiveMode,
+  hasQuery: boolean,
+  itemCount: number,
+  hasStatus: boolean
+): number {
+  if (mode !== "search") {
+    return EXPANDED_PLUGIN_HEIGHT;
+  }
+  const statusExtra = hasStatus ? 32 : 0;
+  if (!hasQuery && itemCount === 0) {
+    return BAR_HEIGHT + statusExtra;
+  }
+  if (hasQuery && itemCount === 0) {
+    return BAR_HEIGHT + 92 + statusExtra;
+  }
+  const rows = Math.min(MAX_VISIBLE_ROWS, Math.ceil(itemCount / GRID_COLUMNS));
+  const sectionPadding = 24;
+  const headerHeight = hasQuery ? 0 : 24;
+  const gridHeight = rows * 76 + Math.max(0, rows - 1) * 6;
+  return BAR_HEIGHT + sectionPadding + headerHeight + gridHeight + statusExtra;
 }
 
 export function App() {
@@ -54,7 +87,6 @@ export function App() {
   const [appCount, setAppCount] = useState<number>(0);
   const [dataRoot, setDataRoot] = useState<string>("~/.lukit");
 
-  const shellRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const queryRef = useRef(query);
   const noticeTimerRef = useRef<number | null>(null);
@@ -88,12 +120,14 @@ export function App() {
         name: activePlugin.name,
         iconKind: resolveFluentIconKind(
           `plugin:${activePlugin.pluginId}`,
-          "plugin",
+          activePlugin.pluginId === "calculator" ? "calculator" : "plugin",
           "plugin"
         ),
         placeholder:
           activePlugin.pluginId === "json-formatter"
             ? "输入或粘贴 JSON 文本，实时同步至编辑器..."
+            : activePlugin.pluginId === "calculator"
+            ? "输入数学表达式，如 (128 + 32) * 1.5..."
             : `输入内容传递给 ${activePlugin.name}...`,
       };
     }
@@ -102,7 +136,7 @@ export function App() {
 
   const syncWindowHeight = useCallback((height: number, force = false) => {
     const rounded = Math.ceil(height);
-    if (!force && Math.abs(rounded - lastHeightRef.current) < 2) return;
+    if (!force && rounded === lastHeightRef.current) return;
     lastHeightRef.current = rounded;
     invoke("resize_window", { height: rounded }).catch(() => {});
   }, []);
@@ -197,36 +231,15 @@ export function App() {
     }
   }, [mode, query, runSearch]);
 
-  // 动态窗口高度贴合内容，杜绝底部大面积空白
-  useEffect(() => {
-    if (mode !== "search") {
-      syncWindowHeight(EXPANDED_PLUGIN_HEIGHT);
-      return;
-    }
-
-    const measureAndResize = () => {
-      const el = shellRef.current;
-      if (!el) return;
-      const natural = Math.max(el.scrollHeight, el.getBoundingClientRect().height);
-      const target = Math.min(
-        MAX_ADAPTIVE_HEIGHT,
-        Math.max(MIN_HEIGHT, Math.ceil(natural) + 2)
-      );
-      syncWindowHeight(target);
-    };
-
-    const raf = window.requestAnimationFrame(measureAndResize);
-    const el = shellRef.current;
-    let observer: ResizeObserver | undefined;
-    if (el && typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(measureAndResize);
-      observer.observe(el);
-    }
-
-    return () => {
-      window.cancelAnimationFrame(raf);
-      observer?.disconnect();
-    };
+  // 确定性一步到位调整窗口高度，避免 ResizeObserver 往返造成缓慢拉长
+  useLayoutEffect(() => {
+    const target = computeWindowHeight(
+      mode,
+      hasQuery,
+      displayedItems.length,
+      Boolean(statusMessage)
+    );
+    syncWindowHeight(target);
   }, [mode, hasQuery, displayedItems.length, statusMessage, syncWindowHeight]);
 
   useEffect(() => {
@@ -299,10 +312,11 @@ export function App() {
   }, [loadRecent, runSearch]);
 
   const executeItem = useCallback(
-    async (id: string) => {
+    async (id: string, matchedByRegex = false) => {
       if (id === "cmd:rescan-apps") {
         setStatusMessage("正在扫描本地应用...");
       }
+      const carryInput = matchedByRegex ? queryRef.current : "";
       try {
         const resp = await invoke<ExecuteResponse>("execute_item", { id });
         if (resp.openView === "store") {
@@ -323,7 +337,7 @@ export function App() {
           setActivePlugin(resp.pluginSession);
           setMode("plugin");
           setQuery("");
-          setPluginInput("");
+          setPluginInput(carryInput);
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.shouldHide) {
@@ -389,7 +403,7 @@ export function App() {
         e.preventDefault();
         const target = displayedItems[selectedIndex];
         if (target) {
-          await executeItem(target.item.id);
+          await executeItem(target.item.id, Boolean(target.matchedByRegex));
         }
       }
     },
@@ -401,7 +415,6 @@ export function App() {
 
   return (
     <div
-      ref={shellRef}
       className={`lukit-shell ${isGlobalSearch ? "is-adaptive" : "is-expanded"}`}
       onKeyDown={handleKeyDown}
     >
