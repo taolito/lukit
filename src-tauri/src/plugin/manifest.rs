@@ -54,6 +54,9 @@ pub struct InstalledPluginSummary {
     pub permissions: Vec<String>,
     pub enabled: bool,
     pub feature_count: usize,
+    pub cmds: Vec<String>,
+    pub regex_cmds: Vec<String>,
+    pub default_feature_code: String,
 }
 
 /// 严格校验插件 ID，防止目录穿越攻击
@@ -106,15 +109,35 @@ pub fn list_installed_summaries(
     let enabled_set: HashSet<&str> = enabled_ids.iter().map(String::as_str).collect();
     scan_installed_manifests(paths)
         .into_iter()
-        .map(|m| InstalledPluginSummary {
-            enabled: enabled_set.contains(m.id.as_str()),
-            feature_count: m.features.len().max(1),
-            id: m.id,
-            name: m.name,
-            version: m.version,
-            description: m.description,
-            author: m.author,
-            permissions: m.permissions,
+        .map(|m| {
+            let cmds: Vec<String> = m
+                .features
+                .iter()
+                .flat_map(|f| f.cmds.iter().cloned())
+                .collect();
+            let regex_cmds: Vec<String> = m
+                .features
+                .iter()
+                .flat_map(|f| f.regex_cmds.iter().cloned())
+                .collect();
+            let default_feature_code = m
+                .features
+                .first()
+                .map(|f| f.code.clone())
+                .unwrap_or_else(|| "default".to_string());
+            InstalledPluginSummary {
+                enabled: enabled_set.contains(m.id.as_str()),
+                feature_count: m.features.len().max(1),
+                id: m.id,
+                name: m.name,
+                version: m.version,
+                description: m.description,
+                author: m.author,
+                permissions: m.permissions,
+                cmds,
+                regex_cmds,
+                default_feature_code,
+            }
         })
         .collect()
 }

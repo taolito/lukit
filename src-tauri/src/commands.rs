@@ -385,7 +385,20 @@ pub fn add_store(
 
 #[tauri::command]
 pub fn remove_store(id: String, state: State<'_, AppState>) -> LukitResult<Vec<StoreSource>> {
+    if id == "lukit-official" {
+        return Err(LukitError::InvalidStoreUrl(
+            "默认官方社区源不可移除".to_string(),
+        ));
+    }
     let mut stores = load_stores(&state.paths)?;
+    if stores
+        .iter()
+        .any(|s| s.id == id && s.url.contains("taolito/lukit-store"))
+    {
+        return Err(LukitError::InvalidStoreUrl(
+            "默认官方社区源不可移除".to_string(),
+        ));
+    }
     let before = stores.len();
     stores.retain(|s| s.id != id);
     if stores.len() == before {
@@ -442,6 +455,26 @@ pub async fn install_store_plugin(
 
     hot_reload_plugins(&app, &state)?;
 
+    let mut cmds = Vec::new();
+    let mut regex_cmds = Vec::new();
+    for feat in &manifest.features {
+        for c in &feat.cmds {
+            if !cmds.contains(c) {
+                cmds.push(c.clone());
+            }
+        }
+        for r in &feat.regex_cmds {
+            if !regex_cmds.contains(r) {
+                regex_cmds.push(r.clone());
+            }
+        }
+    }
+    let default_feature_code = manifest
+        .features
+        .first()
+        .map(|f| f.code.clone())
+        .unwrap_or_else(|| "default".to_string());
+
     Ok(InstalledPluginSummary {
         id: manifest.id,
         name: manifest.name,
@@ -451,6 +484,9 @@ pub async fn install_store_plugin(
         permissions: manifest.permissions,
         enabled: true,
         feature_count: manifest.features.len().max(1),
+        cmds,
+        regex_cmds,
+        default_feature_code,
     })
 }
 

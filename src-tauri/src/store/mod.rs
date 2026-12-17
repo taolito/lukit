@@ -28,6 +28,16 @@ pub struct StorePluginEntry {
     pub sha256: String,
     #[serde(default)]
     pub permissions: Vec<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub cmds: Vec<String>,
+    #[serde(default)]
+    pub regex_cmds: Vec<String>,
+    #[serde(default)]
+    pub detail_description: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -342,5 +352,50 @@ mod tests {
         assert!(install_plugin_from_zip_bytes(&paths, "demo-tool", &evil_zip).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_store_plugin_entry_backward_compatibility() {
+        // 旧版 store.json（不包含新增可选字段）必须可正常反序列化
+        let legacy_json = r#"{
+            "id": "legacy-tool",
+            "name": "Legacy Tool",
+            "version": "1.0.0",
+            "description": "Old format",
+            "author": "taolito",
+            "downloadUrl": "https://example.com/a.zip",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "permissions": ["clipboard.read"]
+        }"#;
+        let legacy: StorePluginEntry = serde_json::from_str(legacy_json).expect("parse legacy");
+        assert_eq!(legacy.id, "legacy-tool");
+        assert!(legacy.category.is_none());
+        assert!(legacy.size.is_none());
+        assert!(legacy.cmds.is_empty());
+        assert!(legacy.regex_cmds.is_empty());
+        assert!(legacy.detail_description.is_none());
+
+        // 新版 store.json（包含全部扩展字段）
+        let extended_json = r#"{
+            "id": "json-formatter",
+            "name": "JSON 格式化",
+            "version": "1.2.0",
+            "description": "快捷校验与格式化 JSON",
+            "author": "taolito",
+            "downloadUrl": "https://example.com/json.zip",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "permissions": ["clipboard.read", "clipboard.write"],
+            "category": "dev",
+            "size": "18 KB",
+            "cmds": ["json", "format"],
+            "regexCmds": ["^\\s*[\\{\\[].*[\\}\\]]\\s*$"],
+            "detailDescription": "支持一键美化、压缩与语法错误定位。"
+        }"#;
+        let ext: StorePluginEntry = serde_json::from_str(extended_json).expect("parse extended");
+        assert_eq!(ext.category.as_deref(), Some("dev"));
+        assert_eq!(ext.size.as_deref(), Some("18 KB"));
+        assert_eq!(ext.cmds, vec!["json", "format"]);
+        assert_eq!(ext.regex_cmds.len(), 1);
+        assert!(ext.detail_description.is_some());
     }
 }
