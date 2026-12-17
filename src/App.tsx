@@ -519,12 +519,17 @@ export function App() {
           }
         />
       ) : mode === "plugin" && activePlugin ? (
-        <PluginHostView
-          session={activePlugin}
-          pluginInput={pluginInput}
-          resolvedTheme={resolvedTheme}
-          onBack={exitPluginMode}
-        />
+        <>
+          <PluginHostView
+            session={activePlugin}
+            pluginInput={pluginInput}
+            resolvedTheme={resolvedTheme}
+            material={config.material || "mica"}
+            onBack={exitPluginMode}
+            onNotify={flashStatus}
+          />
+          {statusMessage && <div className="status-strip">{statusMessage}</div>}
+        </>
       ) : (
         <>
           {(hasQuery || recentItems.length > 0) && (
