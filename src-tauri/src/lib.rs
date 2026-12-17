@@ -185,7 +185,11 @@ pub fn run() {
                                     }
                                 });
 
-                            if let Some(icon) = app.default_window_icon().cloned() {
+                            if let Ok(tray_icon) = tauri::image::Image::from_bytes(include_bytes!(
+                                "../icons/tray-icon@2x.png"
+                            )) {
+                                tray_builder = tray_builder.icon(tray_icon);
+                            } else if let Some(icon) = app.default_window_icon().cloned() {
                                 tray_builder = tray_builder.icon(icon);
                             }
 

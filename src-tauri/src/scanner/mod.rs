@@ -80,10 +80,17 @@ pub fn launch_app(exec: &str, args: &[String], working_dir: Option<&str>) -> Luk
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", exec])
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW);
+        let mut cmd = if exec.starts_with("shell:") {
+            let mut c = Command::new("explorer.exe");
+            c.arg(exec).creation_flags(CREATE_NO_WINDOW);
+            c
+        } else {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "start", "", exec])
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW);
+            c
+        };
         if let Some(dir) = working_dir {
             if std::path::Path::new(dir).exists() {
                 cmd.current_dir(dir);
