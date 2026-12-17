@@ -24,10 +24,10 @@ import type {
 
 type ActiveMode = "search" | "settings" | "store" | "plugin";
 
-const GRID_COLUMNS = 6;
+const GRID_COLUMNS = 7;
 const BAR_HEIGHT = 64;
 const EXPANDED_PLUGIN_HEIGHT = 492;
-const MAX_VISIBLE_ROWS = 4;
+const MAX_VISIBLE_ROWS = 3;
 
 function resolveThemeMode(theme: LukitConfig["theme"]): "dark" | "light" {
   if (theme === "light") return "light";
@@ -65,9 +65,10 @@ function computeWindowHeight(
     return BAR_HEIGHT + 92 + statusExtra;
   }
   const rows = Math.min(MAX_VISIBLE_ROWS, Math.ceil(itemCount / GRID_COLUMNS));
-  const sectionPadding = 24;
-  const headerHeight = hasQuery ? 0 : 24;
-  const gridHeight = rows * 76 + Math.max(0, rows - 1) * 6;
+  const sectionPadding = 26;
+  const headerHeight = hasQuery ? 0 : 28;
+  // 760px 宽下 7 列 8px 间距，每格严格 1:1 正方形约为 97px × 97px
+  const gridHeight = rows * 97 + Math.max(0, rows - 1) * 8;
   return BAR_HEIGHT + sectionPadding + headerHeight + gridHeight + statusExtra;
 }
 
@@ -207,6 +208,21 @@ export function App() {
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, [config]);
+
+  useEffect(() => {
+    const onWindowBlur = () => {
+      if (!config.window.hideOnBlur) return;
+      // 点击沙箱插件 iframe 内部时也会触发宿主 window blur，需排除
+      window.setTimeout(() => {
+        if (document.activeElement?.tagName === "IFRAME") return;
+        if (!document.hasFocus()) {
+          invoke("hide_window").catch(() => {});
+        }
+      }, 0);
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => window.removeEventListener("blur", onWindowBlur);
+  }, [config.window.hideOnBlur]);
 
   const handleUpdateConfig = useCallback(
     async (next: LukitConfig) => {
@@ -455,6 +471,7 @@ export function App() {
               items={displayedItems}
               selectedIndex={selectedIndex}
               sectionLabel={hasQuery ? undefined : "最近打开"}
+              scrollable={Math.ceil(displayedItems.length / GRID_COLUMNS) > MAX_VISIBLE_ROWS}
               onSelect={setSelectedIndex}
               onExecute={executeItem}
             />
