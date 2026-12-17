@@ -1,5 +1,5 @@
 /**
- * Lukit Plugin Host API (P0 + P1) TypeScript 协议定义
+ * Lukit Plugin Host API (P0 + P1 + P2/P3) TypeScript 协议定义
  * 插件通过 window.parent.postMessage({ type: "lukit:invoke", reqId, action, payload }, "*") 调用。
  */
 

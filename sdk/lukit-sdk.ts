@@ -1,0 +1,553 @@
+/**
+ * @lukit/plugin-sdk — Lukit 沙箱插件客户端 SDK（TypeScript）
+ *
+ * 零外部依赖，封装与 Lukit 宿主（PluginHostView + Rust 权限网关）之间的
+ * postMessage 通信协议，完整覆盖 P0 / P1 / P2-P3 全部宿主能力。
+ */
+
+export interface FileDialogFilter {
+  name: string;
+  extensions: string[];
+}
+
+export interface ClipboardImageResult {
+  width: number;
+  height: number;
+  base64: string;
+  dataUrl: string;
+}
+
+export interface ClipboardHistoryItem {
+  id: string;
+  kind: "text" | "image";
+  contentHash: string;
+  text?: string | null;
+  preview: string;
+  imageFile?: string | null;
+  width?: number | null;
+  height?: number | null;
+  sizeBytes: number;
+  pinned: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CaptureRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ScreenCaptureOptions {
+  /** 截图前自动隐藏 Lukit 主窗口（默认 true） */
+  hideWindow?: boolean;
+  /** 截图完成后自动恢复 Lukit 主窗口（默认 true） */
+  restoreWindow?: boolean;
+  /** 交互式选区截图（macOS 原生支持） */
+  interactive?: boolean;
+  /** 指定截屏区域 */
+  region?: CaptureRegion;
+}
+
+export interface OpenFileDialogOptions {
+  title?: string;
+  filters?: FileDialogFilter[];
+  readAs?: "text" | "base64";
+}
+
+export interface OpenFileDialogResult {
+  canceled: boolean;
+  path?: string;
+  name?: string;
+  size?: number;
+  text?: string;
+  base64?: string;
+}
+
+export interface SaveFileDialogOptions {
+  title?: string;
+  defaultName?: string;
+  filters?: FileDialogFilter[];
+  /** 二进制数据（支持纯 Base64 或 data:*;base64, 前缀），由宿主原子写入 */
+  base64?: string;
+  dataUrl?: string;
+  /** 纯文本数据，由宿主原子写入 */
+  text?: string;
+}
+
+export interface SaveFileDialogResult {
+  canceled: boolean;
+  path?: string;
+  bytesWritten?: number;
+}
+
+export interface HttpFetchOptions {
+  url: string;
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
+  headers?: Record<string, string>;
+  body?: string | Record<string, unknown>;
+  timeoutMs?: number;
+  responseType?: "text" | "base64";
+}
+
+export interface HttpFetchResult {
+  ok: boolean;
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  isBase64: boolean;
+}
+
+export interface ThemeInfo {
+  theme: "dark" | "light";
+  resolvedTheme: "dark" | "light";
+  material: "mica" | "acrylic";
+  accent: string;
+}
+
+export interface SecretMetadata {
+  key: string;
+  label: string;
+  maskedPreview: string;
+  updatedAt: number;
+}
+
+export interface SecretRequestInputOptions {
+  key: string;
+  label?: string;
+  description?: string;
+  placeholder?: string;
+}
+
+export interface SecretRequestInputResult {
+  saved: boolean;
+  canceled: boolean;
+  key?: string;
+  label?: string;
+  maskedPreview?: string;
+  updatedAt?: number;
+}
+
+export interface SidecarInvokeOptions {
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface LukitPluginPermissionMap {
+  // === P0 基础能力 ===
+  "clipboard.read": { args: Record<string, never>; result: { text: string } };
+  "clipboard.write": { args: { text: string }; result: { ok: boolean } };
+  "clipboard.readImage": {
+    args: Record<string, never>;
+    result: ClipboardImageResult;
+  };
+  "clipboard.writeImage": {
+    args: { base64?: string; dataUrl?: string };
+    result: { ok: boolean; width: number; height: number };
+  };
+  "dialog.openFile": {
+    args: OpenFileDialogOptions;
+    result: OpenFileDialogResult;
+  };
+  "dialog.saveFile": {
+    args: SaveFileDialogOptions;
+    result: SaveFileDialogResult;
+  };
+  "shell.openExternal": { args: { url: string }; result: { ok: boolean } };
+  "shell.revealInExplorer": { args: { path: string }; result: { ok: boolean } };
+  "http.fetch": { args: HttpFetchOptions; result: HttpFetchResult };
+  "ui.notify": {
+    args: { message: string; durationMs?: number };
+    result: { ok: boolean };
+  };
+  "theme.get": { args: Record<string, never>; result: ThemeInfo };
+
+  // === P1 启动器高频与后台能力 ===
+  "window.hide": { args: Record<string, never>; result: { ok: boolean } };
+  "window.hideAndPaste": {
+    args: { text?: string; base64?: string; dataUrl?: string; delayMs?: number };
+    result: { ok: boolean };
+  };
+  "clipboardHistory.list": {
+    args: { limit?: number; offset?: number; kind?: "text" | "image" };
+    result: { items: ClipboardHistoryItem[]; total: number };
+  };
+  "clipboardHistory.search": {
+    args: { query: string; limit?: number };
+    result: { items: ClipboardHistoryItem[] };
+  };
+  "clipboardHistory.getImage": {
+    args: { id: string };
+    result: {
+      id: string;
+      width: number;
+      height: number;
+      base64: string;
+      dataUrl: string;
+    };
+  };
+  "clipboardHistory.pin": {
+    args: { id: string; pinned: boolean };
+    result: { item: ClipboardHistoryItem };
+  };
+  "clipboardHistory.delete": {
+    args: { id: string };
+    result: { ok: boolean };
+  };
+  "clipboardHistory.clear": {
+    args: { includePinned?: boolean };
+    result: { removed: number };
+  };
+  "clipboardHistory.paste": {
+    args: { id: string };
+    result: { ok: boolean };
+  };
+  "storage.writeBlob": {
+    args: { key: string; base64?: string; dataUrl?: string; text?: string };
+    result: { ok: boolean; key: string; sizeBytes: number; totalBytes: number };
+  };
+  "storage.readBlob": {
+    args: { key: string };
+    result: {
+      exists: boolean;
+      key?: string;
+      sizeBytes?: number;
+      base64?: string;
+    };
+  };
+  "storage.deleteBlob": {
+    args: { key: string };
+    result: { ok: boolean; deleted: boolean };
+  };
+  "storage.listBlobs": {
+    args: Record<string, never>;
+    result: {
+      items: Array<{ key: string; sizeBytes: number }>;
+      totalBytes: number;
+      maxTotalBytes: number;
+    };
+  };
+  "screen.capture": {
+    args: ScreenCaptureOptions;
+    result: ClipboardImageResult;
+  };
+
+  // === P2/P3 宿主隔离凭证与 Sidecar 原生协议 ===
+  "secrets.requestInput": {
+    args: SecretRequestInputOptions;
+    result: SecretRequestInputResult;
+  };
+  "secrets.list": {
+    args: Record<string, never>;
+    result: { items: SecretMetadata[] };
+  };
+  "secrets.delete": {
+    args: { key: string };
+    result: { ok: boolean; deleted: boolean };
+  };
+  "secrets.get": {
+    args: { key: string };
+    result: { exists: boolean; value: string | null };
+  };
+  "sidecar.invoke": {
+    args: SidecarInvokeOptions;
+    result: unknown;
+  };
+
+  // === 配置、同步与加密 ===
+  "fs.read": { args: Record<string, never>; result: Record<string, unknown> };
+  "fs.write": {
+    args: { data: Record<string, unknown> };
+    result: { ok: boolean };
+  };
+  "sync.read": {
+    args: Record<string, never>;
+    result: Record<string, unknown>;
+  };
+  "sync.write": {
+    args: { data: Record<string, unknown>; secretFields?: string[] };
+    result: {
+      ok: boolean;
+      sizeBytes: number;
+      maxBytes: number;
+      encrypted: boolean;
+    };
+  };
+  "sync.delete": { args: Record<string, never>; result: { ok: boolean } };
+  "sync.quota": {
+    args: Record<string, never>;
+    result: { usedBytes: number; maxBytes: number };
+  };
+  "crypto.encrypt": {
+    args: { plaintext: string };
+    result: { ciphertext: string };
+  };
+  "crypto.decrypt": {
+    args: { ciphertext: string };
+    result: { plaintext: string };
+  };
+  "shell.exec": {
+    args: { command: string; args?: string[] };
+    result: { status: number | null; stdout: string; stderr: string };
+  };
+}
+
+export type LukitAction = keyof LukitPluginPermissionMap;
+
+export interface LukitClientOptions {
+  /** 单次调用默认超时（毫秒，0 表示不超时；默认 30000，交互类弹窗不建议设过短） */
+  defaultTimeoutMs?: number;
+  /** 是否自动监听 Escape 键并通知宿主返回搜索列表（默认 true） */
+  bindEscapeKey?: boolean;
+}
+
+interface PendingCall {
+  resolve: (value: unknown) => void;
+  reject: (reason?: unknown) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * 创建强类型的 Lukit 插件客户端实例。
+ */
+export function createLukitClient(options: LukitClientOptions = {}) {
+  const defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000;
+  const bindEscapeKey = options.bindEscapeKey ?? true;
+
+  let seq = 1;
+  const pending = new Map<number, PendingCall>();
+  const inputListeners = new Set<(value: string) => void>();
+  const themeListeners = new Set<(theme: ThemeInfo) => void>();
+
+  const onMessage = (event: MessageEvent) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "lukit:response" && typeof msg.reqId === "number") {
+      const entry = pending.get(msg.reqId);
+      if (!entry) return;
+      pending.delete(msg.reqId);
+      if (entry.timer) clearTimeout(entry.timer);
+      if (msg.ok) {
+        entry.resolve(msg.data);
+      } else {
+        entry.reject(new Error(String(msg.error ?? "Lukit host call failed")));
+      }
+      return;
+    }
+
+    if (msg.type === "lukit:input" && typeof msg.value === "string") {
+      inputListeners.forEach((fn) => fn(msg.value));
+      return;
+    }
+
+    if (msg.type === "lukit:theme") {
+      const theme: ThemeInfo = {
+        theme: msg.theme === "light" ? "light" : "dark",
+        resolvedTheme: msg.resolvedTheme === "light" ? "light" : "dark",
+        material: msg.material === "acrylic" ? "acrylic" : "mica",
+        accent: typeof msg.accent === "string" ? msg.accent : "#68c6f8",
+      };
+      themeListeners.forEach((fn) => fn(theme));
+    }
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      window.parent.postMessage({ type: "lukit:escape" }, "*");
+    }
+  };
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("message", onMessage);
+    if (bindEscapeKey) {
+      window.addEventListener("keydown", onKeyDown);
+    }
+  }
+
+  function invoke<K extends LukitAction>(
+    action: K,
+    payload?: LukitPluginPermissionMap[K]["args"],
+    timeoutMs?: number
+  ): Promise<LukitPluginPermissionMap[K]["result"]> {
+    return new Promise((resolve, reject) => {
+      const reqId = seq++;
+      // 交互式弹窗（文件选择、凭证录入、交互截图）默认不强制超时
+      const isInteractive =
+        action === "dialog.openFile" ||
+        action === "dialog.saveFile" ||
+        action === "secrets.requestInput" ||
+        action === "screen.capture";
+      const effectiveTimeout =
+        timeoutMs ?? (isInteractive ? 0 : defaultTimeoutMs);
+
+      const entry: PendingCall = {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      };
+      if (effectiveTimeout > 0) {
+        entry.timer = setTimeout(() => {
+          pending.delete(reqId);
+          reject(new Error(`Lukit invoke timeout (${effectiveTimeout}ms): ${action}`));
+        }, effectiveTimeout);
+      }
+      pending.set(reqId, entry);
+
+      window.parent.postMessage(
+        {
+          type: "lukit:invoke",
+          reqId,
+          action,
+          payload: payload ?? {},
+        },
+        "*"
+      );
+    });
+  }
+
+  return {
+    invoke,
+
+    /** 通知宿主退出当前插件并返回主搜索框 */
+    escape() {
+      window.parent.postMessage({ type: "lukit:escape" }, "*");
+    },
+
+    /** 订阅主搜索框透传给插件的实时输入 */
+    onInput(listener: (value: string) => void): () => void {
+      inputListeners.add(listener);
+      return () => inputListeners.delete(listener);
+    },
+
+    /** 订阅宿主主题（dark/light、mica/acrylic、accent）变化 */
+    onThemeChange(listener: (theme: ThemeInfo) => void): () => void {
+      themeListeners.add(listener);
+      return () => themeListeners.delete(listener);
+    },
+
+    /** 释放监听器（单页插件卸载时调用） */
+    dispose() {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("message", onMessage);
+        if (bindEscapeKey) {
+          window.removeEventListener("keydown", onKeyDown);
+        }
+      }
+      pending.forEach((entry) => {
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.reject(new Error("Lukit client disposed"));
+      });
+      pending.clear();
+      inputListeners.clear();
+      themeListeners.clear();
+    },
+
+    clipboard: {
+      read: () => invoke("clipboard.read"),
+      write: (text: string) => invoke("clipboard.write", { text }),
+      readImage: () => invoke("clipboard.readImage"),
+      writeImage: (payload: { base64?: string; dataUrl?: string }) =>
+        invoke("clipboard.writeImage", payload),
+    },
+
+    clipboardHistory: {
+      list: (opts?: { limit?: number; offset?: number; kind?: "text" | "image" }) =>
+        invoke("clipboardHistory.list", opts),
+      search: (query: string, limit?: number) =>
+        invoke("clipboardHistory.search", { query, limit }),
+      getImage: (id: string) => invoke("clipboardHistory.getImage", { id }),
+      pin: (id: string, pinned: boolean) =>
+        invoke("clipboardHistory.pin", { id, pinned }),
+      delete: (id: string) => invoke("clipboardHistory.delete", { id }),
+      clear: (includePinned?: boolean) =>
+        invoke("clipboardHistory.clear", { includePinned }),
+      paste: (id: string) => invoke("clipboardHistory.paste", { id }),
+    },
+
+    dialog: {
+      openFile: (opts?: OpenFileDialogOptions) => invoke("dialog.openFile", opts),
+      saveFile: (opts: SaveFileDialogOptions) => invoke("dialog.saveFile", opts),
+    },
+
+    shell: {
+      openExternal: (url: string) => invoke("shell.openExternal", { url }),
+      revealInExplorer: (path: string) =>
+        invoke("shell.revealInExplorer", { path }),
+      exec: (command: string, args?: string[]) =>
+        invoke("shell.exec", { command, args }),
+    },
+
+    http: {
+      fetch: (opts: HttpFetchOptions) => invoke("http.fetch", opts),
+    },
+
+    ui: {
+      notify: (message: string, durationMs?: number) =>
+        invoke("ui.notify", { message, durationMs }),
+    },
+
+    theme: {
+      get: () => invoke("theme.get"),
+    },
+
+    window: {
+      hide: () => invoke("window.hide"),
+      hideAndPaste: (payload: {
+        text?: string;
+        base64?: string;
+        dataUrl?: string;
+        delayMs?: number;
+      }) => invoke("window.hideAndPaste", payload),
+    },
+
+    storage: {
+      writeBlob: (payload: {
+        key: string;
+        base64?: string;
+        dataUrl?: string;
+        text?: string;
+      }) => invoke("storage.writeBlob", payload),
+      readBlob: (key: string) => invoke("storage.readBlob", { key }),
+      deleteBlob: (key: string) => invoke("storage.deleteBlob", { key }),
+      listBlobs: () => invoke("storage.listBlobs"),
+    },
+
+    screen: {
+      capture: (opts?: ScreenCaptureOptions) => invoke("screen.capture", opts),
+    },
+
+    secrets: {
+      requestInput: (opts: SecretRequestInputOptions) =>
+        invoke("secrets.requestInput", opts),
+      list: () => invoke("secrets.list"),
+      delete: (key: string) => invoke("secrets.delete", { key }),
+      get: (key: string) => invoke("secrets.get", { key }),
+    },
+
+    sidecar: {
+      invoke: <T = unknown>(method: string, params?: Record<string, unknown>) =>
+        invoke("sidecar.invoke", { method, params }) as Promise<T>,
+    },
+
+    fs: {
+      read: () => invoke("fs.read"),
+      write: (data: Record<string, unknown>) => invoke("fs.write", { data }),
+    },
+
+    sync: {
+      read: () => invoke("sync.read"),
+      write: (data: Record<string, unknown>, secretFields?: string[]) =>
+        invoke("sync.write", { data, secretFields }),
+      delete: () => invoke("sync.delete"),
+      quota: () => invoke("sync.quota"),
+    },
+
+    crypto: {
+      encrypt: (plaintext: string) => invoke("crypto.encrypt", { plaintext }),
+      decrypt: (ciphertext: string) => invoke("crypto.decrypt", { ciphertext }),
+    },
+  };
+}
+
+export type LukitClient = ReturnType<typeof createLukitClient>;

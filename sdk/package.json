@@ -1,0 +1,21 @@
+{
+  "name": "@lukit/plugin-sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript & JavaScript client SDK for Lukit sandboxed plugins",
+  "type": "module",
+  "main": "./lukit-sdk.js",
+  "module": "./lukit-sdk.js",
+  "types": "./lukit-sdk.ts",
+  "exports": {
+    ".": {
+      "types": "./lukit-sdk.ts",
+      "import": "./lukit-sdk.js",
+      "default": "./lukit-sdk.js"
+    }
+  },
+  "files": [
+    "lukit-sdk.ts",
+    "lukit-sdk.js"
+  ],
+  "license": "MIT"
+}

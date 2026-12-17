@@ -3,7 +3,9 @@ use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -303,6 +305,7 @@ fn simulate_paste() -> LukitResult<()> {
     ))
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 struct CaptureRegion {
     x: i32,
