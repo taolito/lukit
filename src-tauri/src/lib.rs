@@ -11,6 +11,8 @@ mod window;
 
 use std::sync::Mutex;
 
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
 
 use crate::cache::load_app_index;
@@ -75,6 +77,7 @@ pub fn run() {
             commands::execute_item,
             commands::plugin_invoke,
             commands::hide_window,
+            commands::get_app_icon,
             commands::resize_window,
             commands::get_index_stats,
             commands::rescan_apps,
@@ -120,21 +123,79 @@ pub fn run() {
                         if shortcut == &toggle_shortcut
                             && event.state() == ShortcutState::Pressed
                         {
-                            if let Err(err) = window::toggle_launcher(app) {
-                                eprintln!("[lukit] failed to toggle launcher: {err}");
-                            }
+                            let _ = window::toggle_launcher(app);
                         }
                     })
                     .build(),
             )
             .setup(move |app| {
-                app.global_shortcut().register(toggle_shortcut)?;
+                if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
+                    window::position_on_cursor_monitor(&main_win);
+                }
+
+                // 注册系统托盘图标与右键菜单，方便后台常驻时快速唤起、打开设置或退出
+                if let Ok(toggle_item) =
+                    MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏 Lukit (Alt+Space)", true, None::<&str>)
+                {
+                    if let (Ok(settings_item), Ok(rescan_item), Ok(quit_item)) = (
+                        MenuItem::with_id(app, "tray_settings", "偏好设置", true, None::<&str>),
+                        MenuItem::with_id(app, "tray_rescan", "重新扫描本地应用", true, None::<&str>),
+                        MenuItem::with_id(app, "tray_quit", "退出 Lukit", true, None::<&str>),
+                    ) {
+                        if let Ok(menu) = Menu::with_items(
+                            app,
+                            &[&toggle_item, &settings_item, &rescan_item, &quit_item],
+                        ) {
+                            let mut tray_builder = TrayIconBuilder::with_id("lukit-tray")
+                                .tooltip("Lukit · Alt+Space 快速唤起")
+                                .menu(&menu)
+                                .show_menu_on_left_click(false)
+                                .on_menu_event(|app, event| match event.id.as_ref() {
+                                    "tray_toggle" => {
+                                        let _ = window::toggle_launcher(app);
+                                    }
+                                    "tray_settings" => {
+                                        let _ = window::show_launcher_view(app, "settings");
+                                    }
+                                    "tray_rescan" => {
+                                        spawn_background_app_scan(app.clone());
+                                    }
+                                    "tray_quit" => {
+                                        app.exit(0);
+                                    }
+                                    _ => {}
+                                })
+                                .on_tray_icon_event(|tray, event| {
+                                    if let TrayIconEvent::Click {
+                                        button: MouseButton::Left,
+                                        button_state: MouseButtonState::Up,
+                                        ..
+                                    } = event
+                                    {
+                                        let _ = window::toggle_launcher(tray.app_handle());
+                                    }
+                                });
+
+                            if let Some(icon) = app.default_window_icon().cloned() {
+                                tray_builder = tray_builder.icon(icon);
+                            }
+
+                            if let Err(err) = tray_builder.build(app) {
+                                eprintln!("[lukit] failed to build system tray icon: {err}");
+                            }
+                        }
+                    }
+                }
+
+                if let Err(err) = app.global_shortcut().register(toggle_shortcut) {
+                    eprintln!("[lukit] failed to register Alt+Space shortcut: {err}");
+                }
                 spawn_background_app_scan(app.handle().clone());
                 Ok(())
             });
     }
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("[lukit] fatal error running application: {err}");
+        eprintln!("error while running Lukit application: {err}");
     }
 }

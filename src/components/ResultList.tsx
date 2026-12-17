@@ -1,4 +1,5 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   AppWindow,
   Braces,
@@ -26,7 +27,11 @@ const CATEGORY_LABEL: Record<ItemCategory, string> = {
   command: "命令",
 };
 
-function renderIcon(iconName: string) {
+// 内存缓存：避免重复向后端请求同一应用的图标
+const iconMemoryCache = new Map<string, string | null>();
+const iconInFlight = new Set<string>();
+
+function renderFallbackIcon(iconName: string) {
   const props = { size: 22, strokeWidth: 1.9 };
   switch (iconName) {
     case "code":
@@ -67,10 +72,42 @@ export const ResultList: React.FC<ResultListProps> = ({
   onExecute,
 }) => {
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const [, setIconTick] = useState(0);
 
   useEffect(() => {
     itemRefs.current[selectedIndex]?.scrollIntoView({ block: "nearest" });
   }, [selectedIndex]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const missing = results
+      .filter((r) => r.item.category === "app" && r.item.exec)
+      .map((r) => r.item.exec as string)
+      .filter((exec) => !iconMemoryCache.has(exec) && !iconInFlight.has(exec));
+
+    if (missing.length === 0) return;
+
+    missing.forEach((exec) => {
+      iconInFlight.add(exec);
+      invoke<string | null>("get_app_icon", { exec })
+        .then((dataUri) => {
+          iconMemoryCache.set(exec, dataUri ?? null);
+        })
+        .catch(() => {
+          iconMemoryCache.set(exec, null);
+        })
+        .finally(() => {
+          iconInFlight.delete(exec);
+          if (!cancelled) {
+            setIconTick((n) => n + 1);
+          }
+        });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [results]);
 
   if (results.length === 0) {
     return (
@@ -88,6 +125,11 @@ export const ResultList: React.FC<ResultListProps> = ({
       <div className="result-grid">
         {results.map((res, idx) => {
           const isSelected = idx === selectedIndex;
+          const appIconUri =
+            res.item.category === "app" && res.item.exec
+              ? iconMemoryCache.get(res.item.exec) ?? null
+              : null;
+
           return (
             <button
               key={res.item.id}
@@ -97,7 +139,11 @@ export const ResultList: React.FC<ResultListProps> = ({
               type="button"
               role="option"
               aria-selected={isSelected}
-              title={res.item.subtitle ? `${res.item.title} · ${res.item.subtitle}` : res.item.title}
+              title={
+                res.item.subtitle
+                  ? `${res.item.title} · ${res.item.subtitle}`
+                  : res.item.title
+              }
               className={`result-tile ${isSelected ? "is-selected" : ""}`}
               onMouseEnter={() => onSelect(idx)}
               onClick={() => onExecute(res.item.id)}
@@ -105,7 +151,18 @@ export const ResultList: React.FC<ResultListProps> = ({
               <span className="tile-badge">
                 {CATEGORY_LABEL[res.item.category]}
               </span>
-              <div className="tile-icon">{renderIcon(res.item.icon)}</div>
+              <div className="tile-icon">
+                {appIconUri ? (
+                  <img
+                    src={appIconUri}
+                    alt=""
+                    className="tile-app-img"
+                    draggable={false}
+                  />
+                ) : (
+                  renderFallbackIcon(res.item.icon)
+                )}
+              </div>
               <div className="tile-title">
                 {renderHighlightedTitle(res.item.title, res.matchedIndices)}
               </div>
