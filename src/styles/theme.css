@@ -228,6 +228,78 @@ body,
   color: var(--text-primary);
 }
 
+.search-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.search-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.search-menu-trigger:hover,
+.search-menu-trigger.is-open {
+  background: var(--control-bg-hover);
+  color: var(--text-primary);
+  border-color: var(--stroke-soft);
+}
+
+.win11-flyout-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  min-width: 152px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--stroke);
+  background: var(--window-bg);
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.36), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+:root[data-resolved-theme="light"] .win11-flyout-menu {
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(255, 255, 255, 0.8) inset;
+}
+
+.flyout-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 11px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.1s ease;
+}
+
+.flyout-menu-item:hover {
+  background: var(--card-bg-hover);
+}
+
+
 /* ================= 7-Column Square Tile Grid ================= */
 .tile-section {
   display: flex;
@@ -265,62 +337,73 @@ body,
   align-items: center;
   justify-content: center;
   aspect-ratio: 1 / 1;
-  gap: 8px;
+  gap: 9px;
   padding: 8px 6px;
-  border-radius: var(--r-tile);
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-primary);
   cursor: pointer;
   text-align: center;
   min-width: 0;
-  transition: background 0.12s ease, border-color 0.12s ease, transform 0.1s ease;
+  transition: background 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease, transform 0.1s ease;
 }
 
 .compact-tile:hover {
-  background: var(--card-bg);
-  border-color: var(--stroke-soft);
+  background: rgba(255, 255, 255, 0.048);
 }
 
 .compact-tile.is-selected {
-  background: var(--card-bg-hover);
-  border-color: var(--accent-border);
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.055);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+:root[data-resolved-theme="light"] .compact-tile:hover {
+  background: rgba(255, 255, 255, 0.56);
+}
+
+:root[data-resolved-theme="light"] .compact-tile.is-selected {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(0, 0, 0, 0.06);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
 
 .compact-tile:active {
-  transform: scale(0.97);
+  transform: scale(0.96);
 }
 
 .tile-icon-box {
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  transition: transform 0.12s ease;
+}
+
+.compact-tile:active .tile-icon-box {
+  transform: scale(0.93);
 }
 
 .tile-app-img {
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   object-fit: contain;
   display: block;
-  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.2));
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.16));
 }
 
 .tile-label {
   width: 100%;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 400;
   line-height: 1.3;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.compact-tile.is-selected .tile-label {
-  font-weight: 500;
 }
 
 .empty-state {

@@ -52,14 +52,15 @@ function computeWindowHeight(
   mode: ActiveMode,
   hasQuery: boolean,
   itemCount: number,
-  hasStatus: boolean
+  hasStatus: boolean,
+  menuOpen: boolean
 ): number {
   if (mode !== "search") {
     return EXPANDED_PLUGIN_HEIGHT;
   }
   const statusExtra = hasStatus ? 32 : 0;
   if (!hasQuery && itemCount === 0) {
-    return BAR_HEIGHT + statusExtra;
+    return Math.max(BAR_HEIGHT + statusExtra, menuOpen ? 172 : 0);
   }
   if (hasQuery && itemCount === 0) {
     return BAR_HEIGHT + 92 + statusExtra;
@@ -85,6 +86,7 @@ export function App() {
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [appCount, setAppCount] = useState<number>(0);
   const [dataRoot, setDataRoot] = useState<string>("~/.lukit");
 
@@ -253,10 +255,11 @@ export function App() {
       mode,
       hasQuery,
       displayedItems.length,
-      Boolean(statusMessage)
+      Boolean(statusMessage),
+      menuOpen
     );
     syncWindowHeight(target);
-  }, [mode, hasQuery, displayedItems.length, statusMessage, syncWindowHeight]);
+  }, [mode, hasQuery, displayedItems.length, statusMessage, menuOpen, syncWindowHeight]);
 
   useEffect(() => {
     let unlistenShown: (() => void) | undefined;
@@ -267,6 +270,7 @@ export function App() {
       setMode("search");
       setActivePlugin(null);
       setStatusMessage(null);
+      setMenuOpen(false);
       setQuery("");
       setPluginInput("");
       setSearchResults([]);
@@ -380,7 +384,9 @@ export function App() {
     async (e: React.KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        if (mode !== "search") {
+        if (menuOpen) {
+          setMenuOpen(false);
+        } else if (mode !== "search") {
           exitPluginMode();
         } else if (query.length > 0) {
           setQuery("");
@@ -423,7 +429,7 @@ export function App() {
         }
       }
     },
-    [mode, displayedItems, selectedIndex, query, executeItem, exitPluginMode]
+    [mode, menuOpen, displayedItems, selectedIndex, query, executeItem, exitPluginMode]
   );
 
   const isSoloBar =
@@ -438,9 +444,28 @@ export function App() {
         value={isGlobalSearch ? query : pluginInput}
         dockedPlugin={dockedPlugin}
         solo={isSoloBar}
+        menuOpen={menuOpen}
         inputRef={inputRef}
         onChange={isGlobalSearch ? setQuery : setPluginInput}
         onExitPlugin={exitPluginMode}
+        onToggleMenu={() => setMenuOpen((prev) => !prev)}
+        onCloseMenu={() => setMenuOpen(false)}
+        onOpenSettings={() => {
+          setMode("settings");
+          setActivePlugin(null);
+          setQuery("");
+          setPluginInput("");
+          setStatusMessage(null);
+          window.setTimeout(() => inputRef.current?.focus(), 0);
+        }}
+        onOpenStore={() => {
+          setMode("store");
+          setActivePlugin(null);
+          setQuery("");
+          setPluginInput("");
+          setStatusMessage(null);
+          window.setTimeout(() => inputRef.current?.focus(), 0);
+        }}
       />
 
       {mode === "settings" ? (
