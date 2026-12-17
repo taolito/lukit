@@ -14,6 +14,11 @@ export interface StorePluginEntry {
   downloadUrl: string;
   sha256: string;
   permissions: string[];
+  category?: string;
+  size?: string;
+  cmds?: string[];
+  regexCmds?: string[];
+  detailDescription?: string;
 }
 
 export interface StorePluginView extends StorePluginEntry {
@@ -43,4 +48,7 @@ export interface InstalledPluginSummary {
   permissions: string[];
   enabled: boolean;
   featureCount: number;
+  cmds?: string[];
+  regexCmds?: string[];
+  defaultFeatureCode?: string;
 }

@@ -1,14 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  ArrowLeft,
   Check,
+  Code2,
+  Compass,
   Download,
+  ExternalLink,
   Globe,
+  Package,
+  Palette,
   Plus,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
+  Tag,
   Trash2,
+  Wrench,
 } from "lucide-react";
+import { FluentIcon, resolveFluentIconKind } from "./FluentIcons";
 import type {
   InstalledPluginSummary,
   StoreCatalogResponse,
@@ -16,16 +26,159 @@ import type {
   StoreSource,
 } from "../types/store";
 
-type StoreTab = "discover" | "installed" | "sources";
+type StoreNavKey = "all" | "installed" | "sources" | string;
+
+interface UnifiedPluginModel {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  detailDescription: string;
+  author: string;
+  category: string;
+  size: string;
+  cmds: string[];
+  regexCmds: string[];
+  permissions: string[];
+  sourceName: string;
+  sourceUrl: string;
+  downloadUrl: string;
+  sha256: string;
+  installed: boolean;
+  enabled: boolean;
+  defaultFeatureCode: string;
+  remoteEntry: StorePluginView | null;
+}
 
 interface PluginStoreViewProps {
   filterQuery: string;
+  onOpenPlugin: (pluginId: string, featureCode?: string) => void;
+}
+
+const BUILTIN_CATEGORIES: Array<{
+  id: string;
+  label: string;
+}> = [
+  { id: "dev", label: "开发效率" },
+  { id: "productivity", label: "效率工具" },
+  { id: "design", label: "视觉设计" },
+];
+
+const CATEGORY_LABELS: Record<string, string> = {
+  dev: "开发效率",
+  productivity: "效率工具",
+  design: "视觉设计",
+};
+
+const PERMISSION_DESCRIPTIONS: Record<
+  string,
+  { title: string; desc: string }
+> = {
+  "clipboard.read": {
+    title: "读取剪贴板",
+    desc: "读取当前系统剪贴板中的文本内容",
+  },
+  "clipboard.write": {
+    title: "写入剪贴板",
+    desc: "将处理结果或文本一键复制到系统剪贴板",
+  },
+  "fs.read": {
+    title: "读取私有数据",
+    desc: "读取该插件沙箱目录内的本地 data.json 配置",
+  },
+  "fs.write": {
+    title: "写入私有数据",
+    desc: "保存该插件沙箱目录内的本地 data.json 配置",
+  },
+  "sync.read": {
+    title: "读取云同步配置",
+    desc: "读取参与 WebDAV 跨设备同步的插件配置",
+  },
+  "sync.write": {
+    title: "写入云同步配置",
+    desc: "写入受容量上限约束的 WebDAV 可同步配置",
+  },
+  crypto: {
+    title: "隐私字段加解密",
+    desc: "通过宿主 AES-256-GCM 统一入口自动加解密敏感信息",
+  },
+  "shell.exec": {
+    title: "执行系统命令",
+    desc: "在受控权限网关下调用指定的本机命令行程序",
+  },
+};
+
+function inferCategory(
+  rawCategory: string | undefined,
+  id: string,
+  name: string,
+  desc: string,
+  cmds: string[]
+): string {
+  const trimmed = rawCategory?.trim().toLowerCase();
+  if (trimmed) return trimmed;
+  const hay = `${id} ${name} ${desc} ${cmds.join(" ")}`.toLowerCase();
+  if (
+    hay.includes("json") ||
+    hay.includes("code") ||
+    hay.includes("dev") ||
+    hay.includes("regex") ||
+    hay.includes("api") ||
+    hay.includes("git") ||
+    hay.includes("base64") ||
+    hay.includes("uuid") ||
+    hay.includes("hash")
+  ) {
+    return "dev";
+  }
+  if (
+    hay.includes("color") ||
+    hay.includes("design") ||
+    hay.includes("svg") ||
+    hay.includes("icon") ||
+    hay.includes("image") ||
+    hay.includes("取色") ||
+    hay.includes("设计")
+  ) {
+    return "design";
+  }
+  return "productivity";
+}
+
+function getCategoryLabel(cat: string): string {
+  return CATEGORY_LABELS[cat] || cat;
+}
+
+function renderCategoryIcon(cat: string) {
+  if (cat === "dev") return <Code2 size={15} />;
+  if (cat === "productivity") return <Wrench size={15} />;
+  if (cat === "design") return <Palette size={15} />;
+  return <Tag size={15} />;
+}
+
+function isDefaultSource(source: StoreSource): boolean {
+  return (
+    source.id === "lukit-official" ||
+    source.url.includes("taolito/lukit-store")
+  );
+}
+
+function formatShaPreview(sha: string): string {
+  if (!sha) return "本地内置插件";
+  if (sha.length <= 20) return sha;
+  return `${sha.slice(0, 12)}…${sha.slice(-8)}`;
 }
 
 export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   filterQuery,
+  onOpenPlugin,
 }) => {
-  const [tab, setTab] = useState<StoreTab>("discover");
+  const [activeNav, setActiveNav] = useState<StoreNavKey>("all");
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
+  const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(
+    null
+  );
+
   const [catalog, setCatalog] = useState<StoreCatalogResponse>({
     plugins: [],
     errors: [],
@@ -34,6 +187,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const [sources, setSources] = useState<StoreSource[]>([]);
   const [loading, setLoading] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [uninstallingId, setUninstallingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [newSourceName, setNewSourceName] = useState("");
@@ -41,7 +196,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
 
   const loadAll = useCallback(async () => {
     setLoading(true);
-    setNotice(null);
     try {
       const [srcList, instList, cat] = await Promise.all([
         invoke<StoreSource[]>("get_stores"),
@@ -62,45 +216,184 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     loadAll();
   }, [loadAll]);
 
+  // 合并远端商店与本地已安装插件的完整视图模型
+  const installedMap = useMemo(() => {
+    const map = new Map<string, InstalledPluginSummary>();
+    for (const item of installed) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [installed]);
+
+  const discoverModels = useMemo<UnifiedPluginModel[]>(() => {
+    return catalog.plugins.map((p) => {
+      const local = installedMap.get(p.id);
+      const cmds = p.cmds && p.cmds.length > 0 ? p.cmds : local?.cmds ?? [];
+      const regexCmds =
+        p.regexCmds && p.regexCmds.length > 0
+          ? p.regexCmds
+          : local?.regexCmds ?? [];
+      return {
+        id: p.id,
+        name: p.name,
+        version: p.version,
+        description: p.description || "Lukit 扩展插件",
+        detailDescription:
+          p.detailDescription || p.description || "暂无详细介绍",
+        author: p.author || "community",
+        category: inferCategory(p.category, p.id, p.name, p.description, cmds),
+        size: p.size || "轻量化包",
+        cmds,
+        regexCmds,
+        permissions: p.permissions,
+        sourceName: p.sourceName,
+        sourceUrl: p.sourceUrl,
+        downloadUrl: p.downloadUrl,
+        sha256: p.sha256,
+        installed: Boolean(local) || p.installed,
+        enabled: local ? local.enabled : p.enabled,
+        defaultFeatureCode: local?.defaultFeatureCode || "default",
+        remoteEntry: p,
+      };
+    });
+  }, [catalog.plugins, installedMap]);
+
+  const installedModels = useMemo<UnifiedPluginModel[]>(() => {
+    const remoteById = new Map<string, StorePluginView>();
+    for (const r of catalog.plugins) {
+      remoteById.set(r.id, r);
+    }
+    return installed.map((item) => {
+      const remote = remoteById.get(item.id) ?? null;
+      const cmds =
+        item.cmds && item.cmds.length > 0 ? item.cmds : remote?.cmds ?? [];
+      const regexCmds =
+        item.regexCmds && item.regexCmds.length > 0
+          ? item.regexCmds
+          : remote?.regexCmds ?? [];
+      return {
+        id: item.id,
+        name: item.name,
+        version: item.version,
+        description: item.description || item.id,
+        detailDescription:
+          remote?.detailDescription || item.description || "本地已安装插件",
+        author: item.author || remote?.author || "taolito",
+        category: inferCategory(
+          remote?.category,
+          item.id,
+          item.name,
+          item.description,
+          cmds
+        ),
+        size: remote?.size || "本地插件",
+        cmds,
+        regexCmds,
+        permissions: item.permissions,
+        sourceName: remote?.sourceName || "本地内置 / 已安装",
+        sourceUrl: remote?.sourceUrl || "",
+        downloadUrl: remote?.downloadUrl || "",
+        sha256: remote?.sha256 || "",
+        installed: true,
+        enabled: item.enabled,
+        defaultFeatureCode: item.defaultFeatureCode || "default",
+        remoteEntry: remote,
+      };
+    });
+  }, [installed, catalog.plugins]);
+
+  // 动态汇总分类：内置 3 分类 + 远端 store.json 中出现的其他扩展分类
+  const categories = useMemo(() => {
+    const list = [...BUILTIN_CATEGORIES];
+    const known = new Set(list.map((c) => c.id));
+    for (const p of discoverModels) {
+      if (!known.has(p.category)) {
+        known.add(p.category);
+        list.push({ id: p.category, label: getCategoryLabel(p.category) });
+      }
+    }
+    return list;
+  }, [discoverModels]);
+
   const keyword = filterQuery.trim().toLowerCase();
 
-  const filteredCatalog = useMemo(() => {
-    if (!keyword) return catalog.plugins;
-    return catalog.plugins.filter(
-      (p) =>
+  const matchesKeyword = useCallback(
+    (p: UnifiedPluginModel) => {
+      if (!keyword) return true;
+      return (
         p.name.toLowerCase().includes(keyword) ||
         p.description.toLowerCase().includes(keyword) ||
-        p.id.toLowerCase().includes(keyword)
-    );
-  }, [catalog.plugins, keyword]);
+        p.detailDescription.toLowerCase().includes(keyword) ||
+        p.author.toLowerCase().includes(keyword) ||
+        p.id.toLowerCase().includes(keyword) ||
+        p.cmds.some((c) => c.toLowerCase().includes(keyword)) ||
+        p.regexCmds.some((r) => r.toLowerCase().includes(keyword))
+      );
+    },
+    [keyword]
+  );
 
-  const filteredInstalled = useMemo(() => {
-    if (!keyword) return installed;
-    return installed.filter(
-      (p) =>
-        p.name.toLowerCase().includes(keyword) ||
-        p.description.toLowerCase().includes(keyword) ||
-        p.id.toLowerCase().includes(keyword)
+  const visibleList = useMemo(() => {
+    if (activeNav === "installed") {
+      return installedModels.filter(matchesKeyword);
+    }
+    if (activeNav === "all") {
+      return discoverModels.filter(matchesKeyword);
+    }
+    return discoverModels.filter(
+      (p) => p.category === activeNav && matchesKeyword(p)
     );
-  }, [installed, keyword]);
+  }, [activeNav, discoverModels, installedModels, matchesKeyword]);
 
-  const handleInstall = async (plugin: StorePluginView) => {
+  const featuredPlugin = useMemo(() => {
+    if (activeNav !== "all" || keyword || discoverModels.length === 0) {
+      return null;
+    }
+    return discoverModels[0];
+  }, [activeNav, keyword, discoverModels]);
+
+  const selectedPlugin = useMemo<UnifiedPluginModel | null>(() => {
+    if (!selectedPluginId) return null;
+    return (
+      discoverModels.find((p) => p.id === selectedPluginId) ??
+      installedModels.find((p) => p.id === selectedPluginId) ??
+      null
+    );
+  }, [selectedPluginId, discoverModels, installedModels]);
+
+  const handleSelectNav = (nav: StoreNavKey) => {
+    setActiveNav(nav);
+    setSelectedPluginId(null);
+    setConfirmUninstallId(null);
+  };
+
+  const handleInstall = async (
+    plugin: UnifiedPluginModel,
+    e?: React.MouseEvent
+  ) => {
+    e?.stopPropagation();
+    if (!plugin.remoteEntry || installingId === plugin.id) return;
     setInstallingId(plugin.id);
     setNotice(`正在下载并校验 ${plugin.name} 的 SHA-256...`);
     try {
       await invoke<InstalledPluginSummary>("install_store_plugin", {
         plugin: {
-          id: plugin.id,
-          name: plugin.name,
-          version: plugin.version,
-          description: plugin.description,
-          author: plugin.author,
-          downloadUrl: plugin.downloadUrl,
-          sha256: plugin.sha256,
-          permissions: plugin.permissions,
+          id: plugin.remoteEntry.id,
+          name: plugin.remoteEntry.name,
+          version: plugin.remoteEntry.version,
+          description: plugin.remoteEntry.description,
+          author: plugin.remoteEntry.author,
+          downloadUrl: plugin.remoteEntry.downloadUrl,
+          sha256: plugin.remoteEntry.sha256,
+          permissions: plugin.remoteEntry.permissions,
+          category: plugin.remoteEntry.category ?? null,
+          size: plugin.remoteEntry.size ?? null,
+          cmds: plugin.remoteEntry.cmds ?? [],
+          regexCmds: plugin.remoteEntry.regexCmds ?? [],
+          detailDescription: plugin.remoteEntry.detailDescription ?? null,
         },
       });
-      setNotice(`已校验并安装 ${plugin.name}`);
+      setNotice(`已通过 SHA-256 校验并安装 ${plugin.name}`);
       await loadAll();
     } catch (err) {
       setNotice(`安装失败：${String(err)}`);
@@ -109,30 +402,43 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     }
   };
 
-  const handleToggleInstalled = async (pluginId: string, enabled: boolean) => {
+  const handleToggleEnabled = async (plugin: UnifiedPluginModel) => {
+    if (togglingId === plugin.id) return;
+    setTogglingId(plugin.id);
     try {
+      const nextEnabled = !plugin.enabled;
       const updated = await invoke<InstalledPluginSummary[]>(
         "toggle_plugin_enabled",
-        { pluginId, enabled }
+        { pluginId: plugin.id, enabled: nextEnabled }
       );
       setInstalled(updated);
-      setNotice(enabled ? `已启用 ${pluginId}` : `已禁用 ${pluginId}`);
+      setNotice(nextEnabled ? `已启用 ${plugin.name}` : `已禁用 ${plugin.name}`);
     } catch (err) {
       setNotice(`切换状态失败：${String(err)}`);
+    } finally {
+      setTogglingId(null);
     }
   };
 
-  const handleUninstall = async (pluginId: string) => {
+  const handleConfirmUninstall = async (plugin: UnifiedPluginModel) => {
+    if (uninstallingId === plugin.id) return;
+    setUninstallingId(plugin.id);
     try {
       const updated = await invoke<InstalledPluginSummary[]>(
         "uninstall_plugin",
-        { pluginId }
+        { pluginId: plugin.id }
       );
       setInstalled(updated);
-      setNotice(`已卸载 ${pluginId}`);
+      setConfirmUninstallId(null);
+      setNotice(`已卸载 ${plugin.name}`);
+      if (activeNav === "installed") {
+        setSelectedPluginId(null);
+      }
       await loadAll();
     } catch (err) {
       setNotice(`卸载失败：${String(err)}`);
+    } finally {
+      setUninstallingId(null);
     }
   };
 
@@ -147,7 +453,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       setSources(updated);
       setNewSourceName("");
       setNewSourceUrl("");
-      setNotice("已添加商店源，正在重新拉取...");
+      setNotice("已添加商店源，正在刷新清单...");
       await loadAll();
     } catch (err) {
       setNotice(`添加源失败：${String(err)}`);
@@ -171,57 +477,396 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     try {
       const updated = await invoke<StoreSource[]>("remove_store", { id });
       setSources(updated);
+      setNotice("已移除自定义商店源");
       await loadAll();
     } catch (err) {
       setNotice(`移除源失败：${String(err)}`);
     }
   };
 
+  const resolvePluginIcon = (p: UnifiedPluginModel) =>
+    resolveFluentIconKind(
+      `plugin:${p.id}`,
+      p.id.includes("calculator") ? "calculator" : "plugin",
+      "plugin"
+    );
+
   return (
-    <div className="store-view">
-      <div className="store-subbar">
-        <div className="segmented-group">
+    <div className="store-nav-layout">
+      {/* 左侧 156px 分类导航栏 */}
+      <aside className="store-sidebar" aria-label="插件商店导航">
+        <div className="nav-group">
+          <div className="nav-group-label">发现</div>
           <button
             type="button"
-            className={`segmented-btn ${tab === "discover" ? "is-active" : ""}`}
-            onClick={() => setTab("discover")}
+            className={`nav-item ${activeNav === "all" && !selectedPlugin ? "is-active" : activeNav === "all" ? "is-active" : ""}`}
+            onClick={() => handleSelectNav("all")}
           >
-            发现插件 ({filteredCatalog.length})
+            <Compass size={15} />
+            <span>全部发现</span>
           </button>
-          <button
-            type="button"
-            className={`segmented-btn ${tab === "installed" ? "is-active" : ""}`}
-            onClick={() => setTab("installed")}
-          >
-            已安装 ({filteredInstalled.length})
-          </button>
-          <button
-            type="button"
-            className={`segmented-btn ${tab === "sources" ? "is-active" : ""}`}
-            onClick={() => setTab("sources")}
-          >
-            商店源 ({sources.length})
-          </button>
+          {categories.map((cat) => (
+            <button
+              key={cat.id}
+              type="button"
+              className={`nav-item ${activeNav === cat.id ? "is-active" : ""}`}
+              onClick={() => handleSelectNav(cat.id)}
+            >
+              {renderCategoryIcon(cat.id)}
+              <span>{cat.label}</span>
+            </button>
+          ))}
         </div>
 
-        <button
-          type="button"
-          className="fluent-btn"
-          onClick={loadAll}
-          disabled={loading}
-          title="刷新全部源"
-        >
-          <RefreshCw size={13} className={loading ? "spin" : ""} />
-          <span>刷新</span>
-        </button>
-      </div>
+        <div className="store-sidebar-divider" />
 
-      {notice && <div className="store-notice">{notice}</div>}
+        <div className="nav-group">
+          <div className="nav-group-label">管理</div>
+          <button
+            type="button"
+            className={`nav-item ${activeNav === "installed" ? "is-active" : ""}`}
+            onClick={() => handleSelectNav("installed")}
+          >
+            <Package size={15} />
+            <span className="nav-item-grow">已安装</span>
+            <span className="nav-count-badge">{installed.length}</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${activeNav === "sources" ? "is-active" : ""}`}
+            onClick={() => handleSelectNav("sources")}
+          >
+            <Globe size={15} />
+            <span>商店源管理</span>
+          </button>
+        </div>
+      </aside>
 
-      <div className="store-body">
-        {tab === "discover" && (
-          <>
-            {catalog.errors.length > 0 && (
+      {/* 右侧主内容区 */}
+      <section className="store-main">
+        {notice && <div className="store-notice">{notice}</div>}
+
+        {/* 1. 插件详情页 */}
+        {selectedPlugin ? (
+          <div className="store-detail-view">
+            <div className="store-detail-topbar">
+              <button
+                type="button"
+                className="fluent-btn"
+                onClick={() => {
+                  setSelectedPluginId(null);
+                  setConfirmUninstallId(null);
+                }}
+              >
+                <ArrowLeft size={13} />
+                <span>返回列表</span>
+              </button>
+
+              <div className="store-detail-badges">
+                <span className="store-pill">
+                  {getCategoryLabel(selectedPlugin.category)}
+                </span>
+                <span className="store-verified-badge">
+                  <ShieldCheck size={12} />
+                  <span>SHA-256 已校验</span>
+                </span>
+              </div>
+            </div>
+
+            <div className="fluent-card store-detail-hero">
+              <div className="store-detail-hero-left">
+                <div className="store-detail-icon">
+                  <FluentIcon
+                    kind={resolvePluginIcon(selectedPlugin)}
+                    size={48}
+                  />
+                </div>
+                <div className="store-detail-meta">
+                  <div className="store-detail-title-row">
+                    <h3>{selectedPlugin.name}</h3>
+                    <span className="store-pill">v{selectedPlugin.version}</span>
+                  </div>
+                  <div className="store-detail-sub">
+                    @{selectedPlugin.author} · {selectedPlugin.size}
+                  </div>
+                </div>
+              </div>
+
+              <div className="store-detail-actions">
+                {!selectedPlugin.installed ? (
+                  <button
+                    type="button"
+                    className="fluent-btn primary"
+                    disabled={installingId === selectedPlugin.id}
+                    onClick={() => handleInstall(selectedPlugin)}
+                  >
+                    <Download size={13} />
+                    <span>
+                      {installingId === selectedPlugin.id
+                        ? "校验安装中..."
+                        : "获取并安装"}
+                    </span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="fluent-btn primary"
+                      disabled={!selectedPlugin.enabled}
+                      title={
+                        selectedPlugin.enabled
+                          ? "打开并停靠至顶部输入框"
+                          : "请先启用该插件"
+                      }
+                      onClick={() =>
+                        onOpenPlugin(
+                          selectedPlugin.id,
+                          selectedPlugin.defaultFeatureCode
+                        )
+                      }
+                    >
+                      <ExternalLink size={13} />
+                      <span>打开</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="fluent-btn"
+                      disabled={togglingId === selectedPlugin.id}
+                      onClick={() => handleToggleEnabled(selectedPlugin)}
+                    >
+                      <span>
+                        {selectedPlugin.enabled ? "已启用" : "已禁用"}
+                      </span>
+                    </button>
+
+                    {confirmUninstallId === selectedPlugin.id ? (
+                      <div className="uninstall-confirm-group">
+                        <button
+                          type="button"
+                          className="fluent-btn danger-solid"
+                          disabled={uninstallingId === selectedPlugin.id}
+                          onClick={() => handleConfirmUninstall(selectedPlugin)}
+                        >
+                          {uninstallingId === selectedPlugin.id
+                            ? "卸载中..."
+                            : "确认卸载"}
+                        </button>
+                        <button
+                          type="button"
+                          className="fluent-btn"
+                          onClick={() => setConfirmUninstallId(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="text-danger-btn"
+                        onClick={() => setConfirmUninstallId(selectedPlugin.id)}
+                      >
+                        卸载
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="store-detail-columns">
+              {/* 左栏：简介 + 触发指令 */}
+              <div className="fluent-card store-detail-card">
+                <div className="store-detail-card-title">插件简介</div>
+                <p className="store-detail-body-text">
+                  {selectedPlugin.detailDescription}
+                </p>
+
+                <div
+                  className="store-detail-card-title"
+                  style={{ marginTop: 14 }}
+                >
+                  触发指令
+                </div>
+                {selectedPlugin.cmds.length === 0 &&
+                selectedPlugin.regexCmds.length === 0 ? (
+                  <div className="store-muted-hint">
+                    通过插件名称「{selectedPlugin.name}」搜索即可呼出
+                  </div>
+                ) : (
+                  <div className="store-trigger-list">
+                    {selectedPlugin.cmds.map((cmd) => (
+                      <span key={cmd} className="kbd-chip">
+                        {cmd}
+                      </span>
+                    ))}
+                    {selectedPlugin.regexCmds.map((rx, idx) => (
+                      <span
+                        key={`rx-${idx}`}
+                        className="regex-chip"
+                        title={`正则自动匹配：${rx}`}
+                      >
+                        /{rx}/
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 右栏：沙箱权限声明 + 来源与哈希 */}
+              <div className="fluent-card store-detail-card">
+                <div className="store-detail-card-title">沙箱权限声明</div>
+                {selectedPlugin.permissions.length === 0 ? (
+                  <div className="store-muted-hint">
+                    无需敏感系统权限，运行在纯静态沙箱内
+                  </div>
+                ) : (
+                  <ul className="store-perm-list">
+                    {selectedPlugin.permissions.map((perm) => {
+                      const info = PERMISSION_DESCRIPTIONS[perm] || {
+                        title: perm,
+                        desc: "自定义插件声明权限",
+                      };
+                      return (
+                        <li key={perm} className="store-perm-item">
+                          <ShieldCheck size={13} className="store-perm-icon" />
+                          <div>
+                            <div className="store-perm-name">{info.title}</div>
+                            <div className="store-perm-desc">{info.desc}</div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                <div className="store-detail-source-footer">
+                  <div className="store-source-line">
+                    <span>来源仓库</span>
+                    <strong>{selectedPlugin.sourceName}</strong>
+                  </div>
+                  <div className="store-source-line">
+                    <span>SHA-256</span>
+                    <code title={selectedPlugin.sha256}>
+                      {formatShaPreview(selectedPlugin.sha256)}
+                    </code>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : activeNav === "sources" ? (
+          /* 2. 去中心化商店源管理 */
+          <div className="store-sources-view">
+            <div className="store-pane-header">
+              <div>
+                <div className="settings-pane-title" style={{ marginBottom: 2 }}>
+                  商店源管理
+                </div>
+                <div className="store-pane-sub">
+                  支持添加任意静态 JSON 仓库源（~/.lukit/stores.json）
+                </div>
+              </div>
+              <button
+                type="button"
+                className="fluent-btn"
+                onClick={loadAll}
+                disabled={loading}
+              >
+                <RefreshCw size={13} className={loading ? "spin" : ""} />
+                <span>{loading ? "刷新中..." : "刷新清单"}</span>
+              </button>
+            </div>
+
+            <div className="store-sources-list">
+              {sources.map((s) => {
+                const isDefault = isDefaultSource(s);
+                return (
+                  <div key={s.id} className="fluent-card store-source-card">
+                    <div className="store-source-info">
+                      <div className="store-source-title-row">
+                        <Globe size={14} />
+                        <span className="store-source-name">{s.name}</span>
+                        {isDefault && (
+                          <span className="store-default-badge">默认源</span>
+                        )}
+                      </div>
+                      <div className="mono-url">{s.url}</div>
+                    </div>
+                    <div className="store-actions">
+                      <button
+                        type="button"
+                        className={`fluent-btn ${s.enabled ? "primary" : ""}`}
+                        onClick={() => handleToggleSource(s.id, !s.enabled)}
+                      >
+                        {s.enabled ? "已启用" : "已停用"}
+                      </button>
+                      {!isDefault && (
+                        <button
+                          type="button"
+                          className="fluent-btn danger"
+                          title="移除该自定义源"
+                          onClick={() => handleRemoveSource(s.id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <form className="fluent-card store-add-form" onSubmit={handleAddSource}>
+              <div className="store-detail-card-title" style={{ marginBottom: 8 }}>
+                添加去中心化商店源
+              </div>
+              <div className="store-add-inputs">
+                <input
+                  type="text"
+                  className="fluent-input store-add-name"
+                  placeholder="源名称（可选）"
+                  value={newSourceName}
+                  onChange={(e) => setNewSourceName(e.target.value)}
+                />
+                <input
+                  type="url"
+                  className="fluent-input store-add-url"
+                  placeholder="https://example.com/store.json"
+                  value={newSourceUrl}
+                  onChange={(e) => setNewSourceUrl(e.target.value)}
+                  required
+                />
+                <button type="submit" className="fluent-btn primary">
+                  <Plus size={13} />
+                  <span>添加源</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        ) : (
+          /* 3. 插件列表页（发现分类 / 已安装） */
+          <div className="store-list-view">
+            <div className="store-pane-header">
+              <div className="settings-pane-title" style={{ marginBottom: 0 }}>
+                {activeNav === "all"
+                  ? "全部发现"
+                  : activeNav === "installed"
+                  ? "已安装插件"
+                  : getCategoryLabel(activeNav)}
+              </div>
+              <button
+                type="button"
+                className="fluent-btn"
+                onClick={loadAll}
+                disabled={loading}
+                title="重新拉取远程商店清单"
+              >
+                <RefreshCw size={12} className={loading ? "spin" : ""} />
+                <span>刷新</span>
+              </button>
+            </div>
+
+            {catalog.errors.length > 0 && activeNav !== "installed" && (
               <div className="store-warn">
                 {catalog.errors.map((e, i) => (
                   <div key={i}>
@@ -230,150 +875,132 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                 ))}
               </div>
             )}
-            {filteredCatalog.length === 0 ? (
+
+            {/* 精选推荐横幅卡片（仅在「全部发现」且无搜索词时展示） */}
+            {featuredPlugin && (
+              <div
+                className="store-featured-banner"
+                onClick={() => setSelectedPluginId(featuredPlugin.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") setSelectedPluginId(featuredPlugin.id);
+                }}
+              >
+                <div className="store-featured-left">
+                  <div className="store-featured-icon">
+                    <FluentIcon
+                      kind={resolvePluginIcon(featuredPlugin)}
+                      size={36}
+                    />
+                  </div>
+                  <div className="store-featured-info">
+                    <div className="store-featured-kicker">
+                      <Sparkles size={11} />
+                      <span>精选推荐</span>
+                    </div>
+                    <div className="store-featured-title">
+                      {featuredPlugin.name}
+                      <span className="store-pill">
+                        v{featuredPlugin.version}
+                      </span>
+                    </div>
+                    <div className="store-featured-desc">
+                      {featuredPlugin.description}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="fluent-btn primary"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedPluginId(featuredPlugin.id);
+                  }}
+                >
+                  查看详情
+                </button>
+              </div>
+            )}
+
+            {visibleList.length === 0 ? (
               <div className="empty-state">
-                <span>{keyword ? "未找到匹配的插件" : "暂无可用插件"}</span>
+                <span>
+                  {keyword
+                    ? "未找到匹配的插件"
+                    : activeNav === "installed"
+                    ? "尚未安装任何插件"
+                    : loading
+                    ? "正在拉取商店清单..."
+                    : "该分类下暂无插件"}
+                </span>
               </div>
             ) : (
-              <div className="store-list">
-                {filteredCatalog.map((p) => (
-                  <div key={p.id} className="store-card">
-                    <div className="store-card-info">
-                      <div className="store-card-title">
-                        <span>{p.name}</span>
-                        <span className="store-pill">v{p.version}</span>
-                        <span className="store-pill">{p.sourceName}</span>
+              <div className="store-card-grid">
+                {visibleList.map((p) => (
+                  <div
+                    key={p.id}
+                    className="store-grid-card"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      setConfirmUninstallId(null);
+                      setSelectedPluginId(p.id);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        setConfirmUninstallId(null);
+                        setSelectedPluginId(p.id);
+                      }
+                    }}
+                  >
+                    <div className="store-grid-card-top">
+                      <div className="store-grid-icon">
+                        <FluentIcon kind={resolvePluginIcon(p)} size={36} />
                       </div>
-                      <div className="store-desc">{p.description}</div>
-                      {p.permissions.length > 0 && (
-                        <div className="perm-row">
-                          <ShieldCheck size={12} />
-                          <span>权限：{p.permissions.join(", ")}</span>
+                      <div className="store-grid-head">
+                        <div className="store-grid-title-row">
+                          <span className="store-grid-name">{p.name}</span>
+                          <span className="store-version-tag">v{p.version}</span>
                         </div>
+                        <div className="store-grid-desc">{p.description}</div>
+                      </div>
+                    </div>
+
+                    <div className="store-grid-footer">
+                      <span className="store-grid-meta">
+                        @{p.author} · {getCategoryLabel(p.category)}
+                      </span>
+                      {p.installed ? (
+                        <button
+                          type="button"
+                          className="store-quick-btn is-installed"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedPluginId(p.id);
+                          }}
+                        >
+                          <Check size={11} />
+                          <span>{p.enabled ? "已安装" : "已禁用"}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="store-quick-btn is-primary"
+                          disabled={installingId === p.id}
+                          onClick={(e) => handleInstall(p, e)}
+                        >
+                          {installingId === p.id ? "安装中..." : "获取"}
+                        </button>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      className={`fluent-btn ${p.installed ? "" : "primary"}`}
-                      disabled={installingId === p.id}
-                      onClick={() => handleInstall(p)}
-                    >
-                      {p.installed ? (
-                        <>
-                          <Check size={13} />
-                          <span>重装</span>
-                        </>
-                      ) : (
-                        <>
-                          <Download size={13} />
-                          <span>
-                            {installingId === p.id ? "校验中..." : "安装"}
-                          </span>
-                        </>
-                      )}
-                    </button>
                   </div>
                 ))}
               </div>
             )}
-          </>
-        )}
-
-        {tab === "installed" && (
-          <div className="store-list">
-            {filteredInstalled.length === 0 ? (
-              <div className="empty-state">
-                <span>{keyword ? "未找到匹配的已安装插件" : "尚未安装插件"}</span>
-              </div>
-            ) : (
-              filteredInstalled.map((p) => (
-                <div key={p.id} className="store-card">
-                  <div className="store-card-info">
-                    <div className="store-card-title">
-                      <span>{p.name}</span>
-                      <span className="store-pill">v{p.version}</span>
-                      <span className="store-pill">{p.featureCount} 触发词</span>
-                    </div>
-                    <div className="store-desc">{p.description || p.id}</div>
-                  </div>
-                  <div className="store-actions">
-                    <button
-                      type="button"
-                      className={`fluent-btn ${p.enabled ? "primary" : ""}`}
-                      onClick={() => handleToggleInstalled(p.id, !p.enabled)}
-                    >
-                      {p.enabled ? "已启用" : "已禁用"}
-                    </button>
-                    <button
-                      type="button"
-                      className="fluent-btn danger"
-                      onClick={() => handleUninstall(p.id)}
-                      title="卸载插件"
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
           </div>
         )}
-
-        {tab === "sources" && (
-          <div className="store-list">
-            <form className="source-form" onSubmit={handleAddSource}>
-              <input
-                type="text"
-                className="source-input"
-                placeholder="源名称"
-                value={newSourceName}
-                onChange={(e) => setNewSourceName(e.target.value)}
-              />
-              <input
-                type="url"
-                className="source-input url"
-                placeholder="https://example.com/store.json"
-                value={newSourceUrl}
-                onChange={(e) => setNewSourceUrl(e.target.value)}
-                required
-              />
-              <button type="submit" className="fluent-btn primary">
-                <Plus size={13} />
-                <span>添加</span>
-              </button>
-            </form>
-
-            {sources.map((s) => (
-              <div key={s.id} className="store-card">
-                <div className="store-card-info">
-                  <div className="store-card-title">
-                    <Globe size={13} />
-                    <span>{s.name}</span>
-                  </div>
-                  <div className="store-desc">{s.url}</div>
-                </div>
-                <div className="store-actions">
-                  <button
-                    type="button"
-                    className={`fluent-btn ${s.enabled ? "primary" : ""}`}
-                    onClick={() => handleToggleSource(s.id, !s.enabled)}
-                  >
-                    {s.enabled ? "启用中" : "已停用"}
-                  </button>
-                  <button
-                    type="button"
-                    className="fluent-btn danger"
-                    onClick={() => handleRemoveSource(s.id)}
-                    title="删除源"
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      </section>
     </div>
   );
 };

@@ -512,7 +512,12 @@ export function App() {
           }}
         />
       ) : mode === "store" ? (
-        <PluginStoreView filterQuery={pluginInput} />
+        <PluginStoreView
+          filterQuery={pluginInput}
+          onOpenPlugin={(pluginId, featureCode) =>
+            executeItem(`plugin:${pluginId}:${featureCode || "default"}`)
+          }
+        />
       ) : mode === "plugin" && activePlugin ? (
         <PluginHostView
           session={activePlugin}
