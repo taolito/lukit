@@ -289,3 +289,48 @@ await lukit.window.open({
 await lukit.window.setBounds({ width: 960, height: 260 });
 await lukit.window.close();
 ```
+
+### 8.4 为单个功能（Feature）声明独立窗口与专属快捷键
+
+多功能插件 可在 `features[]` 中为**每个具体功能**单独声明 `windowMode` 与 `suggestedShortcut`，用户可在插件详情页按功能独立绑定全局快捷键（配置键格式为 `"<plugin_id>:<feature_code>"`）：
+
+```json
+{
+  "id": "lukit-toolbox",
+  "name": "效率工具箱",
+  "version": "1.0.0",
+  "permissions": ["window.create", "window.overlay", "clipboardHistory.read", "window.hideAndPaste", "screen.capture"],
+  "features": [
+    {
+      "code": "clipboard-bar",
+      "explain": "底部横向剪贴板条",
+      "cmds": ["clip", "剪贴板"],
+      "suggestedShortcut": "Ctrl+Shift+V",
+      "windowMode": {
+        "mode": "bottom-dock",
+        "entry": "clipboard-bar.html",
+        "height": 240,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "hideOnBlur": true,
+        "hideMainWindow": true
+      }
+    },
+    {
+      "code": "snap-color",
+      "explain": "全屏截图与取色",
+      "cmds": ["snap", "截图"],
+      "suggestedShortcut": "Ctrl+Shift+A",
+      "windowMode": {
+        "mode": "fullscreen-overlay",
+        "entry": "snap.html",
+        "transparent": true,
+        "alwaysOnTop": true,
+        "hideMainWindow": true
+      }
+    }
+  ]
+}
+```
+
+当用户按下 `Ctrl+Shift+V` 时，宿主会直接切换 `clipboard-bar` 对应的屏幕底部横条独立窗口（已开则收起，未开则弹出），并通过 `lukit.getWindowContext()` 注入 `{ standalone: true, pluginId: "lukit-toolbox", featureCode: "clipboard-bar", mode: "bottom-dock" }`。

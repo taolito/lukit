@@ -75,6 +75,16 @@ export interface StoreCatalogResponse {
   errors: StoreFetchError[];
 }
 
+export interface InstalledPluginFeatureSummary {
+  code: string;
+  explain: string;
+  cmds: string[];
+  regexCmds: string[];
+  windowMode?: PluginWindowSpec | null;
+  suggestedShortcut?: string | null;
+  boundShortcut?: string | null;
+}
+
 export interface InstalledPluginSummary {
   id: string;
   name: string;
@@ -92,4 +102,5 @@ export interface InstalledPluginSummary {
   windowMode?: PluginWindowSpec | null;
   suggestedShortcut?: string | null;
   boundShortcut?: string | null;
+  features?: InstalledPluginFeatureSummary[];
 }

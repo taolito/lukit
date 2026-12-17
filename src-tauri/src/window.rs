@@ -30,6 +30,7 @@ pub struct PluginWindowOptions {
     pub mode: String,
     pub entry: String,
     pub label_suffix: Option<String>,
+    pub feature_code: Option<String>,
     pub title: Option<String>,
     pub width: Option<f64>,
     pub height: Option<f64>,
@@ -200,11 +201,12 @@ pub fn compute_plugin_window_rect(
     }
 }
 
-fn build_standalone_init_script(plugin_id: &str, label: &str, mode: &str) -> String {
+fn build_standalone_init_script(plugin_id: &str, label: &str, mode: &str, feature_code: Option<&str>) -> String {
     let ctx = json!({
         "pluginId": plugin_id,
         "label": label,
         "mode": mode,
+        "featureCode": feature_code,
     });
     let esc_guard = if mode == "fullscreen-overlay" {
         r#"
@@ -361,7 +363,7 @@ pub fn open_plugin_window(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("Lukit · {plugin_id}"));
 
-    let init_script = build_standalone_init_script(plugin_id, &label, mode);
+    let init_script = build_standalone_init_script(plugin_id, &label, mode, opts.feature_code.as_deref());
 
     let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
         .title(&title)
@@ -494,15 +496,17 @@ pub fn list_plugin_windows(app: &AppHandle, plugin_id: &str) -> LukitResult<Vec<
     Ok(list)
 }
 
-/// 由全局快捷键触发：若插件声明了 windowMode，则直接切换其独立窗口（已开则关，未开则开）
+/// 由全局快捷键或搜索触发：按插件或指定功能切换独立窗口（该目标窗口已开则关，未开则开）
 pub fn toggle_plugin_window_for_manifest(
     app: &AppHandle,
     manifest: &PluginManifest,
+    feature_code: Option<&str>,
     spec: &PluginWindowSpec,
 ) -> LukitResult<bool> {
-    let existing = list_plugin_windows(app, &manifest.id)?;
-    if !existing.is_empty() {
-        let _ = close_plugin_windows(app, &manifest.id, None)?;
+    let clean_feature = feature_code.map(str::trim).filter(|s| !s.is_empty());
+    let target_label = build_plugin_window_label(&manifest.id, clean_feature);
+    if let Some(existing) = app.get_webview_window(&target_label) {
+        let _ = existing.close();
         return Ok(false);
     }
 
@@ -518,11 +522,23 @@ pub fn toggle_plugin_window_for_manifest(
             }
         });
 
+    let feature_title = clean_feature
+        .and_then(|fc| manifest.features.iter().find(|f| f.code == fc))
+        .map(|f| {
+            if f.explain.is_empty() {
+                manifest.name.clone()
+            } else {
+                format!("{} · {}", manifest.name, f.explain)
+            }
+        })
+        .unwrap_or_else(|| manifest.name.clone());
+
     let opts = PluginWindowOptions {
         mode: spec.mode.clone(),
         entry,
-        label_suffix: None,
-        title: Some(manifest.name.clone()),
+        label_suffix: clean_feature.map(str::to_string),
+        feature_code: clean_feature.map(str::to_string),
+        title: Some(feature_title),
         width: spec.width,
         height: spec.height,
         x: None,

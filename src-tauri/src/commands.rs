@@ -21,7 +21,8 @@ use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::gateway::dispatch_plugin_action_async;
 use crate::plugin::manifest::{
-    build_indexed_plugins, list_installed_summaries, scan_installed_manifests, validate_plugin_id,
+    build_indexed_plugins, build_installed_summary, format_shortcut_target,
+    list_installed_summaries, parse_shortcut_target, scan_installed_manifests, validate_plugin_id,
     InstalledPluginSummary, PluginManifest,
 };
 use crate::plugin::protocol::build_plugin_entry_url;
@@ -358,13 +359,23 @@ pub async fn execute_item(
         let plugin_id = parts.next().unwrap_or("");
         let feature_code = parts.next().unwrap_or("default");
 
-        // 若插件声明了独立窗口模式且具备对应权限，直接以独立窗口拉起（如全屏截图遮罩 / 底部剪贴板条）
+        // 若目标功能或插件声明了独立窗口模式且具备对应权限，直接以独立窗口拉起（如全屏截图遮罩 / 底部剪贴板条）
         let manifest_path = state.paths.plugin_dir(plugin_id).join("manifest.json");
         if let Ok(raw) = fs::read_to_string(&manifest_path) {
             if let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw) {
-                if let Some(spec) = manifest.window_mode.as_ref() {
+                let feature_spec = manifest
+                    .features
+                    .iter()
+                    .find(|f| f.code == feature_code)
+                    .and_then(|f| f.window_mode.as_ref());
+                if let Some(spec) = feature_spec.or(manifest.window_mode.as_ref()) {
                     if manifest_allows_standalone_window(&manifest, &spec.mode) {
-                        window::toggle_plugin_window_for_manifest(&app, &manifest, spec)?;
+                        let fc_opt = if feature_code == "default" {
+                            None
+                        } else {
+                            Some(feature_code)
+                        };
+                        window::toggle_plugin_window_for_manifest(&app, &manifest, fc_opt, spec)?;
                         return Ok(ExecuteResponse {
                             item_id: item.id,
                             message: format!("已启动独立窗口插件 {}", manifest.name),
@@ -550,48 +561,12 @@ pub async fn install_store_plugin(
 
     hot_reload_plugins(&app, &state)?;
 
-    let mut cmds = Vec::new();
-    let mut regex_cmds = Vec::new();
-    for feat in &manifest.features {
-        for c in &feat.cmds {
-            if !cmds.contains(c) {
-                cmds.push(c.clone());
-            }
-        }
-        for r in &feat.regex_cmds {
-            if !regex_cmds.contains(r) {
-                regex_cmds.push(r.clone());
-            }
-        }
-    }
-    let default_feature_code = manifest
-        .features
-        .first()
-        .map(|f| f.code.clone())
-        .unwrap_or_else(|| "default".to_string());
-
-    Ok(InstalledPluginSummary {
-        id: manifest.id,
-        name: manifest.name,
-        version: manifest.version,
-        description: manifest.description,
-        author: manifest.author,
-        permissions: manifest.permissions,
-        enabled: true,
-        feature_count: manifest.features.len().max(1),
-        cmds,
-        regex_cmds,
-        default_feature_code,
-        settings_schema: manifest.settings_schema,
-        has_sidecar: manifest.sidecar.is_some(),
-        window_mode: manifest.window_mode,
-        suggested_shortcut: manifest.suggested_shortcut,
-        bound_shortcut: state
-            .config
-            .lock()
-            .ok()
-            .and_then(|c| c.plugin_shortcuts.get(&plugin.id).cloned()),
-    })
+    let shortcuts = state
+        .config
+        .lock()
+        .map(|c| c.plugin_shortcuts.clone())
+        .unwrap_or_default();
+    Ok(build_installed_summary(manifest, true, &shortcuts))
 }
 
 #[tauri::command]
@@ -653,7 +628,10 @@ pub fn uninstall_plugin(
 
     let shortcuts = {
         let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
-        if cfg.plugin_shortcuts.remove(&plugin_id).is_some() {
+        let before = cfg.plugin_shortcuts.len();
+        cfg.plugin_shortcuts
+            .retain(|k, _| parse_shortcut_target(k).0 != plugin_id);
+        if cfg.plugin_shortcuts.len() != before {
             let _ = save_config(&state.paths, &cfg);
             #[cfg(desktop)]
             {
@@ -715,11 +693,20 @@ pub fn update_hotkey(
 #[tauri::command]
 pub fn set_plugin_shortcut(
     plugin_id: String,
+    feature_code: Option<String>,
     hotkey: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
     validate_plugin_id(&plugin_id)?;
+    let clean_feature = feature_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(fc) = clean_feature {
+        validate_plugin_id(fc)?;
+    }
+    let target_key = format_shortcut_target(&plugin_id, clean_feature);
 
     #[cfg(desktop)]
     {
@@ -733,7 +720,7 @@ pub fn set_plugin_shortcut(
         let prev_cfg = {
             let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
             if let Some((_, ref canonical)) = normalized {
-                check_shortcut_conflict(&cfg, Some(&plugin_id), canonical)?;
+                check_shortcut_conflict(&cfg, Some(&target_key), canonical)?;
             }
             cfg.clone()
         };
@@ -742,7 +729,7 @@ pub fn set_plugin_shortcut(
         if let Some((sc, canonical)) = normalized {
             next_cfg
                 .plugin_shortcuts
-                .insert(plugin_id.clone(), canonical.clone());
+                .insert(target_key.clone(), canonical.clone());
             // 先试注册目标快捷键确保未被外部应用占用
             let _ = app.global_shortcut().unregister_all();
             if let Err(err) = app.global_shortcut().register(sc) {
@@ -753,7 +740,7 @@ pub fn set_plugin_shortcut(
             }
             let _ = reregister_all_shortcuts(&app, &next_cfg);
         } else {
-            next_cfg.plugin_shortcuts.remove(&plugin_id);
+            next_cfg.plugin_shortcuts.remove(&target_key);
             let _ = reregister_all_shortcuts(&app, &next_cfg);
         }
 
@@ -765,7 +752,7 @@ pub fn set_plugin_shortcut(
 
     #[cfg(not(desktop))]
     {
-        let _ = (hotkey, app, state);
+        let _ = (target_key, hotkey, app, state);
         Err(LukitError::InvalidHotkey("当前平台不支持全局快捷键".to_string()))
     }
 }
@@ -1110,53 +1097,16 @@ pub async fn import_local_plugin_package(
 
     hot_reload_plugins(&app, &state)?;
 
-    let mut cmds = Vec::new();
-    let mut regex_cmds = Vec::new();
-    for feat in &manifest.features {
-        for c in &feat.cmds {
-            if !cmds.contains(c) {
-                cmds.push(c.clone());
-            }
-        }
-        for r in &feat.regex_cmds {
-            if !regex_cmds.contains(r) {
-                regex_cmds.push(r.clone());
-            }
-        }
-    }
-    let default_feature_code = manifest
-        .features
-        .first()
-        .map(|f| f.code.clone())
-        .unwrap_or_else(|| "default".to_string());
-
-    let bound_shortcut = state
+    let shortcuts = state
         .config
         .lock()
-        .ok()
-        .and_then(|c| c.plugin_shortcuts.get(&manifest.id).cloned());
+        .map(|c| c.plugin_shortcuts.clone())
+        .unwrap_or_default();
 
     Ok(LocalImportResult {
         canceled: false,
         upgraded,
-        plugin: Some(InstalledPluginSummary {
-            id: manifest.id,
-            name: manifest.name,
-            version: manifest.version,
-            description: manifest.description,
-            author: manifest.author,
-            permissions: manifest.permissions,
-            enabled: true,
-            feature_count: manifest.features.len().max(1),
-            cmds,
-            regex_cmds,
-            default_feature_code,
-            settings_schema: manifest.settings_schema,
-            has_sidecar: manifest.sidecar.is_some(),
-            window_mode: manifest.window_mode,
-            suggested_shortcut: manifest.suggested_shortcut,
-            bound_shortcut,
-        }),
+        plugin: Some(build_installed_summary(manifest, true, &shortcuts)),
     })
 }
 
@@ -1265,5 +1215,18 @@ mod auto_sync_tests {
         assert!(check_shortcut_conflict(&cfg, None, "Ctrl+Shift+V").is_err());
         // 不冲突的新快捷键通过
         assert!(check_shortcut_conflict(&cfg, Some("snap"), "Ctrl+Shift+A").is_ok());
+
+        // 功能级快捷键目标（<plugin_id>:<feature_code>）冲突检测与解析
+        let feat_key = format_shortcut_target("toolbox", Some("clipboard-bar"));
+        assert_eq!(feat_key, "toolbox:clipboard-bar");
+        assert_eq!(parse_shortcut_target(&feat_key), ("toolbox", Some("clipboard-bar")));
+        assert_eq!(parse_shortcut_target("toolbox"), ("toolbox", None));
+
+        cfg.plugin_shortcuts
+            .insert(feat_key.clone(), "Alt+V".to_string());
+        // 同一插件的另一功能不能与 clipboard-bar 冲突
+        assert!(check_shortcut_conflict(&cfg, Some("toolbox:snap"), "Alt+V").is_err());
+        // 同一功能覆盖自身允许
+        assert!(check_shortcut_conflict(&cfg, Some(&feat_key), "Alt+V").is_ok());
     }
 }

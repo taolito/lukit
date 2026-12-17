@@ -820,6 +820,12 @@ pub async fn dispatch_plugin_action_async(
                     .get("label")
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
+                feature_code: payload
+                    .get("featureCode")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 title: payload
                     .get("title")
                     .and_then(|v| v.as_str())
