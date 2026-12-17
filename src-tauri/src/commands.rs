@@ -292,6 +292,7 @@ pub fn update_config(
 #[tauri::command]
 pub async fn execute_item(
     id: String,
+    as_admin: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<ExecuteResponse> {
@@ -398,15 +399,24 @@ pub async fn execute_item(
         });
     }
 
+    let elevate = as_admin.unwrap_or(false);
     if let Some(exec) = item.exec.as_deref() {
-        scanner::launch_app(exec, &item.args, item.working_dir.as_deref())?;
+        if elevate {
+            scanner::launch_app_as_admin(exec, &item.args, item.working_dir.as_deref())?;
+        } else {
+            scanner::launch_app(exec, &item.args, item.working_dir.as_deref())?;
+        }
     }
 
     window::hide_launcher(&app)?;
 
     Ok(ExecuteResponse {
         item_id: item.id,
-        message: format!("已启动 {}", item.title),
+        message: if elevate {
+            format!("已以管理员权限启动 {}", item.title)
+        } else {
+            format!("已启动 {}", item.title)
+        },
         should_hide: true,
         open_view: None,
         plugin_session: None,

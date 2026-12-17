@@ -94,6 +94,6 @@ export const DEFAULT_CONFIG: LukitConfig = {
     s3AccessKey: "",
     s3SecretKey: "",
   },
-  launchAtLogin: false,
+  launchAtLogin: true,
   pluginShortcuts: {},
 };

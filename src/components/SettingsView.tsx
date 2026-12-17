@@ -797,7 +797,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               title="开机自动启动"
               description={
                 autostartNotice ||
-                "登录系统时自动在后台静默启动 Lukit 并驻留系统托盘，随时响应全局快捷键"
+                "默认开启，可随时自定义关闭；登录系统时自动在后台静默启动并驻留系统托盘"
               }
               action={
                 <WinToggleSwitch
@@ -1343,6 +1343,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="win-kbd-group">
                   <kbd className="win-kbd">Esc</kbd>
                   <kbd className="win-kbd">Backspace</kbd>
+                </div>
+              }
+            />
+
+            <SettingsCard
+              icon={<ShieldCheck size={16} />}
+              title="以管理员权限打开所选应用"
+              description="在搜索结果或最近打开磁贴上按住 Ctrl 配合回车或单击，直接以管理员身份提权运行"
+              action={
+                <div className="win-kbd-group">
+                  <kbd className="win-kbd">Ctrl</kbd>
+                  <kbd className="win-kbd">Enter</kbd>
+                  <span style={{ fontSize: 11, color: "var(--text-tertiary)", margin: "0 2px" }}>/</span>
+                  <kbd className="win-kbd">Ctrl</kbd>
+                  <kbd className="win-kbd">单击</kbd>
                 </div>
               }
             />
