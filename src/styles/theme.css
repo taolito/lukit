@@ -2564,3 +2564,51 @@ body,
   align-items: center;
   gap: 7px;
 }
+
+/* === Scheduled Auto-Sync Box === */
+.win-sync-schedule-box {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--stroke-soft);
+  background: var(--layer-sub);
+}
+
+.win-sync-schedule-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.win-sync-schedule-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.win-sync-schedule-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.win-sync-schedule-desc {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.win-sync-schedule-freq {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--stroke-divider);
+}

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
+  Clock,
   Cloud,
   CloudDownload,
   CloudUpload,
@@ -123,6 +124,10 @@ const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[] }> = 
       "密钥",
       "隐私",
       "aes",
+      "定时",
+      "自动同步",
+      "频率",
+      "interval",
       "sync",
       "crypto",
     ],
@@ -459,6 +464,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     });
   };
 
+  const handleToggleAutoSync = (autoSyncEnabled: boolean) => {
+    onUpdateConfig({
+      ...config,
+      webdav: buildMergedWebDav({ autoSyncEnabled }),
+    });
+  };
+
+  const handleAutoSyncIntervalChange = (autoSyncIntervalMinutes: number) => {
+    onUpdateConfig({
+      ...config,
+      webdav: buildMergedWebDav({ autoSyncIntervalMinutes }),
+    });
+  };
+
   const handleSyncOrSave = async () => {
     const nextWebdav = buildMergedWebDav({ enabled: true });
     await onUpdateConfig({ ...config, webdav: nextWebdav });
@@ -597,6 +616,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const syncEnabled = Boolean(config.webdav?.enabled);
   const activeMeta = PROTOCOL_META[activeProtocol];
+  const autoSyncEnabled = Boolean(config.webdav?.autoSyncEnabled);
+  const autoSyncInterval = [15, 30, 60, 360, 1440].includes(
+    config.webdav?.autoSyncIntervalMinutes
+  )
+    ? config.webdav.autoSyncIntervalMinutes
+    : 30;
+  const autoSyncIntervalText =
+    autoSyncInterval >= 60
+      ? `${autoSyncInterval / 60} 小时`
+      : `${autoSyncInterval} 分钟`;
 
   return (
     <div className="win-settings-layout">
@@ -958,6 +987,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </>
               )}
+
+              <div className="win-sync-schedule-box">
+                <div className="win-sync-schedule-head">
+                  <div className="win-sync-schedule-info">
+                    <div className="win-sync-schedule-title">
+                      <Clock size={13} />
+                      <span>定时自动同步</span>
+                    </div>
+                    <div className="win-sync-schedule-desc">
+                      {autoSyncEnabled
+                        ? activeProtocol === "webdav"
+                          ? `已开启：每 ${autoSyncIntervalText} 后台静默加密推送至 WebDAV`
+                          : `已开启定时配置（每 ${autoSyncIntervalText}），当前协议原生直连接入后自动生效`
+                        : "开启后按设定间隔在后台自动加密推送，无需手动点击"}
+                    </div>
+                  </div>
+                  <WinToggleSwitch
+                    checked={autoSyncEnabled}
+                    onChange={handleToggleAutoSync}
+                    ariaLabel="定时自动同步"
+                  />
+                </div>
+                {autoSyncEnabled && (
+                  <div className="win-sync-schedule-freq">
+                    <span className="win-sync-scope-label">同步频率</span>
+                    <SegmentedControl<number>
+                      value={autoSyncInterval}
+                      onChange={handleAutoSyncIntervalChange}
+                      options={[
+                        { value: 15, label: "15 分钟" },
+                        { value: 30, label: "30 分钟" },
+                        { value: 60, label: "1 小时" },
+                        { value: 360, label: "6 小时" },
+                        { value: 1440, label: "24 小时" },
+                      ]}
+                    />
+                  </div>
+                )}
+              </div>
 
               <div className="win-sync-footer">
                 <div className="win-sync-scope">

@@ -978,3 +978,92 @@ pub async fn import_local_plugin_package(
         }),
     })
 }
+
+/// 判断当前时刻是否到达定时同步触发条件
+pub fn is_auto_sync_due(webdav: &WebDavConfig, now_unix_secs: u64) -> bool {
+    if !webdav.enabled || !webdav.auto_sync_enabled {
+        return false;
+    }
+    if webdav.protocol != "webdav" || webdav.url.trim().is_empty() {
+        return false;
+    }
+    let interval_secs = webdav.auto_sync_interval_minutes.clamp(5, 1440) * 60;
+    let last = webdav.last_sync_at.unwrap_or(0);
+    now_unix_secs.saturating_sub(last) >= interval_secs
+}
+
+/// 后台定时同步调度器：每 60 秒检查一次配置，到达间隔且启用 WebDAV 时自动加密推送
+pub fn spawn_background_auto_sync(app: AppHandle) {
+    std::thread::spawn(move || {
+        use tauri::Emitter;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let snapshot = {
+                let state = app.state::<AppState>();
+                let Ok(guard) = state.config.lock() else {
+                    continue;
+                };
+                if !is_auto_sync_due(&guard.webdav, now_secs) {
+                    continue;
+                }
+                (state.paths.clone(), guard.clone())
+            };
+
+            let (paths, cfg) = snapshot;
+            let result = tauri::async_runtime::block_on(sync::push_sync_bundle(&paths, &cfg));
+            match result {
+                Ok(report) => {
+                    let state = app.state::<AppState>();
+                    let updated_cfg = if let Ok(mut guard) = state.config.lock() {
+                        guard.webdav.last_sync_at = Some(report.synced_at);
+                        let _ = save_config(&state.paths, &guard);
+                        Some(guard.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(next_cfg) = updated_cfg {
+                        let _ = app.emit("lukit:auto-sync-completed", &next_cfg);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[lukit] background auto-sync skipped/failed: {err}");
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod auto_sync_tests {
+    use super::*;
+
+    #[test]
+    fn test_auto_sync_due_logic() {
+        let mut cfg = WebDavConfig::default();
+        cfg.enabled = true;
+        cfg.auto_sync_enabled = true;
+        cfg.protocol = "webdav".to_string();
+        cfg.url = "https://dav.example.com/dav".to_string();
+        cfg.auto_sync_interval_minutes = 30;
+        cfg.last_sync_at = Some(1000);
+
+        // 未到 30 分钟（1800 秒）
+        assert!(!is_auto_sync_due(&cfg, 2000));
+        // 到达 30 分钟
+        assert!(is_auto_sync_due(&cfg, 2800));
+
+        // 关闭定时开关
+        cfg.auto_sync_enabled = false;
+        assert!(!is_auto_sync_due(&cfg, 5000));
+
+        // 切换到非 WebDAV 协议不触发 WebDAV 推送
+        cfg.auto_sync_enabled = true;
+        cfg.protocol = "git".to_string();
+        assert!(!is_auto_sync_due(&cfg, 5000));
+    }
+}

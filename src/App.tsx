@@ -278,6 +278,7 @@ export function App() {
     let unlistenShown: (() => void) | undefined;
     let unlistenIndex: (() => void) | undefined;
     let unlistenOpenView: (() => void) | undefined;
+    let unlistenAutoSync: (() => void) | undefined;
 
     listen<number>("lukit://window-shown", (event) => {
       const elapsedMs = typeof event.payload === "number" ? event.payload : Number.MAX_SAFE_INTEGER;
@@ -336,10 +337,19 @@ export function App() {
       unlistenIndex = fn;
     });
 
+    listen<LukitConfig>("lukit:auto-sync-completed", (event) => {
+      if (event.payload) {
+        setConfig(event.payload);
+      }
+    }).then((fn) => {
+      unlistenAutoSync = fn;
+    });
+
     return () => {
       unlistenShown?.();
       unlistenIndex?.();
       unlistenOpenView?.();
+      unlistenAutoSync?.();
     };
   }, [loadRecent, runSearch, syncWindowHeight]);
 

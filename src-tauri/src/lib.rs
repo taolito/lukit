@@ -231,6 +231,7 @@ pub fn run() {
                     eprintln!("[lukit] failed to register global shortcut: {err}");
                 }
                 spawn_background_app_scan(app.handle().clone());
+                commands::spawn_background_auto_sync(app.handle().clone());
                 spawn_clipboard_watcher(clipboard_watcher_store);
                 Ok(())
             });
