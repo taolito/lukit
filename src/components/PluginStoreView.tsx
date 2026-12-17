@@ -21,6 +21,8 @@ import {
 import { FluentIcon, resolveFluentIconKind } from "./FluentIcons";
 import type {
   InstalledPluginSummary,
+  PluginSettingField,
+  PluginSettingsPayload,
   StoreCatalogResponse,
   StorePluginView,
   StoreSource,
@@ -47,6 +49,8 @@ interface UnifiedPluginModel {
   installed: boolean;
   enabled: boolean;
   defaultFeatureCode: string;
+  settingsSchema: PluginSettingField[];
+  hasSidecar: boolean;
   remoteEntry: StorePluginView | null;
 }
 
@@ -129,6 +133,22 @@ const PERMISSION_DESCRIPTIONS: Record<
   "screen.capture": {
     title: "屏幕截图",
     desc: "截取当前屏幕或指定区域图像用于扫码、识别或标注",
+  },
+  "secrets.use": {
+    title: "使用托管凭证占位符",
+    desc: "在 http.fetch 中使用 {{secret:key}} 占位符，由宿主自动注入且不暴露明文",
+  },
+  "secrets.manage": {
+    title: "请求宿主录入/删除凭证",
+    desc: "唤起宿主原生加密录入框保存凭证至本地保险库",
+  },
+  "secrets.read": {
+    title: "读取托管凭证明文（高权限）",
+    desc: "允许该插件直接读取其名下在宿主保险库中托管的明文凭证",
+  },
+  "sidecar.exec": {
+    title: "运行原生 Sidecar 扩展",
+    desc: "通过受控 JSON-RPC 2.0 协议调用插件自带的 bin/ 本地可执行程序",
   },
   "fs.read": {
     title: "读取私有数据",
@@ -241,6 +261,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
 
   const [newSourceName, setNewSourceName] = useState("");
   const [newSourceUrl, setNewSourceUrl] = useState("");
+  const [pluginSettings, setPluginSettings] =
+    useState<PluginSettingsPayload | null>(null);
+  const [settingsDraft, setSettingsDraft] = useState<Record<string, unknown>>(
+    {}
+  );
+  const [savingSettings, setSavingSettings] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -301,6 +327,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         installed: Boolean(local) || p.installed,
         enabled: local ? local.enabled : p.enabled,
         defaultFeatureCode: local?.defaultFeatureCode || "default",
+        settingsSchema: local?.settingsSchema ?? [],
+        hasSidecar: Boolean(local?.hasSidecar),
         remoteEntry: p,
       };
     });
@@ -345,6 +373,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         installed: true,
         enabled: item.enabled,
         defaultFeatureCode: item.defaultFeatureCode || "default",
+        settingsSchema: item.settingsSchema ?? [],
+        hasSidecar: Boolean(item.hasSidecar),
         remoteEntry: remote,
       };
     });
@@ -408,6 +438,56 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       null
     );
   }, [selectedPluginId, discoverModels, installedModels]);
+
+  useEffect(() => {
+    if (
+      !selectedPlugin ||
+      !selectedPlugin.installed ||
+      selectedPlugin.settingsSchema.length === 0
+    ) {
+      setPluginSettings(null);
+      setSettingsDraft({});
+      return;
+    }
+    let active = true;
+    invoke<PluginSettingsPayload>("get_plugin_settings", {
+      pluginId: selectedPlugin.id,
+    })
+      .then((res) => {
+        if (!active) return;
+        setPluginSettings(res);
+        setSettingsDraft(res.values || {});
+      })
+      .catch(() => {
+        if (!active) return;
+        setPluginSettings(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedPlugin]);
+
+  const handleSavePluginSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedPlugin || savingSettings) return;
+    setSavingSettings(true);
+    try {
+      const updated = await invoke<PluginSettingsPayload>(
+        "save_plugin_settings",
+        {
+          pluginId: selectedPlugin.id,
+          values: settingsDraft,
+        }
+      );
+      setPluginSettings(updated);
+      setSettingsDraft(updated.values || {});
+      setNotice(`已保存「${selectedPlugin.name}」的插件配置`);
+    } catch (err) {
+      setNotice(`保存插件配置失败：${String(err)}`);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
 
   const handleSelectNav = (nav: StoreNavKey) => {
     setActiveNav(nav);
@@ -808,6 +888,113 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {pluginSettings && pluginSettings.schema.length > 0 && (
+              <form
+                className="fluent-card store-settings-card"
+                onSubmit={handleSavePluginSettings}
+              >
+                <div className="store-pane-header">
+                  <div className="store-detail-card-title">
+                    插件配置（声明式表单）
+                  </div>
+                  <button
+                    type="submit"
+                    className="fluent-btn primary"
+                    disabled={savingSettings}
+                  >
+                    {savingSettings ? "保存中..." : "保存配置"}
+                  </button>
+                </div>
+                <div className="store-settings-list">
+                  {pluginSettings.schema.map((field) => {
+                    const masked = pluginSettings.secretPreviews?.[field.key];
+                    const curVal = settingsDraft[field.key];
+                    return (
+                      <label key={field.key} className="store-settings-field">
+                        <div className="store-settings-label-row">
+                          <span className="store-settings-label">
+                            {field.label}
+                          </span>
+                          {field.secret && (
+                            <span className="store-pill">
+                              {masked ? `已加密托管：${masked}` : "宿主加密托管"}
+                            </span>
+                          )}
+                          {field.sync && !field.secret && (
+                            <span className="store-pill">参与云同步</span>
+                          )}
+                        </div>
+                        {field.description && (
+                          <span className="store-perm-desc">
+                            {field.description}
+                          </span>
+                        )}
+                        {field.type === "boolean" ? (
+                          <input
+                            type="checkbox"
+                            checked={Boolean(curVal)}
+                            onChange={(e) =>
+                              setSettingsDraft((prev) => ({
+                                ...prev,
+                                [field.key]: e.target.checked,
+                              }))
+                            }
+                          />
+                        ) : field.type === "select" && field.options?.length ? (
+                          <select
+                            className="fluent-input"
+                            value={String(curVal ?? "")}
+                            onChange={(e) =>
+                              setSettingsDraft((prev) => ({
+                                ...prev,
+                                [field.key]: e.target.value,
+                              }))
+                            }
+                          >
+                            {field.options.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type={
+                              field.secret || field.type === "password"
+                                ? "password"
+                                : field.type === "number"
+                                ? "number"
+                                : "text"
+                            }
+                            className="fluent-input"
+                            placeholder={
+                              field.secret && masked
+                                ? "留空保持现有托管凭证，输入新值将覆盖"
+                                : field.placeholder || ""
+                            }
+                            value={
+                              curVal === undefined || curVal === null
+                                ? ""
+                                : String(curVal)
+                            }
+                            onChange={(e) =>
+                              setSettingsDraft((prev) => ({
+                                ...prev,
+                                [field.key]:
+                                  field.type === "number"
+                                    ? Number(e.target.value)
+                                    : e.target.value,
+                              }))
+                            }
+                          />
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              </form>
+            )}
           </div>
         ) : activeNav === "sources" ? (
           /* 2. 去中心化商店源管理 */

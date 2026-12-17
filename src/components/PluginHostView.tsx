@@ -1,5 +1,6 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { KeyRound, ShieldCheck, X } from "lucide-react";
 import type { PluginSession } from "../types/search";
 
 interface PluginHostViewProps {
@@ -22,6 +23,14 @@ interface PluginEscapeMessage {
   type: "lukit:escape";
 }
 
+interface PendingSecretPrompt {
+  reqId: number;
+  key: string;
+  label: string;
+  description: string;
+  placeholder: string;
+}
+
 export const PluginHostView: React.FC<PluginHostViewProps> = ({
   session,
   pluginInput,
@@ -32,6 +41,11 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
 }) => {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const loadedRef = useRef(false);
+  const [secretPrompt, setSecretPrompt] = useState<PendingSecretPrompt | null>(
+    null
+  );
+  const [secretDraft, setSecretDraft] = useState("");
+  const [savingSecret, setSavingSecret] = useState(false);
 
   const getThemeInfo = () => {
     const accent =
@@ -50,6 +64,48 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
     iframeRef.current?.contentWindow?.postMessage(payload, "*");
   };
 
+  const handleCancelSecret = () => {
+    if (!secretPrompt) return;
+    postToSandbox({
+      type: "lukit:response",
+      reqId: secretPrompt.reqId,
+      ok: true,
+      data: { saved: false, canceled: true },
+    });
+    setSecretPrompt(null);
+    setSecretDraft("");
+  };
+
+  const handleSaveSecret = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!secretPrompt || !secretDraft.trim() || savingSecret) return;
+    setSavingSecret(true);
+    try {
+      const meta = await invoke<Record<string, unknown>>(
+        "set_plugin_secret_from_host",
+        {
+          pluginId: session.pluginId,
+          key: secretPrompt.key,
+          label: secretPrompt.label,
+          plaintext: secretDraft.trim(),
+        }
+      );
+      postToSandbox({
+        type: "lukit:response",
+        reqId: secretPrompt.reqId,
+        ok: true,
+        data: { saved: true, canceled: false, ...meta },
+      });
+      onNotify(`已通过宿主安全加密托管「${secretPrompt.label}」`);
+      setSecretPrompt(null);
+      setSecretDraft("");
+    } catch (err) {
+      onNotify(`保存凭证失败：${String(err)}`);
+    } finally {
+      setSavingSecret(false);
+    }
+  };
+
   useEffect(() => {
     const handleMessage = async (event: MessageEvent) => {
       if (event.source !== iframeRef.current?.contentWindow) return;
@@ -62,7 +118,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
       }
 
       if (data.type === "lukit:invoke") {
-        // 宿主前端直接处理的轻量 UI 能力（无需 IPC 往返）
+        // 宿主前端直接处理的轻量 UI 能力
         if (data.action === "ui.notify") {
           const msg =
             typeof data.payload?.message === "string"
@@ -94,6 +150,54 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
           return;
         }
 
+        // 参考 DBX 凭证边界：由宿主原生界面直接采集并加密存储凭证，插件无法接触明文
+        if (data.action === "secrets.requestInput") {
+          const canManage =
+            session.permissions.includes("secrets.manage") ||
+            session.permissions.includes("secrets.use");
+          if (!canManage) {
+            postToSandbox({
+              type: "lukit:response",
+              reqId: data.reqId,
+              ok: false,
+              error: `Permission denied: plugin '${session.pluginId}' lacks 'secrets.manage'`,
+            });
+            return;
+          }
+          const key =
+            typeof data.payload?.key === "string"
+              ? data.payload.key.trim()
+              : "";
+          if (!key) {
+            postToSandbox({
+              type: "lukit:response",
+              reqId: data.reqId,
+              ok: false,
+              error: "secrets.requestInput 缺少参数 key",
+            });
+            return;
+          }
+          setSecretDraft("");
+          setSecretPrompt({
+            reqId: data.reqId,
+            key,
+            label:
+              typeof data.payload?.label === "string" &&
+              data.payload.label.trim()
+                ? data.payload.label.trim()
+                : key,
+            description:
+              typeof data.payload?.description === "string"
+                ? data.payload.description.trim()
+                : "该凭证将由 Lukit 宿主使用 AES-256-GCM 隔离加密托管，仅存本地且不向插件暴露明文。",
+            placeholder:
+              typeof data.payload?.placeholder === "string"
+                ? data.payload.placeholder
+                : "输入 API Key、Token 或密码...",
+          });
+          return;
+        }
+
         try {
           const result = await invoke<unknown>("plugin_invoke", {
             pluginId: session.pluginId,
@@ -119,7 +223,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
 
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [session.pluginId, onBack, onNotify, resolvedTheme, material]);
+  }, [session.pluginId, session.permissions, onBack, onNotify, resolvedTheme, material]);
 
   useEffect(() => {
     if (!loadedRef.current) return;
@@ -133,6 +237,58 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
 
   return (
     <div className="plugin-host">
+      {secretPrompt && (
+        <div className="host-secret-overlay" role="dialog" aria-modal="true">
+          <form className="fluent-card host-secret-card" onSubmit={handleSaveSecret}>
+            <div className="host-secret-head">
+              <div className="host-secret-title">
+                <KeyRound size={15} />
+                <span>宿主安全凭证录入 · {secretPrompt.label}</span>
+              </div>
+              <button
+                type="button"
+                className="host-secret-close"
+                onClick={handleCancelSecret}
+                aria-label="取消"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="host-secret-desc">{secretPrompt.description}</div>
+            <input
+              type="password"
+              autoFocus
+              className="fluent-input"
+              placeholder={secretPrompt.placeholder}
+              value={secretDraft}
+              onChange={(e) => setSecretDraft(e.target.value)}
+            />
+            <div className="host-secret-footer">
+              <span className="host-secret-badge">
+                <ShieldCheck size={12} />
+                <span>插件仅可使用 {"{{secret:" + secretPrompt.key + "}}"} 占位符</span>
+              </span>
+              <div className="host-secret-actions">
+                <button
+                  type="button"
+                  className="fluent-btn"
+                  onClick={handleCancelSecret}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="fluent-btn primary"
+                  disabled={!secretDraft.trim() || savingSecret}
+                >
+                  {savingSecret ? "加密保存中..." : "加密托管"}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
       <iframe
         ref={iframeRef}
         className="plugin-sandbox-frame"

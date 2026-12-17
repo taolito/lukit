@@ -25,6 +25,47 @@ pub struct PluginFeature {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PluginSettingOption {
+    pub label: String,
+    pub value: String,
+}
+
+/// 参考 Obsidian PluginSettingTab 与 DBX 声明式清单的插件配置字段定义
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingField {
+    pub key: String,
+    pub label: String,
+    /// "text" | "password" | "boolean" | "number" | "select"
+    #[serde(rename = "type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub placeholder: String,
+    #[serde(default)]
+    pub default_value: Option<serde_json::Value>,
+    #[serde(default)]
+    pub options: Vec<PluginSettingOption>,
+    /// 为 true 时由宿主写入隔离加密凭证库（secrets.vault.json），前端仅见脱敏摘要
+    #[serde(default)]
+    pub secret: bool,
+    /// 为 true 时写入 sync-data.json 参与 WebDAV 同步（secret 字段默认不随明文同步）
+    #[serde(default)]
+    pub sync: bool,
+}
+
+/// 参考 DBX Sidecar 协议的原生扩展声明（二进制必须位于 plugins/<id>/bin/ 内）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSidecarSpec {
+    pub entry: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
     pub id: String,
     pub name: String,
@@ -41,6 +82,10 @@ pub struct PluginManifest {
     pub permissions: Vec<String>,
     #[serde(default)]
     pub features: Vec<PluginFeature>,
+    #[serde(default)]
+    pub settings_schema: Vec<PluginSettingField>,
+    #[serde(default)]
+    pub sidecar: Option<PluginSidecarSpec>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +102,8 @@ pub struct InstalledPluginSummary {
     pub cmds: Vec<String>,
     pub regex_cmds: Vec<String>,
     pub default_feature_code: String,
+    pub settings_schema: Vec<PluginSettingField>,
+    pub has_sidecar: bool,
 }
 
 /// 严格校验插件 ID，防止目录穿越攻击
@@ -137,6 +184,8 @@ pub fn list_installed_summaries(
                 cmds,
                 regex_cmds,
                 default_feature_code,
+                settings_schema: m.settings_schema,
+                has_sidecar: m.sidecar.is_some(),
             }
         })
         .collect()
