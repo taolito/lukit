@@ -109,6 +109,7 @@ pub fn run() {
             commands::toggle_store,
             commands::fetch_store_plugins,
             commands::install_store_plugin,
+            commands::import_local_plugin_package,
             commands::list_installed_plugins,
             commands::toggle_plugin_enabled,
             commands::uninstall_plugin,

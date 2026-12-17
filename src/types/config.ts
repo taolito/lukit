@@ -27,6 +27,14 @@ export interface WebDavConfig {
   encryptEnabled: boolean;
   maxPluginSyncKb: number;
   lastSyncAt: number | null;
+  gitRepoUrl: string;
+  gitBranch: string;
+  gitToken: string;
+  s3Endpoint: string;
+  s3Bucket: string;
+  s3Region: string;
+  s3AccessKey: string;
+  s3SecretKey: string;
 }
 
 export interface LukitConfig {
@@ -71,5 +79,13 @@ export const DEFAULT_CONFIG: LukitConfig = {
     encryptEnabled: false,
     maxPluginSyncKb: 64,
     lastSyncAt: null,
+    gitRepoUrl: "",
+    gitBranch: "main",
+    gitToken: "",
+    s3Endpoint: "",
+    s3Bucket: "",
+    s3Region: "auto",
+    s3AccessKey: "",
+    s3SecretKey: "",
   },
 };
