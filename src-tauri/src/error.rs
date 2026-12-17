@@ -45,6 +45,22 @@ pub enum LukitError {
     #[error("Invalid plugin package: {0}")]
     InvalidPluginPackage(String),
 
+    #[error("Invalid hotkey: {0}")]
+    InvalidHotkey(String),
+
+    #[error("Crypto error: {0}")]
+    CryptoError(String),
+
+    #[error("Plugin '{plugin_id}' sync data ({size} bytes) exceeds max limit ({limit} bytes)")]
+    SyncQuotaExceeded {
+        plugin_id: String,
+        size: usize,
+        limit: usize,
+    },
+
+    #[error("WebDAV sync error: {0}")]
+    SyncError(String),
+
     #[error("Network request failed: {0}")]
     Network(#[from] reqwest::Error),
 

@@ -3,10 +3,15 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-use crate::config::{load_enabled_plugins, write_json_atomic};
+use crate::config::{load_config, load_enabled_plugins, write_json_atomic};
+use crate::crypto::{decrypt_secret, encrypt_secret};
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
+use crate::sync::{
+    delete_plugin_sync_data, max_plugin_sync_bytes, plugin_sync_used_bytes, read_plugin_sync_data,
+    write_plugin_sync_data,
+};
 
 /// Rust 侧强校验：验证插件已启用且 manifest.json 中明确声明了对应权限
 pub fn verify_plugin_permission(
@@ -72,6 +77,7 @@ pub fn dispatch_plugin_action(
                 .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             Ok(json!({ "ok": true }))
         }
+        // 仅本地持久化配置（不参与 WebDAV 同步）
         "fs.read" => {
             verify_plugin_permission(paths, plugin_id, "fs.read")?;
             let data_path = paths.plugin_dir(plugin_id).join("data.json");
@@ -90,6 +96,65 @@ pub fn dispatch_plugin_action(
             let data_path = paths.plugin_dir(plugin_id).join("data.json");
             write_json_atomic(&data_path, &data)?;
             Ok(json!({ "ok": true }))
+        }
+        // 可同步配置 API（随 WebDAV 同步，受单插件最大数据量限制）
+        "sync.read" => {
+            verify_plugin_permission(paths, plugin_id, "sync.read")?;
+            read_plugin_sync_data(paths, plugin_id)
+        }
+        "sync.write" => {
+            verify_plugin_permission(paths, plugin_id, "sync.write")?;
+            let data = payload.get("data").cloned().ok_or_else(|| {
+                LukitError::InvalidPluginAction("sync.write 缺少参数 data".into())
+            })?;
+            let cfg = load_config(paths);
+            let max_bytes = max_plugin_sync_bytes(&cfg);
+            let size_bytes = write_plugin_sync_data(paths, plugin_id, &data, max_bytes)?;
+            Ok(json!({
+                "ok": true,
+                "sizeBytes": size_bytes,
+                "maxBytes": max_bytes,
+            }))
+        }
+        "sync.delete" => {
+            verify_plugin_permission(paths, plugin_id, "sync.write")?;
+            delete_plugin_sync_data(paths, plugin_id)?;
+            Ok(json!({ "ok": true }))
+        }
+        "sync.quota" => {
+            if verify_plugin_permission(paths, plugin_id, "sync.read").is_err() {
+                verify_plugin_permission(paths, plugin_id, "sync.write")?;
+            }
+            let cfg = load_config(paths);
+            let max_bytes = max_plugin_sync_bytes(&cfg);
+            let used_bytes = plugin_sync_used_bytes(paths, plugin_id)?;
+            Ok(json!({
+                "usedBytes": used_bytes,
+                "maxBytes": max_bytes,
+            }))
+        }
+        // 统一隐私信息加解密入口（与主程序共用 AES-256-GCM 主密钥）
+        "crypto.encrypt" => {
+            verify_plugin_permission(paths, plugin_id, "crypto")?;
+            let plaintext = payload
+                .get("plaintext")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("crypto.encrypt 缺少字符串参数 plaintext".into())
+                })?;
+            let ciphertext = encrypt_secret(paths, plaintext)?;
+            Ok(json!({ "ciphertext": ciphertext }))
+        }
+        "crypto.decrypt" => {
+            verify_plugin_permission(paths, plugin_id, "crypto")?;
+            let ciphertext = payload
+                .get("ciphertext")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("crypto.decrypt 缺少字符串参数 ciphertext".into())
+                })?;
+            let plaintext = decrypt_secret(paths, ciphertext)?;
+            Ok(json!({ "plaintext": plaintext }))
         }
         "shell.exec" => {
             verify_plugin_permission(paths, plugin_id, "shell.exec")?;
@@ -135,11 +200,9 @@ mod tests {
         ensure_default_files(&paths).expect("defaults");
         ensure_builtin_plugins(&paths).expect("builtin");
 
-        // 已声明的权限放行
         assert!(
             verify_plugin_permission(&paths, BUILTIN_JSON_FORMATTER_ID, "clipboard.read").is_ok()
         );
-        // 未声明的 shell.exec 必须被拒绝
         let denied = dispatch_plugin_action(
             &paths,
             BUILTIN_JSON_FORMATTER_ID,

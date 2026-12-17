@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
+use crate::sync::DEFAULT_MAX_PLUGIN_SYNC_KB;
 
 fn default_color_scheme() -> String {
     "fluent".to_string()
@@ -30,12 +31,27 @@ fn default_true() -> bool {
     true
 }
 
+fn default_view_retention_seconds() -> u64 {
+    180
+}
+
+fn default_webdav_remote_path() -> String {
+    "lukit-sync.json".to_string()
+}
+
+fn default_max_plugin_sync_kb() -> usize {
+    DEFAULT_MAX_PLUGIN_SYNC_KB
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
     pub hide_on_blur: bool,
+    /// 打开插件或设置后隐藏窗口，在此秒数内重新唤起仍保持原页面（默认 180 秒 = 3 分钟）
+    #[serde(default = "default_view_retention_seconds")]
+    pub view_retention_seconds: u64,
 }
 
 impl Default for WindowConfig {
@@ -44,6 +60,7 @@ impl Default for WindowConfig {
             width: 760,
             height: 480,
             hide_on_blur: true,
+            view_retention_seconds: default_view_retention_seconds(),
         }
     }
 }
@@ -71,6 +88,39 @@ impl Default for SearchConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WebDavConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_webdav_remote_path")]
+    pub remote_path: String,
+    #[serde(default = "default_max_plugin_sync_kb")]
+    pub max_plugin_sync_kb: usize,
+    #[serde(default)]
+    pub last_sync_at: Option<u64>,
+}
+
+impl Default for WebDavConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            remote_path: default_webdav_remote_path(),
+            max_plugin_sync_kb: default_max_plugin_sync_kb(),
+            last_sync_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LukitConfig {
     #[serde(default = "default_shortcut")]
     pub shortcut: String,
@@ -88,6 +138,8 @@ pub struct LukitConfig {
     pub color_scheme: String,
     #[serde(default)]
     pub window: WindowConfig,
+    #[serde(default)]
+    pub webdav: WebDavConfig,
 }
 
 impl Default for LukitConfig {
@@ -101,6 +153,7 @@ impl Default for LukitConfig {
             search: SearchConfig::default(),
             color_scheme: default_color_scheme(),
             window: WindowConfig::default(),
+            webdav: WebDavConfig::default(),
         }
     }
 }
@@ -233,6 +286,8 @@ mod tests {
         assert_eq!(cfg.theme, "dark");
         assert_eq!(cfg.material, "mica");
         assert_eq!(cfg.max_recent_items, 5);
+        assert_eq!(cfg.window.view_retention_seconds, 180);
+        assert_eq!(cfg.webdav.max_plugin_sync_kb, 64);
         assert!(cfg.search.apps_first);
 
         let stores = load_stores(&paths).expect("load stores");

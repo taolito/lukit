@@ -7,9 +7,13 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
 use crate::cache::{save_app_index, AppIndexCache};
+use crate::crypto::{
+    decrypt_secret, encrypt_secret, has_master_passphrase, set_master_passphrase,
+};
+use crate::sync::{self, SyncReport};
 use crate::config::{
     load_enabled_plugins, load_stores, record_recent_id, save_config, save_enabled_plugins,
-    save_stores, validate_store_url, LukitConfig, StoreSource,
+    save_stores, validate_store_url, LukitConfig, StoreSource, WebDavConfig,
 };
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
@@ -505,4 +509,155 @@ pub fn spawn_background_app_scan(app: AppHandle) {
             eprintln!("[lukit] background scan failed: {err}");
         }
     });
+}
+
+#[tauri::command]
+pub fn update_hotkey(
+    hotkey: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<LukitConfig> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+        let (new_shortcut, canonical) = crate::hotkey::parse_hotkey(&hotkey)?;
+        let prev_hotkey = {
+            let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+            cfg.shortcut.clone()
+        };
+
+        let _ = app.global_shortcut().unregister_all();
+        if let Err(err) = app.global_shortcut().register(new_shortcut) {
+            if let Ok((old_shortcut, _)) = crate::hotkey::parse_hotkey(&prev_hotkey) {
+                let _ = app.global_shortcut().register(old_shortcut);
+            }
+            return Err(LukitError::InvalidHotkey(format!(
+                "注册快捷键 {canonical} 失败（可能已被其他程序占用）: {err}"
+            )));
+        }
+
+        let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        cfg.shortcut = canonical;
+        save_config(&state.paths, &cfg)?;
+        Ok(cfg.clone())
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = (hotkey, app, state);
+        Err(LukitError::InvalidHotkey("当前平台不支持全局快捷键".to_string()))
+    }
+}
+
+#[tauri::command]
+pub async fn test_webdav_connection(webdav: WebDavConfig) -> LukitResult<String> {
+    sync::test_webdav_connection(&webdav).await
+}
+
+#[tauri::command]
+pub async fn webdav_sync_push(state: State<'_, AppState>) -> LukitResult<SyncReport> {
+    let (paths, cfg) = {
+        let guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        (state.paths.clone(), guard.clone())
+    };
+
+    let report = sync::push_sync_bundle(&paths, &cfg).await?;
+
+    if let Ok(mut guard) = state.config.lock() {
+        guard.webdav.last_sync_at = Some(report.synced_at);
+        let _ = save_config(&state.paths, &guard);
+    }
+
+    Ok(report)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullSyncResponse {
+    pub config: LukitConfig,
+    pub report: SyncReport,
+}
+
+#[tauri::command]
+pub async fn webdav_sync_pull(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<PullSyncResponse> {
+    let (paths, current_cfg) = {
+        let guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        (state.paths.clone(), guard.clone())
+    };
+
+    let (merged, report) = sync::pull_sync_bundle(&paths, &current_cfg).await?;
+
+    {
+        let mut guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        *guard = merged.clone();
+    }
+
+    // 热重载启用插件索引，并在快捷键变化时动态重新注册
+    let _ = hot_reload_plugins(&app, &state);
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        if merged.shortcut != current_cfg.shortcut {
+            if let Ok((new_sc, _)) = crate::hotkey::parse_hotkey(&merged.shortcut) {
+                let _ = app.global_shortcut().unregister_all();
+                let _ = app.global_shortcut().register(new_sc);
+            }
+        }
+    }
+
+    Ok(PullSyncResponse {
+        config: merged,
+        report,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncEncryptionStatus {
+    pub configured: bool,
+    pub key_file: String,
+    pub max_plugin_sync_kb: usize,
+}
+
+#[tauri::command]
+pub fn get_sync_encryption_status(state: State<'_, AppState>) -> LukitResult<SyncEncryptionStatus> {
+    let max_kb = state
+        .config
+        .lock()
+        .map(|c| c.webdav.max_plugin_sync_kb)
+        .unwrap_or(sync::DEFAULT_MAX_PLUGIN_SYNC_KB);
+    Ok(SyncEncryptionStatus {
+        configured: has_master_passphrase(&state.paths),
+        key_file: state.paths.sync_key_path().to_string_lossy().to_string(),
+        max_plugin_sync_kb: max_kb,
+    })
+}
+
+#[tauri::command]
+pub fn set_sync_encryption_key(
+    passphrase: String,
+    state: State<'_, AppState>,
+) -> LukitResult<bool> {
+    set_master_passphrase(&state.paths, &passphrase)?;
+    Ok(has_master_passphrase(&state.paths))
+}
+
+#[tauri::command]
+pub fn encrypt_sync_secret(
+    plaintext: String,
+    state: State<'_, AppState>,
+) -> LukitResult<String> {
+    encrypt_secret(&state.paths, &plaintext)
+}
+
+#[tauri::command]
+pub fn decrypt_sync_secret(
+    ciphertext: String,
+    state: State<'_, AppState>,
+) -> LukitResult<String> {
+    decrypt_secret(&state.paths, &ciphertext)
 }
