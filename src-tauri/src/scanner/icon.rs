@@ -36,6 +36,15 @@ pub fn extract_app_icon_data_uri(exec: &str, cache_dir: &Path) -> Option<String>
 
 #[cfg(target_os = "windows")]
 fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
+    // Microsoft Store / UWP 应用解析出的 AppxManifest PNG 图标直接读取，清晰且免 GDI 转换
+    if target.to_ascii_lowercase().ends_with(".png") {
+        if let Ok(bytes) = fs::read(target) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+
     use std::ffi::OsStr;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;

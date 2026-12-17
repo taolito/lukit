@@ -1,12 +1,13 @@
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
 use super::ScannedApp;
 
-/// 扫描 Windows 开始菜单、桌面快捷方式 (.lnk) 以及常用系统内置应用
-/// 直接以 .lnk 或系统命令路径作为启动目标交由 Windows Shell 执行
+/// 扫描 Windows 开始菜单、桌面快捷方式 (.lnk)、Microsoft Store (UWP/MSIX) 应用以及常用系统内置应用
+/// 直接以 .lnk、shell:AppsFolder\<AUMID> 或系统命令路径作为启动目标交由 Windows Shell 执行
 pub fn scan_apps() -> Vec<ScannedApp> {
     let mut roots: Vec<PathBuf> = Vec::new();
 
@@ -48,15 +49,28 @@ pub fn scan_apps() -> Vec<ScannedApp> {
     roots.push(PathBuf::from(r"C:\Users\Public\Desktop"));
 
     let mut seen_ids = HashSet::new();
+    let mut seen_names = HashSet::new();
     let mut apps = Vec::new();
 
-    // 先注入 Windows 常用系统应用与控制面板工具，确保“设置”、“控制面板”等可直接搜到
-    for sys_app in builtin_windows_system_apps() {
-        if seen_ids.insert(sys_app.id.clone()) {
-            apps.push(sys_app);
+    let mut push_unique = |app: ScannedApp| {
+        let norm_name = app.name.trim().to_lowercase();
+        if norm_name.is_empty() {
+            return;
         }
+        if seen_ids.contains(&app.id) || seen_names.contains(&norm_name) {
+            return;
+        }
+        seen_ids.insert(app.id.clone());
+        seen_names.insert(norm_name);
+        apps.push(app);
+    };
+
+    // 1. 优先扫描 Microsoft Store / UWP / MSIX 应用（如 终端、照片、计算器、记事本等），保留原生 Win11 图标与本地化名称
+    for store_app in scan_uwp_store_apps() {
+        push_unique(store_app);
     }
 
+    // 2. 扫描开始菜单与桌面 .lnk 快捷方式
     for root in roots {
         if !root.exists() {
             continue;
@@ -75,14 +89,300 @@ pub fn scan_apps() -> Vec<ScannedApp> {
                 continue;
             }
             if let Some(app) = build_app_from_shortcut(path) {
-                if seen_ids.insert(app.id.clone()) {
-                    apps.push(app);
-                }
+                push_unique(app);
             }
         }
     }
 
+    // 3. 补充 Windows 常用系统应用与控制面板工具（已由 UWP 索引到的同名应用自动去重）
+    for sys_app in builtin_windows_system_apps() {
+        push_unique(sys_app);
+    }
+
     apps
+}
+
+/// 通过 Windows PowerShell 查询 shell:AppsFolder (Get-StartApps) 与 AppxPackage，
+/// 索引所有 Microsoft Store / UWP / MSIX 应用并解析其 AppxManifest.xml 图标路径
+fn scan_uwp_store_apps() -> Vec<ScannedApp> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let script = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'SilentlyContinue'; $pkgs = @{}; Get-AppxPackage | ForEach-Object { if ($_.PackageFamilyName -and $_.InstallLocation) { $pkgs[$_.PackageFamilyName] = $_.InstallLocation } }; $items = @(Get-StartApps | Where-Object { $_.AppID -and $_.AppID.Contains('!') } | ForEach-Object { $pfn = $_.AppID.Split('!')[0]; [PSCustomObject]@{ Name = $_.Name; AppID = $_.AppID; InstallLocation = $pkgs[$pfn] } }); if ($items.Count -gt 0) { $items | ConvertTo-Json -Compress -Depth 2 }"#;
+
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+
+        let Ok(out) = output else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_uwp_apps_json(&stdout)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawUwpApp {
+    #[serde(rename = "Name")]
+    name: Option<String>,
+    #[serde(rename = "AppID")]
+    app_id: Option<String>,
+    #[serde(rename = "InstallLocation")]
+    install_location: Option<String>,
+}
+
+fn parse_uwp_apps_json(raw_json: &str) -> Vec<ScannedApp> {
+    let trimmed = raw_json.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let val: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+
+    let raw_items: Vec<RawUwpApp> = match val {
+        serde_json::Value::Array(arr) => arr
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect(),
+        serde_json::Value::Object(_) => serde_json::from_value(val).into_iter().collect(),
+        _ => Vec::new(),
+    };
+
+    let mut result = Vec::new();
+    for item in raw_items {
+        let name = item.name.unwrap_or_default().trim().to_string();
+        let app_id = item.app_id.unwrap_or_default().trim().to_string();
+        if name.is_empty() || app_id.is_empty() || !app_id.contains('!') {
+            continue;
+        }
+
+        let lower_name = name.to_lowercase();
+        if lower_name.contains("uninstall") || lower_name.contains("卸载") {
+            continue;
+        }
+
+        let (pfn, entry_id) = app_id.split_once('!').unwrap_or((&app_id, "App"));
+        let icon_path = item
+            .install_location
+            .as_deref()
+            .filter(|loc| !loc.trim().is_empty())
+            .and_then(|loc| resolve_uwp_icon_from_install_dir(Path::new(loc), entry_id));
+
+        let aliases = derive_uwp_aliases(pfn, &name);
+
+        result.push(ScannedApp {
+            id: format!("app:uwp:{}", app_id.to_lowercase()),
+            name,
+            exec: format!("shell:AppsFolder\\{app_id}"),
+            args: Vec::new(),
+            working_dir: None,
+            icon_path,
+            description: "Microsoft Store 应用".to_string(),
+            aliases,
+        });
+    }
+
+    result
+}
+
+fn resolve_uwp_icon_from_install_dir(install_dir: &Path, entry_id: &str) -> Option<String> {
+    let manifest_path = install_dir.join("AppxManifest.xml");
+    let xml = fs::read_to_string(&manifest_path).ok()?;
+    let rel_logo = extract_manifest_logo_relpath(&xml, entry_id)?;
+    let resolved = resolve_uwp_logo_path(install_dir, &rel_logo)?;
+    Some(resolved.to_string_lossy().to_string())
+}
+
+/// 从 AppxManifest.xml 提取最适合开始菜单/启动器显示的相对 Logo 路径
+fn extract_manifest_logo_relpath(xml: &str, entry_id: &str) -> Option<String> {
+    // 若存在多个 <Application Id="...">，优先定位匹配 entry_id 的区段
+    let scope = if !entry_id.is_empty() {
+        let id_marker = format!("Id=\"{entry_id}\"");
+        xml.find(&id_marker).map(|pos| &xml[pos..]).unwrap_or(xml)
+    } else {
+        xml
+    };
+
+    for attr in ["Square44x44Logo=\"", "Square150x150Logo=\"", "Logo=\""] {
+        if let Some(val) = extract_xml_attr(scope, attr) {
+            return Some(val);
+        }
+    }
+
+    // 回退到整个 manifest 的 <Logo>...</Logo> 标签
+    if let Some(start) = xml.find("<Logo>") {
+        let rest = &xml[start + 6..];
+        if let Some(end) = rest.find("</Logo>") {
+            let val = rest[..end].trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_xml_attr(xml: &str, attr_prefix: &str) -> Option<String> {
+    let start = xml.find(attr_prefix)? + attr_prefix.len();
+    let rest = &xml[start..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+/// 将 manifest 中的逻辑路径（如 Images\Square44x44Logo.png）解析为磁盘上的最佳高分/无底板 PNG
+fn resolve_uwp_logo_path(install_dir: &Path, rel_logo: &str) -> Option<PathBuf> {
+    let normalized = rel_logo.replace('\\', "/");
+    let rel_path = PathBuf::from(&normalized);
+    let full_candidate = install_dir.join(&rel_path);
+
+    let parent = full_candidate.parent().unwrap_or(install_dir);
+    let stem = full_candidate.file_stem()?.to_string_lossy().to_lowercase();
+
+    let mut best: Option<(i32, PathBuf)> = None;
+
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_lowercase();
+            if !lower.ends_with(".png") {
+                continue;
+            }
+            let exact = lower == format!("{stem}.png");
+            let qualified = lower.starts_with(&format!("{stem}."));
+            if !exact && !qualified {
+                continue;
+            }
+
+            let mut score = 0i32;
+            if lower.contains("contrast-high")
+                || lower.contains("contrast-black")
+                || lower.contains("contrast-white")
+            {
+                score -= 100;
+            }
+            if lower.contains("altform-unplated") {
+                score += 40;
+            }
+            if lower.contains("targetsize-48") {
+                score += 35;
+            } else if lower.contains("targetsize-64") {
+                score += 30;
+            } else if lower.contains("targetsize-32") {
+                score += 25;
+            } else if lower.contains("targetsize-96") {
+                score += 22;
+            } else if lower.contains("targetsize-256") {
+                score += 20;
+            } else if lower.contains("scale-200") {
+                score += 18;
+            } else if lower.contains("scale-150") {
+                score += 15;
+            } else if lower.contains("scale-125") {
+                score += 12;
+            } else if lower.contains("scale-100") {
+                score += 10;
+            } else if exact {
+                score += 8;
+            }
+
+            if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                best = Some((score, path));
+            }
+        }
+    }
+
+    if let Some((_, best_path)) = best {
+        return Some(best_path);
+    }
+
+    if full_candidate.is_file() {
+        return Some(full_candidate);
+    }
+
+    None
+}
+
+fn derive_uwp_aliases(pfn: &str, display_name: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let raw_name = pfn.split('_').next().unwrap_or(pfn);
+    let short_token = raw_name.rsplit('.').next().unwrap_or(raw_name);
+    if !short_token.is_empty() && !short_token.eq_ignore_ascii_case(display_name) {
+        aliases.push(short_token.to_string());
+    }
+
+    let lower = raw_name.to_lowercase();
+    if lower.contains("windowsterminal") {
+        for a in ["Windows Terminal", "terminal", "wt", "终端"] {
+            if !a.eq_ignore_ascii_case(display_name) {
+                aliases.push(a.to_string());
+            }
+        }
+    } else if lower.contains("windowsstore") {
+        for a in ["Microsoft Store", "store", "应用商店"] {
+            aliases.push(a.to_string());
+        }
+    } else if lower.contains("windowscalculator") {
+        for a in ["Calculator", "calc", "计算器"] {
+            aliases.push(a.to_string());
+        }
+    } else if lower.contains("windowsnotepad") {
+        for a in ["Notepad", "记事本"] {
+            aliases.push(a.to_string());
+        }
+    } else if lower.contains("paint") {
+        for a in ["Paint", "mspaint", "画图"] {
+            aliases.push(a.to_string());
+        }
+    } else if lower.contains("screensketch") {
+        for a in ["Snipping Tool", "截图工具", "截图"] {
+            aliases.push(a.to_string());
+        }
+    } else if lower.contains("photos") {
+        for a in ["Photos", "照片"] {
+            aliases.push(a.to_string());
+        }
+    }
+
+    aliases
 }
 
 fn builtin_windows_system_apps() -> Vec<ScannedApp> {
@@ -109,7 +409,7 @@ fn builtin_windows_system_apps() -> Vec<ScannedApp> {
         }
     };
 
-    vec![
+    let mut list = vec![
         mk(
             "settings",
             "设置",
@@ -171,7 +471,7 @@ fn builtin_windows_system_apps() -> Vec<ScannedApp> {
             &[],
             &format!(r"{sys32}\cmd.exe"),
             "Windows 命令行终端",
-            &["Command Prompt", "CMD", "终端"],
+            &["Command Prompt", "CMD"],
         ),
         mk(
             "powershell",
@@ -180,7 +480,7 @@ fn builtin_windows_system_apps() -> Vec<ScannedApp> {
             &[],
             &format!(r"{sys32}\WindowsPowerShell\v1.0\powershell.exe"),
             "Windows PowerShell 终端",
-            &["PowerShell", "ps", "终端"],
+            &["PowerShell", "ps"],
         ),
         mk(
             "mspaint",
@@ -281,7 +581,28 @@ fn builtin_windows_system_apps() -> Vec<ScannedApp> {
             "查看与配置网络适配器",
             &["Network Connections", "网络适配器", "ncpa"],
         ),
-    ]
+    ];
+
+    // 兜底检测 Windows Terminal App Execution Alias（即使 PowerShell 受限也能搜到“终端”）
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let wt_path = PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("wt.exe");
+        if wt_path.exists() {
+            list.push(mk(
+                "windows-terminal",
+                "终端",
+                &wt_path.to_string_lossy(),
+                &[],
+                &wt_path.to_string_lossy(),
+                "Windows 终端",
+                &["Windows Terminal", "terminal", "wt"],
+            ));
+        }
+    }
+
+    list
 }
 
 fn build_app_from_shortcut(path: &Path) -> Option<ScannedApp> {
@@ -323,4 +644,38 @@ fn build_app_from_shortcut(path: &Path) -> Option<ScannedApp> {
         description: parent_name,
         aliases,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_single_and_array_uwp_json() {
+        let single = r#"{"Name":"终端","AppID":"Microsoft.WindowsTerminal_8wekyb3d8bbwe!App","InstallLocation":null}"#;
+        let apps = parse_uwp_apps_json(single);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "终端");
+        assert_eq!(
+            apps[0].exec,
+            r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+        );
+        assert!(apps[0].aliases.iter().any(|a| a == "wt"));
+        assert!(apps[0].aliases.iter().any(|a| a == "Windows Terminal"));
+    }
+
+    #[test]
+    fn extracts_logo_from_appx_manifest() {
+        let xml = r#"
+            <Package>
+              <Applications>
+                <Application Id="App" Executable="WindowsTerminal.exe">
+                  <uap:VisualElements DisplayName="终端" Square150x150Logo="Images\Square150x150Logo.png" Square44x44Logo="Images\Square44x44Logo.png" />
+                </Application>
+              </Applications>
+            </Package>
+        "#;
+        let logo = extract_manifest_logo_relpath(xml, "App");
+        assert_eq!(logo.as_deref(), Some(r"Images\Square44x44Logo.png"));
+    }
 }
