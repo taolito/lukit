@@ -575,9 +575,20 @@ pub fn resize_window(height: f64, app: AppHandle) -> LukitResult<()> {
     Ok(())
 }
 
+fn is_builtin_store_source(source: &StoreSource) -> bool {
+    source.id == "lukit-official" || source.url.contains("taolito/lukit-store")
+}
+
+fn filter_custom_stores(stores: Vec<StoreSource>) -> Vec<StoreSource> {
+    stores
+        .into_iter()
+        .filter(|s| !is_builtin_store_source(s))
+        .collect()
+}
+
 #[tauri::command]
 pub fn get_stores(state: State<'_, AppState>) -> LukitResult<Vec<StoreSource>> {
-    load_stores(&state.paths)
+    Ok(filter_custom_stores(load_stores(&state.paths)?))
 }
 
 #[tauri::command]
@@ -587,6 +598,11 @@ pub fn add_store(
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<StoreSource>> {
     let valid_url = validate_store_url(&url)?;
+    if valid_url.contains("taolito/lukit-store") {
+        return Err(LukitError::InvalidStoreUrl(
+            "该地址已作为内置官方源默认启用，无需重复添加".to_string(),
+        ));
+    }
     let trimmed_name = name.trim();
     let display_name = if trimmed_name.is_empty() {
         valid_url.clone()
@@ -609,23 +625,20 @@ pub fn add_store(
         enabled: true,
     });
     save_stores(&state.paths, &stores)?;
-    Ok(stores)
+    Ok(filter_custom_stores(stores))
 }
 
 #[tauri::command]
 pub fn remove_store(id: String, state: State<'_, AppState>) -> LukitResult<Vec<StoreSource>> {
     if id == "lukit-official" {
         return Err(LukitError::InvalidStoreUrl(
-            "默认官方社区源不可移除".to_string(),
+            "内置官方商店源不可修改或移除".to_string(),
         ));
     }
     let mut stores = load_stores(&state.paths)?;
-    if stores
-        .iter()
-        .any(|s| s.id == id && s.url.contains("taolito/lukit-store"))
-    {
+    if stores.iter().any(|s| s.id == id && is_builtin_store_source(s)) {
         return Err(LukitError::InvalidStoreUrl(
-            "默认官方社区源不可移除".to_string(),
+            "内置官方商店源不可修改或移除".to_string(),
         ));
     }
     let before = stores.len();
@@ -634,7 +647,7 @@ pub fn remove_store(id: String, state: State<'_, AppState>) -> LukitResult<Vec<S
         return Err(LukitError::StoreNotFound(id));
     }
     save_stores(&state.paths, &stores)?;
-    Ok(stores)
+    Ok(filter_custom_stores(stores))
 }
 
 #[tauri::command]
@@ -643,14 +656,24 @@ pub fn toggle_store(
     enabled: bool,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<StoreSource>> {
+    if id == "lukit-official" {
+        return Err(LukitError::InvalidStoreUrl(
+            "内置官方商店源不可修改或停用".to_string(),
+        ));
+    }
     let mut stores = load_stores(&state.paths)?;
     let target = stores
         .iter_mut()
         .find(|s| s.id == id)
         .ok_or(LukitError::StoreNotFound(id))?;
+    if is_builtin_store_source(target) {
+        return Err(LukitError::InvalidStoreUrl(
+            "内置官方商店源不可修改或停用".to_string(),
+        ));
+    }
     target.enabled = enabled;
     save_stores(&state.paths, &stores)?;
-    Ok(stores)
+    Ok(filter_custom_stores(stores))
 }
 
 #[tauri::command]

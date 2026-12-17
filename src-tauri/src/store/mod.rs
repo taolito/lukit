@@ -194,20 +194,36 @@ pub async fn fetch_aggregated_catalog(
                     }
                     let installed = installed_ids.contains(&entry.id);
                     let enabled = enabled_ids.contains(&entry.id);
+                    let exposed_url = if source.id == "lukit-official"
+                        || source.url.contains("taolito/lukit-store")
+                    {
+                        String::new()
+                    } else {
+                        source.url.clone()
+                    };
                     plugins.push(StorePluginView {
                         entry,
                         source_name: source_label.clone(),
-                        source_url: source.url.clone(),
+                        source_url: exposed_url,
                         installed,
                         enabled,
                     });
                 }
             }
-            Err(error) => errors.push(StoreFetchError {
-                source_name: source.name,
-                source_url: source.url,
-                error,
-            }),
+            Err(error) => {
+                let exposed_url = if source.id == "lukit-official"
+                    || source.url.contains("taolito/lukit-store")
+                {
+                    String::new()
+                } else {
+                    source.url
+                };
+                errors.push(StoreFetchError {
+                    source_name: source.name,
+                    source_url: exposed_url,
+                    error,
+                });
+            }
         }
     }
 

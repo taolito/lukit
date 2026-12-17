@@ -1553,7 +1553,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                   商店源管理
                 </div>
                 <div className="store-pane-sub">
-                  支持添加任意静态 JSON 仓库源（~/.lukit/stores.json）
+                  管理自定义静态 JSON 仓库源（内置官方源默认启用，不支持查看与修改）
                 </div>
               </div>
               <button
@@ -1568,56 +1568,65 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             </div>
 
             <div className="store-sources-list">
-              {sources.map((s) => {
-                const isDefault = isDefaultSource(s);
-                return (
-                  <div key={s.id} className="fluent-card store-source-card">
-                    <div className="store-source-info">
-                      <div className="store-source-title-row">
-                        <Globe size={14} />
-                        <span className="store-source-name">{s.name}</span>
-                        {isDefault && (
-                          <span className="store-default-badge">默认源</span>
-                        )}
-                      </div>
-                      <div className="mono-url">{s.url}</div>
+              {sources.filter((s) => !isDefaultSource(s)).length === 0 ? (
+                <div className="fluent-card store-source-card">
+                  <div className="store-source-info">
+                    <div className="store-source-title-row">
+                      <Globe size={14} />
+                      <span className="store-source-name">暂无自定义商店源</span>
                     </div>
-                    <div className="store-actions">
-                      {s.enabled && confirmDisableSourceId === s.id ? (
-                        <div className="uninstall-confirm-group">
-                          <button
-                            type="button"
-                            className="fluent-btn warn-solid"
-                            onClick={() => handleToggleSource(s.id, false)}
-                          >
-                            确认停用
-                          </button>
-                          <button
-                            type="button"
-                            className="fluent-btn"
-                            onClick={() => setConfirmDisableSourceId(null)}
-                          >
-                            取消
-                          </button>
+                    <div className="store-pane-sub">
+                      内置官方商店源已默认启用；你可以在下方添加第三方自定义 JSON 源。
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                sources
+                  .filter((s) => !isDefaultSource(s))
+                  .map((s) => (
+                    <div key={s.id} className="fluent-card store-source-card">
+                      <div className="store-source-info">
+                        <div className="store-source-title-row">
+                          <Globe size={14} />
+                          <span className="store-source-name">{s.name}</span>
                         </div>
-                      ) : (
-                        <button
-                          type="button"
-                          className={`fluent-btn ${s.enabled ? "primary" : ""}`}
-                          onClick={() => {
-                            if (s.enabled) {
-                              setConfirmRemoveSourceId(null);
-                              setConfirmDisableSourceId(s.id);
-                            } else {
-                              handleToggleSource(s.id, true);
-                            }
-                          }}
-                        >
-                          {s.enabled ? "已启用" : "已停用"}
-                        </button>
-                      )}
-                      {!isDefault &&
-                        (confirmRemoveSourceId === s.id ? (
+                        <div className="mono-url">{s.url}</div>
+                      </div>
+                      <div className="store-actions">
+                        {s.enabled && confirmDisableSourceId === s.id ? (
+                          <div className="uninstall-confirm-group">
+                            <button
+                              type="button"
+                              className="fluent-btn warn-solid"
+                              onClick={() => handleToggleSource(s.id, false)}
+                            >
+                              确认停用
+                            </button>
+                            <button
+                              type="button"
+                              className="fluent-btn"
+                              onClick={() => setConfirmDisableSourceId(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className={`fluent-btn ${s.enabled ? "primary" : ""}`}
+                            onClick={() => {
+                              if (s.enabled) {
+                                setConfirmRemoveSourceId(null);
+                                setConfirmDisableSourceId(s.id);
+                              } else {
+                                handleToggleSource(s.id, true);
+                              }
+                            }}
+                          >
+                            {s.enabled ? "已启用" : "已停用"}
+                          </button>
+                        )}
+                        {confirmRemoveSourceId === s.id ? (
                           <div className="uninstall-confirm-group">
                             <button
                               type="button"
@@ -1646,11 +1655,11 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                           >
                             <Trash2 size={13} />
                           </button>
-                        ))}
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  ))
+              )}
             </div>
 
             <form className="fluent-card store-add-form" onSubmit={handleAddSource}>
