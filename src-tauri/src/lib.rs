@@ -31,8 +31,50 @@ use crate::plugin::manifest::build_indexed_plugins;
 use crate::plugin::protocol::handle_plugin_request;
 use crate::search::engine::{builtin_items, IndexedItem, SearchEngine};
 
+#[cfg(target_os = "windows")]
+fn acquire_single_instance_or_focus_existing() -> Option<isize> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_SHOW,
+    };
+
+    let mutex_name: Vec<u16> = OsStr::new(r"Local\LukitSingleInstanceMutex")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return Some(0);
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_ALREADY_EXISTS {
+        // 已有实例运行：唤起现有主窗并退出重复进程
+        let title_w: Vec<u16> = OsStr::new("Lukit")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title_w.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        return None;
+    }
+    Some(handle as isize)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    let _single_instance_guard = match acquire_single_instance_or_focus_existing() {
+        Some(h) => h,
+        None => return,
+    };
     let paths = match LukitPaths::resolve() {
         Ok(p) => p,
         Err(err) => {

@@ -123,8 +123,8 @@ pub fn validate_external_url(raw: &str) -> LukitResult<String> {
     }
 }
 
-/// 将 RGBA 像素数组编码为 PNG Base64 字符串
-pub fn rgba_to_png_base64(width: u32, height: u32, rgba: &[u8]) -> LukitResult<String> {
+/// 将 RGBA 像素数组直接编码为 PNG 字节（避免不必要 Base64 往返）
+pub fn rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> LukitResult<Vec<u8>> {
     let mut png_bytes = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
@@ -137,6 +137,12 @@ pub fn rgba_to_png_base64(width: u32, height: u32, rgba: &[u8]) -> LukitResult<S
             .write_image_data(rgba)
             .map_err(|e| LukitError::Clipboard(format!("PNG 编码数据失败：{e}")))?;
     }
+    Ok(png_bytes)
+}
+
+/// 将 RGBA 像素数组编码为 PNG Base64 字符串
+pub fn rgba_to_png_base64(width: u32, height: u32, rgba: &[u8]) -> LukitResult<String> {
+    let png_bytes = rgba_to_png_bytes(width, height, rgba)?;
     Ok(BASE64_STANDARD.encode(&png_bytes))
 }
 
@@ -150,7 +156,10 @@ pub fn decode_image_base64_to_rgba(raw: &str) -> LukitResult<(u32, u32, Vec<u8>)
     let bytes = BASE64_STANDARD
         .decode(b64)
         .map_err(|e| LukitError::InvalidPluginAction(format!("图片 Base64 解码失败：{e}")))?;
+    decode_png_bytes_to_rgba(&bytes)
+}
 
+pub fn decode_png_bytes_to_rgba(bytes: &[u8]) -> LukitResult<(u32, u32, Vec<u8>)> {
     let decoder = png::Decoder::new(Cursor::new(bytes));
     let mut reader = decoder
         .read_info()
@@ -920,7 +929,11 @@ pub async fn dispatch_plugin_action_async(
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
-            let (width, height, base64) = history.get_image_base64(id)?;
+            let full = payload
+                .get("full")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (width, height, base64) = history.get_image_base64(id, !full)?;
             Ok(json!({
                 "id": id,
                 "width": width,
@@ -973,8 +986,8 @@ pub async fn dispatch_plugin_action_async(
             let mut clipboard =
                 arboard::Clipboard::new().map_err(|e| LukitError::Clipboard(e.to_string()))?;
             if item.kind == "image" {
-                let (_, _, b64) = history.get_image_base64(id)?;
-                let (w, h, rgba) = decode_image_base64_to_rgba(&b64)?;
+                let (_, _, png_bytes) = history.get_image_bytes(id, false)?;
+                let (w, h, rgba) = decode_png_bytes_to_rgba(&png_bytes)?;
                 clipboard
                     .set_image(arboard::ImageData {
                         width: w as usize,
@@ -1077,12 +1090,20 @@ async fn handle_http_fetch(
         .map(|ms| (ms / 1000).clamp(1, 30))
         .unwrap_or(HTTP_TIMEOUT_SECS);
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(LukitError::Network)?;
+    static SHARED_PLUGIN_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> =
+        std::sync::OnceLock::new();
+    let client = SHARED_PLUGIN_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .pool_idle_timeout(Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone();
 
-    let mut req = client.request(method, parsed);
+    let mut req = client
+        .request(method, parsed)
+        .timeout(Duration::from_secs(timeout_secs));
 
     let can_inject_secrets = manifest
         .permissions

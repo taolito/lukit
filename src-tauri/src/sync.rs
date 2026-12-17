@@ -266,11 +266,17 @@ async fn ensure_remote_folders(
 }
 
 fn build_http_client() -> LukitResult<reqwest::Client> {
-    reqwest::Client::builder()
+    static SHARED_SYNC_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = SHARED_SYNC_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(90))
         .user_agent("Lukit-WebDAV-Sync/0.1")
         .build()
-        .map_err(LukitError::Network)
+        .map_err(LukitError::Network)?;
+    Ok(SHARED_SYNC_CLIENT.get_or_init(|| built).clone())
 }
 
 /// 测试 WebDAV 连接与鉴权是否可用
