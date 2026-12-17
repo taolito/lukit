@@ -19,7 +19,9 @@ export interface WebDavConfig {
   url: string;
   username: string;
   password: string;
+  syncFolder: string;
   remotePath: string;
+  encryptEnabled: boolean;
   maxPluginSyncKb: number;
   lastSyncAt: number | null;
 }
@@ -59,7 +61,9 @@ export const DEFAULT_CONFIG: LukitConfig = {
     url: "",
     username: "",
     password: "",
+    syncFolder: "lukit",
     remotePath: "lukit-sync.json",
+    encryptEnabled: false,
     maxPluginSyncKb: 64,
     lastSyncAt: null,
   },

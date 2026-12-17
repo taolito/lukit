@@ -35,6 +35,10 @@ fn default_view_retention_seconds() -> u64 {
     180
 }
 
+fn default_webdav_sync_folder() -> String {
+    "lukit".to_string()
+}
+
 fn default_webdav_remote_path() -> String {
     "lukit-sync.json".to_string()
 }
@@ -97,8 +101,14 @@ pub struct WebDavConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// 云端专用同步子目录（默认 "lukit"，自动通过 MKCOL 创建）
+    #[serde(default = "default_webdav_sync_folder")]
+    pub sync_folder: String,
     #[serde(default = "default_webdav_remote_path")]
     pub remote_path: String,
+    /// 是否启用同步隐私字段自动加解密（主密钥仅存本机，永不上传）
+    #[serde(default)]
+    pub encrypt_enabled: bool,
     #[serde(default = "default_max_plugin_sync_kb")]
     pub max_plugin_sync_kb: usize,
     #[serde(default)]
@@ -112,7 +122,9 @@ impl Default for WebDavConfig {
             url: String::new(),
             username: String::new(),
             password: String::new(),
+            sync_folder: default_webdav_sync_folder(),
             remote_path: default_webdav_remote_path(),
+            encrypt_enabled: false,
             max_plugin_sync_kb: default_max_plugin_sync_kb(),
             last_sync_at: None,
         }

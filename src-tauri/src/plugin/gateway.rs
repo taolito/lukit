@@ -4,7 +4,9 @@ use std::process::Command;
 use serde_json::{json, Value};
 
 use crate::config::{load_config, load_enabled_plugins, write_json_atomic};
-use crate::crypto::{decrypt_secret, encrypt_secret};
+use crate::crypto::{
+    decrypt_secret, decrypt_secrets_in_value, encrypt_marked_secrets_in_value, encrypt_secret,
+};
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
@@ -97,23 +99,44 @@ pub fn dispatch_plugin_action(
             write_json_atomic(&data_path, &data)?;
             Ok(json!({ "ok": true }))
         }
-        // 可同步配置 API（随 WebDAV 同步，受单插件最大数据量限制）
+        // 可同步配置 API（随 WebDAV 同步，受单插件最大数据量限制；系统自动处理隐私字段加解密）
         "sync.read" => {
             verify_plugin_permission(paths, plugin_id, "sync.read")?;
-            read_plugin_sync_data(paths, plugin_id)
+            let mut data = read_plugin_sync_data(paths, plugin_id)?;
+            let cfg = load_config(paths);
+            if cfg.webdav.encrypt_enabled {
+                decrypt_secrets_in_value(paths, &mut data)?;
+            }
+            Ok(data)
         }
         "sync.write" => {
             verify_plugin_permission(paths, plugin_id, "sync.write")?;
-            let data = payload.get("data").cloned().ok_or_else(|| {
+            let mut data = payload.get("data").cloned().ok_or_else(|| {
                 LukitError::InvalidPluginAction("sync.write 缺少参数 data".into())
             })?;
+            let secret_fields: Vec<String> = payload
+                .get("secretFields")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
             let cfg = load_config(paths);
+            encrypt_marked_secrets_in_value(
+                paths,
+                &mut data,
+                &secret_fields,
+                cfg.webdav.encrypt_enabled,
+            )?;
             let max_bytes = max_plugin_sync_bytes(&cfg);
             let size_bytes = write_plugin_sync_data(paths, plugin_id, &data, max_bytes)?;
             Ok(json!({
                 "ok": true,
                 "sizeBytes": size_bytes,
                 "maxBytes": max_bytes,
+                "encrypted": cfg.webdav.encrypt_enabled,
             }))
         }
         "sync.delete" => {
