@@ -1,3 +1,4 @@
+mod autostart;
 mod cache;
 mod clipboard_history;
 mod commands;
@@ -95,6 +96,8 @@ pub fn run() {
             commands::get_config,
             commands::update_config,
             commands::open_data_dir,
+            commands::get_autostart_status,
+            commands::set_autostart,
             commands::update_hotkey,
             commands::set_plugin_shortcut,
             commands::test_webdav_connection,
@@ -228,16 +231,19 @@ pub fn run() {
                     .build(),
             )
             .setup(move |app| {
-                if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
-                    window::position_on_cursor_monitor(&main_win);
-                    let _ = main_win.show();
-                    let _ = main_win.set_focus();
-                    // 安装完成后由 NSIS 拉起时前台焦点可能仍停留在安装器上，延迟补发一次 set_focus 确保失焦自动隐藏生效
-                    let win_for_focus = main_win.clone();
-                    tauri::async_runtime::spawn(async move {
-                        std::thread::sleep(std::time::Duration::from_millis(180));
-                        let _ = win_for_focus.set_focus();
-                    });
+                let silent_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
+                if !silent_autostart {
+                    if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
+                        window::position_on_cursor_monitor(&main_win);
+                        let _ = main_win.show();
+                        let _ = main_win.set_focus();
+                        // 安装完成后由 NSIS 拉起时前台焦点可能仍停留在安装器上，延迟补发一次 set_focus 确保失焦自动隐藏生效
+                        let win_for_focus = main_win.clone();
+                        tauri::async_runtime::spawn(async move {
+                            std::thread::sleep(std::time::Duration::from_millis(180));
+                            let _ = win_for_focus.set_focus();
+                        });
+                    }
                 }
 
                 // 注册系统托盘图标与右键菜单，方便后台常驻时快速唤起、打开设置或退出
