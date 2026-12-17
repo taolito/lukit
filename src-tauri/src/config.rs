@@ -315,7 +315,9 @@ pub fn load_enabled_plugins(paths: &LukitPaths) -> LukitResult<Vec<String>> {
 }
 
 pub fn save_enabled_plugins(paths: &LukitPaths, enabled: &[String]) -> LukitResult<()> {
-    write_json_atomic(&paths.community_plugins_path(), enabled)
+    let res = write_json_atomic(&paths.community_plugins_path(), enabled);
+    crate::plugin::cache::invalidate_plugin_cache(paths);
+    res
 }
 
 pub fn validate_store_url(raw: &str) -> LukitResult<String> {

@@ -1,4 +1,6 @@
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -10,9 +12,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
 import { CompactTileGrid } from "./components/CompactTileGrid";
-import { PluginStoreView } from "./components/PluginStoreView";
 import { PluginHostView } from "./components/PluginHostView";
-import { SettingsView } from "./components/SettingsView";
+
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
+const PluginStoreView = lazy(() =>
+  import("./components/PluginStoreView").then((m) => ({ default: m.PluginStoreView }))
+);
 import { resolveFluentIconKind } from "./components/FluentIcons";
 import { DEFAULT_CONFIG, type LukitConfig } from "./types/config";
 import type {
@@ -96,6 +103,7 @@ export function App() {
   const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
   const noticeTimerRef = useRef<number | null>(null);
   const lastHeightRef = useRef<number>(0);
+  const searchSeqRef = useRef<number>(0);
 
   queryRef.current = query;
   modeRef.current = mode;
@@ -170,6 +178,7 @@ export function App() {
   }, []);
 
   const runSearch = useCallback(async (q: string) => {
+    const seq = ++searchSeqRef.current;
     if (!q.trim()) {
       setSearchResults([]);
       setSelectedIndex(0);
@@ -180,10 +189,13 @@ export function App() {
         query: q,
         limit: 30,
       });
+      if (seq !== searchSeqRef.current) return;
       setSearchResults(list);
       setSelectedIndex(0);
     } catch (err) {
-      console.error("[lukit] search_items failed:", err);
+      if (seq === searchSeqRef.current) {
+        console.error("[lukit] search_items failed:", err);
+      }
     }
   }, []);
 
@@ -528,26 +540,30 @@ export function App() {
       />
 
       {mode === "settings" ? (
-        <SettingsView
-          config={config}
-          appCount={appCount}
-          dataRoot={dataRoot}
-          filterQuery={pluginInput}
-          onUpdateConfig={handleUpdateConfig}
-          onApplyRemoteConfig={handleApplyRemoteConfig}
-          onRescanned={(count) => {
-            setAppCount(count);
-            loadRecent();
-          }}
-        />
+        <Suspense fallback={<div className="empty-state"><span>正在加载设置...</span></div>}>
+          <SettingsView
+            config={config}
+            appCount={appCount}
+            dataRoot={dataRoot}
+            filterQuery={pluginInput}
+            onUpdateConfig={handleUpdateConfig}
+            onApplyRemoteConfig={handleApplyRemoteConfig}
+            onRescanned={(count) => {
+              setAppCount(count);
+              loadRecent();
+            }}
+          />
+        </Suspense>
       ) : mode === "store" ? (
-        <PluginStoreView
-          filterQuery={pluginInput}
-          onOpenPlugin={(pluginId, featureCode) =>
-            executeItem(`plugin:${pluginId}:${featureCode || "default"}`)
-          }
-          onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
-        />
+        <Suspense fallback={<div className="empty-state"><span>正在加载插件商店...</span></div>}>
+          <PluginStoreView
+            filterQuery={pluginInput}
+            onOpenPlugin={(pluginId, featureCode) =>
+              executeItem(`plugin:${pluginId}:${featureCode || "default"}`)
+            }
+            onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
+          />
+        </Suspense>
       ) : mode === "plugin" && activePlugin ? (
         <>
           <PluginHostView

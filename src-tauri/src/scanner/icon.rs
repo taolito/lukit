@@ -5,11 +5,22 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
-/// 按需提取应用图标并缓存为 PNG，返回可直接用于 <img src> 的 data URI
+/// 按需提取应用图标（一级内存缓存 + 二级磁盘 PNG 缓存），返回可直接用于 <img src> 的 data URI
 pub fn extract_app_icon_data_uri(exec: &str, cache_dir: &Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+
     let trimmed = exec.trim();
     if trimmed.is_empty() {
         return None;
+    }
+
+    static ICON_MEM_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
+    let mem_cache = ICON_MEM_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = mem_cache.read() {
+        if let Some(hit) = guard.get(trimmed) {
+            return hit.clone();
+        }
     }
 
     let _ = fs::create_dir_all(cache_dir);
@@ -20,18 +31,29 @@ pub fn extract_app_icon_data_uri(exec: &str, cache_dir: &Path) -> Option<String>
     let key = hex::encode(hasher.finalize());
     let cache_file = cache_dir.join(format!("{}.png", &key[..16]));
 
-    if let Ok(bytes) = fs::read(&cache_file) {
+    let result = if let Ok(bytes) = fs::read(&cache_file) {
         if !bytes.is_empty() {
-            return Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes)));
+            Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
+        } else {
+            None
         }
-    }
+    } else if let Some(png_bytes) = extract_platform_icon_png(trimmed) {
+        let _ = fs::write(&cache_file, &png_bytes);
+        Some(format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(png_bytes)
+        ))
+    } else {
+        None
+    };
 
-    let png_bytes = extract_platform_icon_png(trimmed)?;
-    let _ = fs::write(&cache_file, &png_bytes);
-    Some(format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(png_bytes)
-    ))
+    if let Ok(mut guard) = mem_cache.write() {
+        if guard.len() > 512 {
+            guard.clear();
+        }
+        guard.insert(trimmed.to_string(), result.clone());
+    }
+    result
 }
 
 #[cfg(target_os = "windows")]

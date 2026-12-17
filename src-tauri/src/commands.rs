@@ -139,6 +139,7 @@ pub fn reregister_all_shortcuts(app: &AppHandle, cfg: &LukitConfig) -> LukitResu
 }
 
 fn hot_reload_plugins(app: &AppHandle, state: &AppState) -> LukitResult<()> {
+    crate::plugin::cache::invalidate_plugin_cache(&state.paths);
     let enabled = load_enabled_plugins(&state.paths)?;
     let indexed_plugins = build_indexed_plugins(&state.paths, &enabled);
     let app_count = {
@@ -158,16 +159,7 @@ fn resolve_plugin_session(
     plugin_id: &str,
     feature_code: &str,
 ) -> LukitResult<PluginSession> {
-    validate_plugin_id(plugin_id)?;
-    let enabled = load_enabled_plugins(paths)?;
-    if !enabled.iter().any(|id| id == plugin_id) {
-        return Err(LukitError::PluginNotEnabled(plugin_id.to_string()));
-    }
-
-    let manifest_path = paths.plugin_dir(plugin_id).join("manifest.json");
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|_| LukitError::PluginNotEnabled(plugin_id.to_string()))?;
-    let manifest: PluginManifest = serde_json::from_str(&raw)?;
+    let manifest = crate::plugin::cache::get_enabled_manifest_cached(paths, plugin_id)?;
 
     let entry_file = if manifest.entry.ends_with(".html") {
         manifest.entry.as_str()
@@ -360,10 +352,11 @@ pub async fn execute_item(
         let plugin_id = parts.next().unwrap_or("");
         let feature_code = parts.next().unwrap_or("default");
 
-        // 若目标功能或插件声明了独立窗口模式且具备对应权限，直接以独立窗口拉起（如全屏截图遮罩 / 底部剪贴板条）
-        let manifest_path = state.paths.plugin_dir(plugin_id).join("manifest.json");
-        if let Ok(raw) = fs::read_to_string(&manifest_path) {
-            if let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw) {
+        // 若目标功能或插件声明了独立窗口模式且具备对应权限，直接以独立窗口拉起（命中内存缓存，免读盘）
+        if let Ok(manifest) =
+            crate::plugin::cache::get_enabled_manifest_cached(&state.paths, plugin_id)
+        {
+            {
                 let feature_spec = manifest
                     .features
                     .iter()
@@ -414,7 +407,17 @@ pub async fn execute_item(
                 reason: format!("提权启动线程异常：{e}"),
             })??;
         } else {
-            scanner::launch_app(exec, &item.args, item.working_dir.as_deref())?;
+            let exec_owned = exec.to_string();
+            let args_owned = item.args.clone();
+            let dir_owned = item.working_dir.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                scanner::launch_app(&exec_owned, &args_owned, dir_owned.as_deref())
+            })
+            .await
+            .map_err(|e| LukitError::LaunchFailed {
+                exec: exec.to_string(),
+                reason: format!("启动线程异常：{e}"),
+            })??;
         }
     }
 
