@@ -5,13 +5,16 @@ use crate::error::LukitResult;
 use crate::paths::LukitPaths;
 
 pub const BUILTIN_JSON_FORMATTER_ID: &str = "json-formatter";
-const BUILTIN_VERSION: &str = "1.1.0";
+const JSON_FORMATTER_VERSION: &str = "1.2.0";
 
-const MANIFEST_JSON: &str = r#"{
+pub const BUILTIN_CALCULATOR_ID: &str = "calculator";
+const CALCULATOR_VERSION: &str = "1.0.0";
+
+const JSON_MANIFEST_JSON: &str = r#"{
   "id": "json-formatter",
   "name": "JSON 格式化",
-  "version": "1.1.0",
-  "description": "格式化、压缩、校验 JSON，支持顶部输入框实时透传",
+  "version": "1.2.0",
+  "description": "格式化、压缩、校验 JSON，支持粘贴任意 JSON 字符串自动正则匹配",
   "author": "Lukit",
   "entry": "index.html",
   "styles": "styles.css",
@@ -25,7 +28,11 @@ const MANIFEST_JSON: &str = r#"{
     {
       "code": "format",
       "explain": "JSON 格式化",
-      "cmds": ["json", "format", "格式化", "压缩", "校验"]
+      "cmds": ["json", "format", "格式化", "压缩", "校验"],
+      "regexCmds": [
+        "^\\s*\\{[\\s\\S]*\\}\\s*$",
+        "^\\s*\\[[\\s\\S]*\\]\\s*$"
+      ]
     }
   ]
 }
@@ -36,7 +43,7 @@ const DEFAULT_DATA_JSON: &str = r#"{
 }
 "#;
 
-const INDEX_HTML: &str = r#"<!doctype html>
+const JSON_INDEX_HTML: &str = r#"<!doctype html>
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
@@ -78,7 +85,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
-const STYLES_CSS: &str = r#":root {
+const JSON_STYLES_CSS: &str = r#":root {
   --jf-text: rgba(255, 255, 255, 0.92);
   --jf-muted: rgba(255, 255, 255, 0.56);
   --jf-card: rgba(255, 255, 255, 0.045);
@@ -209,7 +216,7 @@ body {
 }
 "#;
 
-const MAIN_JS: &str = r#"(function () {
+const JSON_MAIN_JS: &str = r#"(function () {
   let reqSeq = 0;
   const pending = new Map();
 
@@ -338,37 +345,330 @@ const MAIN_JS: &str = r#"(function () {
 })();
 "#;
 
-/// 确保内置示例插件 `json-formatter` 落盘到 `~/.lukit/plugins/json-formatter/`（并在版本升级时自动刷新资源）
-pub fn ensure_builtin_plugins(paths: &LukitPaths) -> LukitResult<()> {
-    let dir = paths.plugin_dir(BUILTIN_JSON_FORMATTER_ID);
+const CALC_MANIFEST_JSON: &str = r#"{
+  "id": "calculator",
+  "name": "快速计算器",
+  "version": "1.0.0",
+  "description": "输入四则运算表达式自动正则匹配并实时计算结果",
+  "author": "Lukit",
+  "entry": "index.html",
+  "styles": "styles.css",
+  "permissions": [
+    "clipboard.write"
+  ],
+  "features": [
+    {
+      "code": "calc",
+      "explain": "快速计算器",
+      "cmds": ["calc", "calculator", "计算器", "算术"],
+      "regexCmds": [
+        "^\\s*[\\d(][\\d\\s.+\\-*/%^()]*[+\\-*/%^][\\d\\s.+\\-*/%^()]*\\d\\)?\\s*$"
+      ]
+    }
+  ]
+}
+"#;
+
+const CALC_INDEX_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>快速计算器</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="calc-root">
+      <div class="calc-card">
+        <div class="calc-label">当前表达式</div>
+        <div id="calc-expr" class="calc-expr">在顶部输入框输入表达式，如 (128 + 32) * 1.5</div>
+        <div class="calc-divider"></div>
+        <div class="calc-result-row">
+          <div>
+            <div class="calc-label">计算结果</div>
+            <div id="calc-result" class="calc-result">—</div>
+          </div>
+          <button id="btn-copy-result" class="calc-btn">复制结果</button>
+        </div>
+      </div>
+      <div id="calc-status" class="calc-status">支持 + - * / % ^ 与括号嵌套 · 实时响应顶部输入</div>
+    </div>
+    <script src="main.js"></script>
+  </body>
+</html>
+"#;
+
+const CALC_STYLES_CSS: &str = r#":root {
+  --c-text: rgba(255, 255, 255, 0.92);
+  --c-muted: rgba(255, 255, 255, 0.56);
+  --c-card: rgba(255, 255, 255, 0.045);
+  --c-stroke: rgba(255, 255, 255, 0.09);
+  --c-accent: #68c6f8;
+  --c-accent-soft: rgba(104, 198, 248, 0.14);
+  --c-accent-border: rgba(104, 198, 248, 0.34);
+  --c-ok: #78e09e;
+  --c-err: #f87171;
+}
+
+:root[data-theme="light"] {
+  --c-text: rgba(24, 25, 28, 0.92);
+  --c-muted: rgba(24, 25, 28, 0.56);
+  --c-card: rgba(255, 255, 255, 0.8);
+  --c-stroke: rgba(0, 0, 0, 0.09);
+  --c-accent: #0b66c3;
+  --c-accent-soft: rgba(11, 102, 195, 0.1);
+  --c-accent-border: rgba(11, 102, 195, 0.3);
+  --c-ok: #15803d;
+  --c-err: #dc2626;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 100%; height: 100%; background: transparent; color: var(--c-text);
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+}
+.calc-root { display: flex; flex-direction: column; gap: 12px; padding: 18px 20px; height: 100%; }
+.calc-card {
+  border-radius: 12px; border: 1px solid var(--c-stroke); background: var(--c-card);
+  padding: 18px 20px; display: flex; flex-direction: column; gap: 12px;
+}
+.calc-label { font-size: 11.5px; color: var(--c-muted); }
+.calc-expr {
+  font-family: "Cascadia Code", Consolas, monospace; font-size: 16px; color: var(--c-text);
+  word-break: break-all;
+}
+.calc-divider { height: 1px; background: var(--c-stroke); }
+.calc-result-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.calc-result {
+  margin-top: 4px; font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 32px; font-weight: 600; color: var(--c-accent);
+}
+.calc-btn {
+  padding: 8px 16px; border-radius: 9px; border: 1px solid var(--c-accent-border);
+  background: var(--c-accent-soft); color: var(--c-accent); font-size: 13px;
+  font-weight: 600; cursor: pointer;
+}
+.calc-status { font-size: 12px; color: var(--c-muted); }
+.calc-status.ok { color: var(--c-ok); }
+.calc-status.err { color: var(--c-err); }
+"#;
+
+const CALC_MAIN_JS: &str = r#"(function () {
+  let reqSeq = 0;
+  const pending = new Map();
+  let lastResult = "";
+
+  const exprEl = document.getElementById("calc-expr");
+  const resultEl = document.getElementById("calc-result");
+  const statusEl = document.getElementById("calc-status");
+
+  function callGateway(action, payload = {}) {
+    return new Promise((resolve, reject) => {
+      const reqId = ++reqSeq;
+      pending.set(reqId, { resolve, reject });
+      window.parent.postMessage({ type: "lukit:invoke", reqId, action, payload }, "*");
+    });
+  }
+
+  // 安全递归下降四则运算求值器（不使用 eval）
+  function evalExpression(raw) {
+    const tokens = [];
+    let i = 0;
+    while (i < raw.length) {
+      const ch = raw[i];
+      if (/\s/.test(ch)) { i++; continue; }
+      if ("+-*/%^()".includes(ch)) { tokens.push(ch); i++; continue; }
+      if (/[\d.]/.test(ch)) {
+        let num = "";
+        while (i < raw.length && /[\d.]/.test(raw[i])) num += raw[i++];
+        const parsed = Number(num);
+        if (!Number.isFinite(parsed)) throw new Error("无效数字");
+        tokens.push(parsed);
+        continue;
+      }
+      throw new Error("不支持的字符: " + ch);
+    }
+    let pos = 0;
+    function parseExpr() {
+      let left = parseTerm();
+      while (tokens[pos] === "+" || tokens[pos] === "-") {
+        const op = tokens[pos++];
+        const right = parseTerm();
+        left = op === "+" ? left + right : left - right;
+      }
+      return left;
+    }
+    function parseTerm() {
+      let left = parsePow();
+      while (tokens[pos] === "*" || tokens[pos] === "/" || tokens[pos] === "%") {
+        const op = tokens[pos++];
+        const right = parsePow();
+        if (op === "*") left *= right;
+        else if (op === "/") {
+          if (right === 0) throw new Error("除数不能为 0");
+          left /= right;
+        } else left %= right;
+      }
+      return left;
+    }
+    function parsePow() {
+      let base = parseUnary();
+      if (tokens[pos] === "^") {
+        pos++;
+        base = Math.pow(base, parsePow());
+      }
+      return base;
+    }
+    function parseUnary() {
+      if (tokens[pos] === "+") { pos++; return parseUnary(); }
+      if (tokens[pos] === "-") { pos++; return -parseUnary(); }
+      if (tokens[pos] === "(") {
+        pos++;
+        const val = parseExpr();
+        if (tokens[pos] !== ")") throw new Error("缺少右括号");
+        pos++;
+        return val;
+      }
+      const val = tokens[pos++];
+      if (typeof val !== "number") throw new Error("表达式语法不完整");
+      return val;
+    }
+    if (tokens.length === 0) return null;
+    const val = parseExpr();
+    if (pos < tokens.length) throw new Error("多余符号");
+    return Math.round(val * 1e12) / 1e12;
+  }
+
+  function updateInput(text) {
+    const trimmed = (text || "").trim();
+    if (!trimmed) {
+      exprEl.textContent = "在顶部输入框输入表达式，如 (128 + 32) * 1.5";
+      resultEl.textContent = "—";
+      lastResult = "";
+      statusEl.textContent = "支持 + - * / % ^ 与括号嵌套 · 实时响应顶部输入";
+      statusEl.className = "calc-status";
+      return;
+    }
+    exprEl.textContent = trimmed;
+    try {
+      const val = evalExpression(trimmed);
+      lastResult = String(val);
+      resultEl.textContent = lastResult;
+      statusEl.textContent = "计算完成 · 点击右侧按钮可一键复制";
+      statusEl.className = "calc-status ok";
+    } catch (err) {
+      lastResult = "";
+      resultEl.textContent = "—";
+      statusEl.textContent = err.message;
+      statusEl.className = "calc-status err";
+    }
+  }
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "lukit:theme") {
+      document.documentElement.setAttribute("data-theme", msg.theme === "light" ? "light" : "dark");
+      return;
+    }
+    if (msg.type === "lukit:input") {
+      updateInput(msg.value);
+      return;
+    }
+    if (msg.type === "lukit:response") {
+      const h = pending.get(msg.reqId);
+      if (!h) return;
+      pending.delete(msg.reqId);
+      if (msg.ok) h.resolve(msg.data);
+      else h.reject(new Error(msg.error || "Gateway error"));
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      window.parent.postMessage({ type: "lukit:escape" }, "*");
+    }
+  });
+
+  document.getElementById("btn-copy-result").addEventListener("click", async () => {
+    if (!lastResult) return;
+    try {
+      await callGateway("clipboard.write", { text: lastResult });
+      statusEl.textContent = `已复制结果 ${lastResult} 到剪贴板`;
+      statusEl.className = "calc-status ok";
+    } catch (err) {
+      statusEl.textContent = `复制失败：${err.message}`;
+      statusEl.className = "calc-status err";
+    }
+  });
+})();
+"#;
+
+fn install_or_upgrade_plugin(
+    paths: &LukitPaths,
+    id: &str,
+    version: &str,
+    manifest: &str,
+    html: &str,
+    css: &str,
+    js: &str,
+    default_data: Option<&str>,
+) -> LukitResult<()> {
+    let dir = paths.plugin_dir(id);
     let manifest_path = dir.join("manifest.json");
     let needs_install = if manifest_path.exists() {
         fs::read_to_string(&manifest_path)
-            .map(|raw| !raw.contains(&format!("\"version\": \"{BUILTIN_VERSION}\"")))
+            .map(|raw| !raw.contains(&format!("\"version\": \"{version}\"")))
             .unwrap_or(true)
     } else {
         true
     };
 
-    if !needs_install {
-        return Ok(());
-    }
-
-    fs::create_dir_all(&dir)?;
-    fs::write(&manifest_path, MANIFEST_JSON)?;
-    fs::write(dir.join("index.html"), INDEX_HTML)?;
-    fs::write(dir.join("styles.css"), STYLES_CSS)?;
-    fs::write(dir.join("main.js"), MAIN_JS)?;
-    if !dir.join("data.json").exists() {
-        fs::write(dir.join("data.json"), DEFAULT_DATA_JSON)?;
+    if needs_install {
+        fs::create_dir_all(&dir)?;
+        fs::write(&manifest_path, manifest)?;
+        fs::write(dir.join("index.html"), html)?;
+        fs::write(dir.join("styles.css"), css)?;
+        fs::write(dir.join("main.js"), js)?;
+        if let Some(data) = default_data {
+            if !dir.join("data.json").exists() {
+                fs::write(dir.join("data.json"), data)?;
+            }
+        }
     }
 
     let mut enabled = load_enabled_plugins(paths)?;
-    if !enabled.iter().any(|id| id == BUILTIN_JSON_FORMATTER_ID) {
-        enabled.push(BUILTIN_JSON_FORMATTER_ID.to_string());
+    if !enabled.iter().any(|existing| existing == id) {
+        enabled.push(id.to_string());
         save_enabled_plugins(paths, &enabled)?;
     }
 
+    Ok(())
+}
+
+/// 确保内置示例插件（JSON 格式化、快速计算器）落盘并启用
+pub fn ensure_builtin_plugins(paths: &LukitPaths) -> LukitResult<()> {
+    install_or_upgrade_plugin(
+        paths,
+        BUILTIN_JSON_FORMATTER_ID,
+        JSON_FORMATTER_VERSION,
+        JSON_MANIFEST_JSON,
+        JSON_INDEX_HTML,
+        JSON_STYLES_CSS,
+        JSON_MAIN_JS,
+        Some(DEFAULT_DATA_JSON),
+    )?;
+    install_or_upgrade_plugin(
+        paths,
+        BUILTIN_CALCULATOR_ID,
+        CALCULATOR_VERSION,
+        CALC_MANIFEST_JSON,
+        CALC_INDEX_HTML,
+        CALC_STYLES_CSS,
+        CALC_MAIN_JS,
+        None,
+    )?;
     Ok(())
 }
 
@@ -393,8 +693,12 @@ mod tests {
         assert!(plugin_dir.join("styles.css").exists());
         assert!(plugin_dir.join("data.json").exists());
 
+        let calc_dir = paths.plugin_dir(BUILTIN_CALCULATOR_ID);
+        assert!(calc_dir.join("manifest.json").exists());
+
         let enabled = load_enabled_plugins(&paths).expect("enabled");
         assert!(enabled.contains(&BUILTIN_JSON_FORMATTER_ID.to_string()));
+        assert!(enabled.contains(&BUILTIN_CALCULATOR_ID.to_string()));
 
         let _ = fs::remove_dir_all(&tmp);
     }

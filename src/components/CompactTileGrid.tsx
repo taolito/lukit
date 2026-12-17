@@ -9,59 +9,66 @@ interface CompactTileGridProps {
   sectionLabel?: string;
   emptyText?: string;
   onSelect: (index: number) => void;
-  onExecute: (id: string) => void;
+  onExecute: (id: string, matchedByRegex?: boolean) => void;
 }
 
 const iconCache = new Map<string, string | null>();
 const iconPending = new Map<string, Promise<string | null>>();
 
-function fetchAppIconCached(exec: string): Promise<string | null> {
-  if (iconCache.has(exec)) {
-    return Promise.resolve(iconCache.get(exec) ?? null);
+function fetchAppIconCached(target: string): Promise<string | null> {
+  if (iconCache.has(target)) {
+    return Promise.resolve(iconCache.get(target) ?? null);
   }
-  const inflight = iconPending.get(exec);
+  const inflight = iconPending.get(target);
   if (inflight) return inflight;
 
-  const promise = invoke<string | null>("get_app_icon", { exec })
+  const promise = invoke<string | null>("get_app_icon", { exec: target })
     .then((uri) => {
-      iconCache.set(exec, uri ?? null);
-      iconPending.delete(exec);
+      iconCache.set(target, uri ?? null);
+      iconPending.delete(target);
       return uri ?? null;
     })
     .catch(() => {
-      iconCache.set(exec, null);
-      iconPending.delete(exec);
+      iconCache.set(target, null);
+      iconPending.delete(target);
       return null;
     });
 
-  iconPending.set(exec, promise);
+  iconPending.set(target, promise);
   return promise;
 }
 
 const TileIcon: React.FC<{ item: SearchItem }> = ({ item }) => {
-  const execPath = item.category === "app" ? item.exec ?? null : null;
+  // 系统应用优先使用显式指定的 icon 资源（如 shell32.dll,21 / control.exe），普通应用使用 exec (.lnk/.exe)
+  const iconTarget =
+    item.category === "app"
+      ? item.icon && item.icon !== "app"
+        ? item.icon
+        : item.exec ?? null
+      : null;
+
   const [iconUri, setIconUri] = useState<string | null>(() => {
-    if (!execPath) return null;
-    return iconCache.get(execPath) ?? null;
+    if (!iconTarget) return null;
+    return iconCache.get(iconTarget) ?? null;
   });
 
   useEffect(() => {
-    if (!execPath) {
+    if (!iconTarget) {
       setIconUri(null);
       return;
     }
-    if (iconCache.has(execPath)) {
-      setIconUri(iconCache.get(execPath) ?? null);
+    if (iconCache.has(iconTarget)) {
+      setIconUri(iconCache.get(iconTarget) ?? null);
       return;
     }
     let cancelled = false;
-    fetchAppIconCached(execPath).then((uri) => {
+    fetchAppIconCached(iconTarget).then((uri) => {
       if (!cancelled) setIconUri(uri);
     });
     return () => {
       cancelled = true;
     };
-  }, [execPath]);
+  }, [iconTarget]);
 
   if (iconUri) {
     return (
@@ -120,7 +127,7 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
               title={entry.item.title}
               className={`compact-tile ${isSelected ? "is-selected" : ""}`}
               onMouseEnter={() => onSelect(idx)}
-              onClick={() => onExecute(entry.item.id)}
+              onClick={() => onExecute(entry.item.id, entry.matchedByRegex)}
             >
               <TileIcon item={entry.item} />
               <span className="tile-label">{entry.item.title}</span>

@@ -7,13 +7,16 @@ use sha2::{Digest, Sha256};
 
 /// 按需提取应用图标并缓存为 PNG，返回可直接用于 <img src> 的 data URI
 pub fn extract_app_icon_data_uri(exec: &str, cache_dir: &Path) -> Option<String> {
-    if exec.trim().is_empty() {
+    let trimmed = exec.trim();
+    if trimmed.is_empty() {
         return None;
     }
 
     let _ = fs::create_dir_all(cache_dir);
     let mut hasher = Sha256::new();
-    hasher.update(exec.as_bytes());
+    // v2 前缀：自动刷新旧版可能缓存的空白/低兼容性图标
+    hasher.update(b"v2:");
+    hasher.update(trimmed.as_bytes());
     let key = hex::encode(hasher.finalize());
     let cache_file = cache_dir.join(format!("{}.png", &key[..16]));
 
@@ -23,7 +26,7 @@ pub fn extract_app_icon_data_uri(exec: &str, cache_dir: &Path) -> Option<String>
         }
     }
 
-    let png_bytes = extract_platform_icon_png(exec)?;
+    let png_bytes = extract_platform_icon_png(trimmed)?;
     let _ = fs::write(&cache_file, &png_bytes);
     Some(format!(
         "data:image/png;base64,{}",
@@ -32,159 +35,242 @@ pub fn extract_app_icon_data_uri(exec: &str, cache_dir: &Path) -> Option<String>
 }
 
 #[cfg(target_os = "windows")]
-fn extract_platform_icon_png(exec: &str) -> Option<Vec<u8>> {
+fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
     use std::ffi::OsStr;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
+    use std::sync::{Mutex, OnceLock};
 
     use windows_sys::Win32::Graphics::Gdi::{
-        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
     use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows_sys::Win32::UI::Shell::{
-        SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+        ExtractIconExW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_ICONLOCATION,
+        SHGFI_LARGEICON,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, DrawIconEx, LoadImageW, DI_NORMAL, HICON, IMAGE_ICON, LR_DEFAULTSIZE,
+        LR_LOADFROMFILE,
+    };
 
-    let wide: Vec<u16> = OsStr::new(exec)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    // Windows Shell32 图标提取并非完全线程安全，串行化可避免并发请求时部分应用（如钉钉/Apifox）图标提取失败
+    static SHELL_ICON_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = SHELL_ICON_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn parse_icon_spec(spec: &str) -> (&str, i32) {
+        if let Some((path, idx_str)) = spec.rsplit_once(',') {
+            if let Ok(idx) = idx_str.trim().parse::<i32>() {
+                return (path.trim(), idx);
+            }
+        }
+        (spec, 0)
+    }
+
+    unsafe fn extract_hicon_from_file(path: &str, index: i32) -> HICON {
+        let wide = to_wide(path);
+        if path.to_ascii_lowercase().ends_with(".ico") {
+            let h = LoadImageW(
+                null_mut(),
+                wide.as_ptr(),
+                IMAGE_ICON,
+                48,
+                48,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            );
+            if !h.is_null() {
+                return h as HICON;
+            }
+        }
+
+        let mut large: HICON = null_mut();
+        let count = ExtractIconExW(wide.as_ptr(), index, &mut large, null_mut(), 1);
+        if count > 0 && !large.is_null() {
+            return large;
+        }
+        null_mut()
+    }
+
+    unsafe fn render_hicon_to_dib(hicon: HICON, size: u32, fill_white: bool) -> Option<Vec<u8>> {
+        let hdc = CreateCompatibleDC(null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+
+        let mut bits_ptr: *mut core::ffi::c_void = null_mut();
+        let hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0);
+        if hbm.is_null() || bits_ptr.is_null() {
+            DeleteDC(hdc);
+            return None;
+        }
+
+        let old = SelectObject(hdc, hbm as _);
+        let byte_len = (size as usize) * (size as usize) * 4;
+        let slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, byte_len);
+        if fill_white {
+            for px in slice.chunks_exact_mut(4) {
+                px[0] = 255;
+                px[1] = 255;
+                px[2] = 255;
+                px[3] = 0;
+            }
+        } else {
+            slice.fill(0);
+        }
+
+        let ok = DrawIconEx(
+            hdc,
+            0,
+            0,
+            hicon,
+            size as i32,
+            size as i32,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        );
+
+        let result = if ok != 0 {
+            Some(slice.to_vec())
+        } else {
+            None
+        };
+
+        SelectObject(hdc, old);
+        DeleteObject(hbm as _);
+        DeleteDC(hdc);
+        result
+    }
+
+    /// 使用 DrawIconEx 双通道渲染，兼容 32bpp RGBA、PNG 压缩 ICO、Electron/Qt 应用与传统掩码图标
+    unsafe fn hicon_to_png(hicon: HICON) -> Option<Vec<u8>> {
+        let size = 48u32;
+        let black_bgra = render_hicon_to_dib(hicon, size, false)?;
+        let pixel_count = (size as usize) * (size as usize);
+
+        let has_alpha = black_bgra.chunks_exact(4).any(|px| px[3] != 0);
+        let mut rgba = Vec::with_capacity(pixel_count * 4);
+        let mut has_visible_pixel = false;
+
+        if has_alpha {
+            for px in black_bgra.chunks_exact(4) {
+                let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+                if a > 0 {
+                    has_visible_pixel = true;
+                }
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        } else {
+            // 传统非 32bpp 图标：通过黑底与白底差值精确还原抗锯齿 Alpha
+            let white_bgra = render_hicon_to_dib(hicon, size, true)?;
+            for i in 0..pixel_count {
+                let base = i * 4;
+                let (bb, bg, br) = (black_bgra[base], black_bgra[base + 1], black_bgra[base + 2]);
+                let (wb, wg, wr) = (white_bgra[base], white_bgra[base + 1], white_bgra[base + 2]);
+                let diff = wr
+                    .saturating_sub(br)
+                    .max(wg.saturating_sub(bg))
+                    .max(wb.saturating_sub(bb));
+                let a = 255u8.saturating_sub(diff);
+                if a > 0 {
+                    has_visible_pixel = true;
+                }
+                rgba.extend_from_slice(&[br, bg, bb, a]);
+            }
+        }
+
+        if !has_visible_pixel {
+            return None;
+        }
+        encode_rgba_png(size, size, &rgba)
+    }
 
     unsafe {
         let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
 
-        let mut shfi: SHFILEINFOW = zeroed();
-        let res = SHGetFileInfoW(
-            wide.as_ptr(),
-            0,
-            &mut shfi,
-            size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        );
-        if res == 0 || shfi.hIcon.is_null() {
-            return None;
+        let (spec_path, spec_idx) = parse_icon_spec(target);
+        let mut hicon: HICON = null_mut();
+
+        // 1. 若明确带有 ",index" 或直接指向 .ico/.exe/.dll，优先精准提取
+        if target.contains(',') || spec_path.to_ascii_lowercase().ends_with(".ico") {
+            hicon = extract_hicon_from_file(spec_path, spec_idx);
         }
 
-        let hicon = shfi.hIcon;
-        let mut icon_info: ICONINFO = zeroed();
-        if GetIconInfo(hicon, &mut icon_info) == 0 {
-            DestroyIcon(hicon);
-            return None;
-        }
-
-        let png_result = (|| -> Option<Vec<u8>> {
-            let hbm_color = icon_info.hbmColor;
-            if hbm_color.is_null() {
-                return None;
-            }
-
-            let mut bmp: BITMAP = zeroed();
-            if GetObjectW(
-                hbm_color as _,
-                size_of::<BITMAP>() as i32,
-                &mut bmp as *mut _ as *mut _,
-            ) == 0
-            {
-                return None;
-            }
-
-            let width = bmp.bmWidth.unsigned_abs();
-            let height = bmp.bmHeight.unsigned_abs();
-            if width == 0 || height == 0 || width > 256 || height > 256 {
-                return None;
-            }
-
-            let hdc = GetDC(null_mut());
-            if hdc.is_null() {
-                return None;
-            }
-
-            let mut bmi: BITMAPINFO = zeroed();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32), // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            };
-
-            let pixel_count = (width as usize) * (height as usize);
-            let mut bgra = vec![0u8; pixel_count * 4];
-            let lines = GetDIBits(
-                hdc,
-                hbm_color,
+        // 2. 若是 .lnk 或普通可执行文件，先查询 Shell IconLocation（覆盖钉钉、Apifox 等自定义快捷方式图标）
+        if hicon.is_null() {
+            let wide = to_wide(spec_path);
+            let mut shfi_loc: SHFILEINFOW = zeroed();
+            let loc_res = SHGetFileInfoW(
+                wide.as_ptr(),
                 0,
-                height,
-                bgra.as_mut_ptr() as *mut _,
-                &mut bmi,
-                DIB_RGB_COLORS,
+                &mut shfi_loc,
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICONLOCATION,
             );
-
-            // 若颜色位图不含 Alpha（旧式图标），则结合 hbmMask 还原透明度
-            let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
-            let mut mask_bgra: Option<Vec<u8>> = None;
-            if !has_alpha && !icon_info.hbmMask.is_null() {
-                let mut mask_buf = vec![0u8; pixel_count * 4];
-                let mask_lines = GetDIBits(
-                    hdc,
-                    icon_info.hbmMask,
-                    0,
-                    height,
-                    mask_buf.as_mut_ptr() as *mut _,
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                );
-                if mask_lines > 0 {
-                    mask_bgra = Some(mask_buf);
+            if loc_res != 0 {
+                let nul_pos = shfi_loc
+                    .szDisplayName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(shfi_loc.szDisplayName.len());
+                let icon_file = String::from_utf16_lossy(&shfi_loc.szDisplayName[..nul_pos]);
+                if !icon_file.trim().is_empty() {
+                    hicon = extract_hicon_from_file(icon_file.trim(), shfi_loc.iIcon);
                 }
             }
-
-            ReleaseDC(null_mut(), hdc);
-
-            if lines == 0 {
-                return None;
-            }
-
-            let mut rgba = Vec::with_capacity(pixel_count * 4);
-            for i in 0..pixel_count {
-                let base = i * 4;
-                let b = bgra[base];
-                let g = bgra[base + 1];
-                let r = bgra[base + 2];
-                let a = if has_alpha {
-                    bgra[base + 3]
-                } else if let Some(ref mask) = mask_bgra {
-                    if mask[base] == 0 {
-                        255
-                    } else {
-                        0
-                    }
-                } else {
-                    255
-                };
-                rgba.extend_from_slice(&[r, g, b, a]);
-            }
-
-            encode_rgba_png(width, height, &rgba)
-        })();
-
-        if !icon_info.hbmColor.is_null() {
-            DeleteObject(icon_info.hbmColor as _);
         }
-        if !icon_info.hbmMask.is_null() {
-            DeleteObject(icon_info.hbmMask as _);
+
+        // 3. 回退到 SHGetFileInfoW(SHGFI_ICON | SHGFI_LARGEICON)
+        if hicon.is_null() {
+            let wide = to_wide(spec_path);
+            let mut shfi: SHFILEINFOW = zeroed();
+            let res = SHGetFileInfoW(
+                wide.as_ptr(),
+                0,
+                &mut shfi,
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            );
+            if res != 0 && !shfi.hIcon.is_null() {
+                hicon = shfi.hIcon;
+            }
         }
+
+        // 4. 最终回退：直接尝试 ExtractIconExW(spec_path, 0)
+        if hicon.is_null() {
+            hicon = extract_hicon_from_file(spec_path, 0);
+        }
+
+        if hicon.is_null() {
+            return None;
+        }
+
+        let png_result = hicon_to_png(hicon);
         DestroyIcon(hicon);
-
         png_result
     }
 }

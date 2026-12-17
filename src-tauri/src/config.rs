@@ -41,7 +41,7 @@ pub struct WindowConfig {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
-            width: 660,
+            width: 760,
             height: 480,
             hide_on_blur: true,
         }

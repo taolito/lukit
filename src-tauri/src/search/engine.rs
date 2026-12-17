@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::pinyin_util::{preprocess_text, PreprocessedText};
@@ -41,6 +42,8 @@ pub struct SearchItem {
     pub category: ItemCategory,
     pub icon: String,
     pub aliases: Vec<String>,
+    #[serde(default)]
+    pub regex_patterns: Vec<String>,
     pub frecency: u32,
     #[serde(default)]
     pub exec: Option<String>,
@@ -56,6 +59,7 @@ pub struct SearchResult {
     pub item: SearchItem,
     pub score: u32,
     pub matched_indices: Vec<u32>,
+    pub matched_by_regex: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +68,15 @@ pub struct IndexedItem {
     pub title_meta: PreprocessedText,
     pub aliases_joined: String,
     pub aliases_meta: PreprocessedText,
+    #[serde(skip)]
+    pub compiled_regexes: Vec<Regex>,
+}
+
+fn compile_regexes(patterns: &[String]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .filter_map(|pat| Regex::new(pat).ok())
+        .collect()
 }
 
 impl IndexedItem {
@@ -71,11 +84,19 @@ impl IndexedItem {
         let title_meta = preprocess_text(&item.title);
         let aliases_joined = item.aliases.join(" ");
         let aliases_meta = preprocess_text(&aliases_joined);
+        let compiled_regexes = compile_regexes(&item.regex_patterns);
         Self {
             item,
             title_meta,
             aliases_joined,
             aliases_meta,
+            compiled_regexes,
+        }
+    }
+
+    pub fn ensure_compiled(&mut self) {
+        if self.compiled_regexes.is_empty() && !self.item.regex_patterns.is_empty() {
+            self.compiled_regexes = compile_regexes(&self.item.regex_patterns);
         }
     }
 }
@@ -96,7 +117,10 @@ impl SearchEngine {
         Self::from_indexed(indexed)
     }
 
-    pub fn from_indexed(items: Vec<IndexedItem>) -> Self {
+    pub fn from_indexed(mut items: Vec<IndexedItem>) -> Self {
+        for item in &mut items {
+            item.ensure_compiled();
+        }
         Self {
             items,
             matcher: Matcher::new(Config::DEFAULT),
@@ -136,6 +160,7 @@ impl SearchEngine {
             if let Some(&prev) = frecency_map.get(&entry.item.id) {
                 entry.item.frecency = prev;
             }
+            entry.ensure_compiled();
         }
 
         let non_apps: Vec<IndexedItem> = self
@@ -149,7 +174,7 @@ impl SearchEngine {
         self.items.extend(scanned_indexed);
     }
 
-    /// 热更新已启用插件的触发词索引（安装/卸载/启用/禁用后无需重启）
+    /// 热更新已启用插件的触发词与正则索引（安装/卸载/启用/禁用后无需重启）
     pub fn merge_indexed_plugins(&mut self, mut plugin_items: Vec<IndexedItem>) {
         let frecency_map: HashMap<String, u32> = self
             .items
@@ -161,6 +186,7 @@ impl SearchEngine {
             if let Some(&prev) = frecency_map.get(&entry.item.id) {
                 entry.item.frecency = prev;
             }
+            entry.ensure_compiled();
         }
 
         let non_plugins: Vec<IndexedItem> = self
@@ -185,6 +211,7 @@ impl SearchEngine {
                     category: ItemCategory::App,
                     icon: app.icon_path.unwrap_or_else(|| "app".to_string()),
                     aliases: app.aliases,
+                    regex_patterns: Vec::new(),
                     frecency: 10,
                     exec: Some(app.exec),
                     args: app.args,
@@ -211,6 +238,7 @@ impl SearchEngine {
                         item: entry.item.clone(),
                         score: entry.item.frecency,
                         matched_indices: Vec::new(),
+                        matched_by_regex: false,
                     });
                 }
             }
@@ -239,6 +267,7 @@ impl SearchEngine {
                     item: entry.item.clone(),
                     score: entry.item.frecency,
                     matched_indices: Vec::new(),
+                    matched_by_regex: false,
                 });
             }
         }
@@ -267,6 +296,7 @@ impl SearchEngine {
                     item: idx.item.clone(),
                     score: idx.item.frecency,
                     matched_indices: Vec::new(),
+                    matched_by_regex: false,
                 })
                 .collect();
             results.sort_by(|a, b| {
@@ -294,14 +324,24 @@ impl SearchEngine {
         for idx in &self.items {
             let mut best_score: u32 = 0;
             let mut best_indices: Vec<u32> = Vec::new();
+            let mut matched_by_regex = false;
 
+            // 1. 插件正则规则匹配（如 JSON 字符串、四则运算表达式等）
+            if idx.compiled_regexes.iter().any(|re| re.is_match(trimmed)) {
+                matched_by_regex = true;
+                best_score = 1200;
+            }
+
+            // 2. 标题与拼音/别名模糊匹配
             indices_buf.clear();
             let title_haystack = Utf32Str::new(&idx.item.title, utf32_buf);
             if let Some(s) = pattern.indices(title_haystack, matcher, &mut indices_buf) {
-                best_score = s;
-                indices_buf.sort_unstable();
-                indices_buf.dedup();
-                best_indices.clone_from(&indices_buf);
+                if s > best_score {
+                    best_score = s;
+                    indices_buf.sort_unstable();
+                    indices_buf.dedup();
+                    best_indices.clone_from(&indices_buf);
+                }
             }
 
             if opts.pinyin {
@@ -384,20 +424,24 @@ impl SearchEngine {
                     item: idx.item.clone(),
                     score: best_score.saturating_add(frecency_bonus),
                     matched_indices: best_indices,
+                    matched_by_regex,
                 });
             }
         }
 
-        // 严格排序：本地应用排在插件与系统命令之前，同类按分数与标题排序
+        // 排序规则：正则精确命中的插件最优先，其余严格遵循本地应用排在插件与系统命令之前
         results.sort_by(|a, b| {
-            let cat_cmp = if opts.apps_first {
-                let a_app = a.item.category == ItemCategory::App;
-                let b_app = b.item.category == ItemCategory::App;
-                b_app.cmp(&a_app)
-            } else {
-                std::cmp::Ordering::Equal
-            };
-            cat_cmp
+            b.matched_by_regex
+                .cmp(&a.matched_by_regex)
+                .then_with(|| {
+                    if opts.apps_first {
+                        let a_app = a.item.category == ItemCategory::App;
+                        let b_app = b.item.category == ItemCategory::App;
+                        b_app.cmp(&a_app)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| b.score.cmp(&a.score))
                 .then_with(|| a.item.title.cmp(&b.item.title))
         });
@@ -442,6 +486,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
                 "外观".into(),
                 "材质".into(),
             ],
+            regex_patterns: Vec::new(),
             frecency: 50,
             exec: None,
             args: Vec::new(),
@@ -454,6 +499,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
             category: ItemCategory::Command,
             icon: "store".into(),
             aliases: vec!["store".into(), "plugins".into(), "商店".into(), "扩展".into()],
+            regex_patterns: Vec::new(),
             frecency: 45,
             exec: None,
             args: Vec::new(),
@@ -466,6 +512,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
             category: ItemCategory::Command,
             icon: "refresh".into(),
             aliases: vec!["rescan".into(), "refresh".into(), "扫描".into(), "刷新".into()],
+            regex_patterns: Vec::new(),
             frecency: 35,
             exec: None,
             args: Vec::new(),
@@ -507,25 +554,71 @@ mod tests {
         let indexed = SearchEngine::build_indexed_apps(apps);
         engine.merge_indexed_apps(indexed);
 
-        // 拼音首字母匹配
         let wx = engine.search("wx", 5);
         assert_eq!(wx.first().map(|r| r.item.id.as_str()), Some("app:wechat"));
 
-        // 中文全拼匹配
         let weixin = engine.search("weixin", 5);
         assert_eq!(
             weixin.first().map(|r| r.item.id.as_str()),
             Some("app:wechat")
         );
 
-        // 英文缩写匹配
         let vsc = engine.search("vsc", 5);
         assert_eq!(vsc.first().map(|r| r.item.id.as_str()), Some("app:vscode"));
 
-        // 最近打开列表按 recent_ids 顺序优先返回
         let recent = engine.get_recent_items(&["cmd:settings".into(), "app:wechat".into()], 3);
         assert_eq!(recent.len(), 3);
         assert_eq!(recent[0].item.id, "cmd:settings");
         assert_eq!(recent[1].item.id, "app:wechat");
+    }
+
+    #[test]
+    fn test_plugin_regex_matching() {
+        let mut items = builtin_items();
+        items.push(SearchItem {
+            id: "plugin:json-formatter:format".into(),
+            title: "JSON 格式化".into(),
+            subtitle: "JSON 工具".into(),
+            category: ItemCategory::Plugin,
+            icon: "braces".into(),
+            aliases: vec!["json".into()],
+            regex_patterns: vec![
+                r"^\s*\{[\s\S]*\}\s*$".into(),
+                r"^\s*\[[\s\S]*\]\s*$".into(),
+            ],
+            frecency: 40,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
+        });
+        items.push(SearchItem {
+            id: "plugin:calculator:calc".into(),
+            title: "快速计算器".into(),
+            subtitle: "表达式计算".into(),
+            category: ItemCategory::Plugin,
+            icon: "calculator".into(),
+            aliases: vec!["calc".into()],
+            regex_patterns: vec![
+                r"^\s*[\d(][\d\s.+\-*/%^()]*[+\-*/%^][\d\s.+\-*/%^()]*\d\)?\s*$".into(),
+            ],
+            frecency: 40,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
+        });
+
+        let mut engine = SearchEngine::new(items);
+
+        let json_res = engine.search(r#"{"name": "lukit", "ok": true}"#, 5);
+        assert_eq!(
+            json_res.first().map(|r| (r.item.id.as_str(), r.matched_by_regex)),
+            Some(("plugin:json-formatter:format", true))
+        );
+
+        let calc_res = engine.search("128 * 36 + 500", 5);
+        assert_eq!(
+            calc_res.first().map(|r| (r.item.id.as_str(), r.matched_by_regex)),
+            Some(("plugin:calculator:calc", true))
+        );
     }
 }

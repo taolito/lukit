@@ -7,6 +7,7 @@ export interface SearchItem {
   category: ItemCategory;
   icon: string;
   aliases: string[];
+  regexPatterns?: string[];
   frecency: number;
   exec?: string | null;
   args: string[];
@@ -17,6 +18,7 @@ export interface SearchResult {
   item: SearchItem;
   score: number;
   matchedIndices: number[];
+  matchedByRegex?: boolean;
 }
 
 export interface PluginSession {

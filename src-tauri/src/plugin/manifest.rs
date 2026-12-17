@@ -18,6 +18,9 @@ pub struct PluginFeature {
     pub explain: String,
     #[serde(default)]
     pub cmds: Vec<String>,
+    /// 正则匹配规则：当用户输入匹配任一正则时，自动命中该插件并透传输入内容
+    #[serde(default, alias = "matchRegex")]
+    pub regex_cmds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +144,7 @@ pub fn build_indexed_plugins(
                 category: ItemCategory::Plugin,
                 icon: "braces".to_string(),
                 aliases: vec![manifest.id.clone()],
+                regex_patterns: Vec::new(),
                 frecency: 40,
                 exec: None,
                 args: Vec::new(),
@@ -164,8 +168,13 @@ pub fn build_indexed_plugins(
                 },
                 subtitle: format!("{} · v{}", manifest.name, manifest.version),
                 category: ItemCategory::Plugin,
-                icon: "braces".to_string(),
+                icon: if manifest.id == "calculator" {
+                    "calculator".to_string()
+                } else {
+                    "braces".to_string()
+                },
                 aliases,
+                regex_patterns: feature.regex_cmds.clone(),
                 frecency: 40,
                 exec: None,
                 args: Vec::new(),

@@ -37,7 +37,7 @@ export const DEFAULT_CONFIG: LukitConfig = {
   },
   colorScheme: "fluent",
   window: {
-    width: 660,
+    width: 760,
     height: 480,
     hideOnBlur: true,
   },
