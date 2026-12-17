@@ -49,6 +49,7 @@ export interface LukitConfig {
   colorScheme: string;
   window: WindowConfig;
   webdav: WebDavConfig;
+  pluginShortcuts: Record<string, string>;
 }
 
 export const DEFAULT_CONFIG: LukitConfig = {
@@ -92,4 +93,5 @@ export const DEFAULT_CONFIG: LukitConfig = {
     s3AccessKey: "",
     s3SecretKey: "",
   },
+  pluginShortcuts: {},
 };

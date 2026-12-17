@@ -96,6 +96,7 @@ pub fn run() {
             commands::update_config,
             commands::open_data_dir,
             commands::update_hotkey,
+            commands::set_plugin_shortcut,
             commands::test_webdav_connection,
             commands::webdav_sync_push,
             commands::webdav_sync_pull,
@@ -120,6 +121,9 @@ pub fn run() {
             commands::delete_plugin_secret_from_host,
         ])
         .on_window_event(|win, event| {
+            if win.label() != window::MAIN_WINDOW_LABEL {
+                return;
+            }
             if let WindowEvent::Focused(false) = event {
                 let hide_on_blur = win
                     .app_handle()
@@ -137,21 +141,75 @@ pub fn run() {
 
     #[cfg(desktop)]
     {
-        use tauri_plugin_global_shortcut::{
-            Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
-        };
-
-        let toggle_shortcut = hotkey::parse_hotkey(&startup_hotkey_str)
-            .map(|(s, _)| s)
-            .unwrap_or_else(|_| Shortcut::new(Some(Modifiers::ALT), Code::Space));
+        use tauri_plugin_global_shortcut::ShortcutState;
 
         builder = builder
             .plugin(
                 tauri_plugin_global_shortcut::Builder::new()
-                    .with_handler(move |app, _shortcut, event| {
-                        if event.state() == ShortcutState::Pressed {
-                            let _ = window::toggle_launcher(app);
+                    .with_handler(move |app, shortcut, event| {
+                        if event.state() != ShortcutState::Pressed {
+                            return;
                         }
+                        let state = app.state::<AppState>();
+                        let (main_hotkey, plugin_shortcuts) = {
+                            let Ok(cfg) = state.config.lock() else {
+                                let _ = window::toggle_launcher(app);
+                                return;
+                            };
+                            (cfg.shortcut.clone(), cfg.plugin_shortcuts.clone())
+                        };
+
+                        // 优先匹配插件专属快捷键
+                        for (plugin_id, raw_key) in plugin_shortcuts {
+                            if let Ok((sc, _)) = hotkey::parse_hotkey(&raw_key) {
+                                if sc == *shortcut {
+                                    let enabled = load_enabled_plugins(&state.paths)
+                                        .unwrap_or_default();
+                                    if !enabled.iter().any(|id| id == &plugin_id) {
+                                        return;
+                                    }
+                                    let manifest_path =
+                                        state.paths.plugin_dir(&plugin_id).join("manifest.json");
+                                    if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+                                        if let Ok(manifest) = serde_json::from_str::<
+                                            crate::plugin::manifest::PluginManifest,
+                                        >(&raw)
+                                        {
+                                            if let Some(spec) = manifest.window_mode.as_ref() {
+                                                if commands::manifest_allows_standalone_window(
+                                                    &manifest, &spec.mode,
+                                                ) {
+                                                    let _ =
+                                                        window::toggle_plugin_window_for_manifest(
+                                                            app, &manifest, spec,
+                                                        );
+                                                    return;
+                                                }
+                                            }
+                                            let default_feature = manifest
+                                                .features
+                                                .first()
+                                                .map(|f| f.code.as_str())
+                                                .unwrap_or("default");
+                                            let _ = window::emit_open_plugin(
+                                                app,
+                                                &plugin_id,
+                                                default_feature,
+                                            );
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+
+                        if let Ok((main_sc, _)) = hotkey::parse_hotkey(&main_hotkey) {
+                            if main_sc == *shortcut {
+                                let _ = window::toggle_launcher(app);
+                                return;
+                            }
+                        }
+                        let _ = window::toggle_launcher(app);
                     })
                     .build(),
             )
@@ -227,8 +285,14 @@ pub fn run() {
                     }
                 }
 
-                if let Err(err) = app.global_shortcut().register(toggle_shortcut) {
-                    eprintln!("[lukit] failed to register global shortcut: {err}");
+                let startup_cfg = app
+                    .state::<AppState>()
+                    .config
+                    .lock()
+                    .map(|c| c.clone())
+                    .unwrap_or_default();
+                if let Err(err) = commands::reregister_all_shortcuts(app.handle(), &startup_cfg) {
+                    eprintln!("[lukit] failed to register global shortcuts: {err}");
                 }
                 spawn_background_app_scan(app.handle().clone());
                 commands::spawn_background_auto_sync(app.handle().clone());

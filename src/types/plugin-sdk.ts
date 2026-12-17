@@ -127,6 +127,45 @@ export interface SecretRequestInputResult {
   updatedAt?: number;
 }
 
+export type PluginWindowMode = "fullscreen-overlay" | "bottom-dock" | "floating";
+
+export interface OpenPluginWindowOptions {
+  /** 独立窗口模式：fullscreen-overlay（全屏透明遮罩）/ bottom-dock（底部横条）/ floating（悬浮窗） */
+  mode?: PluginWindowMode;
+  /** 独立窗口入口 HTML（默认使用 manifest.entry 或 index.html） */
+  entry?: string;
+  /** 可选窗口后缀名（用于同插件区分多窗口，最多 2 个） */
+  label?: string;
+  title?: string;
+  width?: number;
+  height?: number;
+  x?: number;
+  y?: number;
+  transparent?: boolean;
+  alwaysOnTop?: boolean;
+  hideOnBlur?: boolean;
+  hideMainWindow?: boolean;
+  decorations?: boolean;
+  resizable?: boolean;
+}
+
+export interface PluginWindowInfo {
+  label: string;
+  mode: string;
+  visible: boolean;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+}
+
+export interface StandaloneWindowContext {
+  standalone: boolean;
+  pluginId?: string;
+  label?: string;
+  mode?: PluginWindowMode;
+}
+
 export interface SidecarInvokeOptions {
   method: string;
   params?: Record<string, unknown>;
@@ -162,6 +201,13 @@ export interface LukitPluginPermissionMap {
   "theme.get": { args: Record<string, never>; result: ThemeInfo };
 
   // === P1 启动器高频与后台能力 ===
+  "window.open": { args: OpenPluginWindowOptions; result: PluginWindowInfo };
+  "window.close": { args: { label?: string }; result: { ok: boolean; closed: number } };
+  "window.setBounds": {
+    args: { label?: string; x?: number; y?: number; width?: number; height?: number };
+    result: PluginWindowInfo;
+  };
+  "window.list": { args: Record<string, never>; result: { items: PluginWindowInfo[] } };
   "window.hide": { args: Record<string, never>; result: { ok: boolean } };
   "window.hideAndPaste": {
     args: { text?: string; base64?: string; dataUrl?: string; delayMs?: number };

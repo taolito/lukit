@@ -59,9 +59,20 @@
       }
     }
 
+    function isStandalone() {
+      return typeof globalScope.__lukitNativeInvoke === "function";
+    }
+
     function onKeyDown(event) {
       if (event.key === "Escape") {
-        globalScope.parent.postMessage({ type: "lukit:escape" }, "*");
+        if (isStandalone()) {
+          var ctx = globalScope.__LUKIT_STANDALONE__ || {};
+          globalScope
+            .__lukitNativeInvoke("window.close", { label: ctx.label })
+            .catch(function () {});
+        } else {
+          globalScope.parent.postMessage({ type: "lukit:escape" }, "*");
+        }
       }
     }
 
@@ -73,6 +84,9 @@
     }
 
     function invoke(action, payload, timeoutMs) {
+      if (isStandalone()) {
+        return globalScope.__lukitNativeInvoke(action, payload || {});
+      }
       return new Promise(function (resolve, reject) {
         const reqId = seq++;
         const isInteractive =
@@ -114,7 +128,25 @@
 
     return {
       invoke: invoke,
+      getWindowContext: function () {
+        if (isStandalone() && globalScope.__LUKIT_STANDALONE__) {
+          return {
+            standalone: true,
+            pluginId: globalScope.__LUKIT_STANDALONE__.pluginId,
+            label: globalScope.__LUKIT_STANDALONE__.label,
+            mode: globalScope.__LUKIT_STANDALONE__.mode,
+          };
+        }
+        return { standalone: false };
+      },
       escape: function () {
+        if (isStandalone()) {
+          var ctx = globalScope.__LUKIT_STANDALONE__ || {};
+          globalScope
+            .__lukitNativeInvoke("window.close", { label: ctx.label })
+            .catch(function () {});
+          return;
+        }
         globalScope.parent.postMessage({ type: "lukit:escape" }, "*");
       },
       onInput: function (fn) {
@@ -216,6 +248,18 @@
         },
       },
       window: {
+        open: function (opts) {
+          return invoke("window.open", opts);
+        },
+        close: function (label) {
+          return invoke("window.close", label ? { label: label } : {});
+        },
+        setBounds: function (bounds) {
+          return invoke("window.setBounds", bounds);
+        },
+        list: function () {
+          return invoke("window.list");
+        },
         hide: function () {
           return invoke("window.hide");
         },

@@ -129,6 +129,45 @@ export interface SecretRequestInputResult {
   updatedAt?: number;
 }
 
+export type PluginWindowMode = "fullscreen-overlay" | "bottom-dock" | "floating";
+
+export interface OpenPluginWindowOptions {
+  /** 独立窗口模式：fullscreen-overlay（全屏透明遮罩）/ bottom-dock（底部横条）/ floating（悬浮窗） */
+  mode?: PluginWindowMode;
+  /** 独立窗口入口 HTML（默认使用 manifest.entry 或 index.html） */
+  entry?: string;
+  /** 可选窗口后缀名（用于同插件区分多窗口，最多 2 个） */
+  label?: string;
+  title?: string;
+  width?: number;
+  height?: number;
+  x?: number;
+  y?: number;
+  transparent?: boolean;
+  alwaysOnTop?: boolean;
+  hideOnBlur?: boolean;
+  hideMainWindow?: boolean;
+  decorations?: boolean;
+  resizable?: boolean;
+}
+
+export interface PluginWindowInfo {
+  label: string;
+  mode: string;
+  visible: boolean;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+}
+
+export interface StandaloneWindowContext {
+  standalone: boolean;
+  pluginId?: string;
+  label?: string;
+  mode?: PluginWindowMode;
+}
+
 export interface SidecarInvokeOptions {
   method: string;
   params?: Record<string, unknown>;
@@ -164,6 +203,13 @@ export interface LukitPluginPermissionMap {
   "theme.get": { args: Record<string, never>; result: ThemeInfo };
 
   // === P1 启动器高频与后台能力 ===
+  "window.open": { args: OpenPluginWindowOptions; result: PluginWindowInfo };
+  "window.close": { args: { label?: string }; result: { ok: boolean; closed: number } };
+  "window.setBounds": {
+    args: { label?: string; x?: number; y?: number; width?: number; height?: number };
+    result: PluginWindowInfo;
+  };
+  "window.list": { args: Record<string, never>; result: { items: PluginWindowInfo[] } };
   "window.hide": { args: Record<string, never>; result: { ok: boolean } };
   "window.hideAndPaste": {
     args: { text?: string; base64?: string; dataUrl?: string; delayMs?: number };
@@ -353,9 +399,33 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     }
   };
 
+  type StandaloneHostWindow = Window & {
+    __LUKIT_STANDALONE__?: {
+      pluginId?: string;
+      label?: string;
+      mode?: PluginWindowMode;
+    };
+    __lukitNativeInvoke?: (action: string, payload: unknown) => Promise<unknown>;
+  };
+
+  const getStandaloneBridge = (): StandaloneHostWindow | null => {
+    if (typeof window === "undefined") return null;
+    const w = window as StandaloneHostWindow;
+    return typeof w.__lukitNativeInvoke === "function" ? w : null;
+  };
+
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
-      window.parent.postMessage({ type: "lukit:escape" }, "*");
+      const bridge = getStandaloneBridge();
+      if (bridge?.__lukitNativeInvoke) {
+        bridge
+          .__lukitNativeInvoke("window.close", {
+            label: bridge.__LUKIT_STANDALONE__?.label,
+          })
+          .catch(() => {});
+      } else {
+        window.parent.postMessage({ type: "lukit:escape" }, "*");
+      }
     }
   };
 
@@ -371,6 +441,13 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     payload?: LukitPluginPermissionMap[K]["args"],
     timeoutMs?: number
   ): Promise<LukitPluginPermissionMap[K]["result"]> {
+    const bridge = getStandaloneBridge();
+    if (bridge?.__lukitNativeInvoke) {
+      return bridge.__lukitNativeInvoke(
+        action,
+        payload ?? {}
+      ) as Promise<LukitPluginPermissionMap[K]["result"]>;
+    }
     return new Promise((resolve, reject) => {
       const reqId = seq++;
       // 交互式弹窗（文件选择、凭证录入、交互截图）默认不强制超时
@@ -409,8 +486,31 @@ export function createLukitClient(options: LukitClientOptions = {}) {
   return {
     invoke,
 
-    /** 通知宿主退出当前插件并返回主搜索框 */
+    /** 获取当前运行上下文（停靠 iframe 还是独立窗口） */
+    getWindowContext(): StandaloneWindowContext {
+      const bridge = getStandaloneBridge();
+      if (bridge?.__LUKIT_STANDALONE__) {
+        return {
+          standalone: true,
+          pluginId: bridge.__LUKIT_STANDALONE__.pluginId,
+          label: bridge.__LUKIT_STANDALONE__.label,
+          mode: bridge.__LUKIT_STANDALONE__.mode,
+        };
+      }
+      return { standalone: false };
+    },
+
+    /** 通知宿主退出当前插件并返回主搜索框（在独立窗口内则关闭当前独立窗口） */
     escape() {
+      const bridge = getStandaloneBridge();
+      if (bridge?.__lukitNativeInvoke) {
+        bridge
+          .__lukitNativeInvoke("window.close", {
+            label: bridge.__LUKIT_STANDALONE__?.label,
+          })
+          .catch(() => {});
+        return;
+      }
       window.parent.postMessage({ type: "lukit:escape" }, "*");
     },
 
@@ -492,6 +592,16 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     },
 
     window: {
+      open: (opts?: OpenPluginWindowOptions) => invoke("window.open", opts),
+      close: (label?: string) => invoke("window.close", label ? { label } : {}),
+      setBounds: (bounds: {
+        label?: string;
+        x?: number;
+        y?: number;
+        width?: number;
+        height?: number;
+      }) => invoke("window.setBounds", bounds),
+      list: () => invoke("window.list"),
       hide: () => invoke("window.hide"),
       hideAndPaste: (payload: {
         text?: string;

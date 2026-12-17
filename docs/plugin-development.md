@@ -219,3 +219,73 @@ const res = await lukit.http.fetch({
    ```
 2. 在自定义静态商店清单 `index.json` 中登记插件条目（包含 `id`、`name`、`version`、`description`、`author`、`downloadUrl`、`sha256` 以及可选的 `category`、`tags`、`icon`、`permissions`、`changelog`）。
 3. 用户在 Lukit「插件商店 → 商店源管理」添加该清单 URL 即可一键安装；升级插件时宿主会自动校验 `SHA-256`、拦截 Zip Slip 与解压炸弹，并自动保留 `data.json`、`sync-data.json` 与 `blobs/` 用户数据。
+
+## 8. 独立插件窗口与专属全局快捷键
+
+除默认的「主搜索框下方停靠」形态外，Lukit 支持插件打开**独立窗口**（`fullscreen-overlay` / `bottom-dock` / `floating`），并允许用户为插件绑定**专属全局快捷键**直达触发（无需先呼出主搜索框）。
+
+### 8.1 权限声明
+
+- `window.create`：允许创建独立悬浮窗（`floating`）或底部横条停靠窗（`bottom-dock`），单插件最多同时打开 2 个独立窗口。
+- `window.overlay`：与 `window.create` 配合使用，允许创建覆盖当前鼠标所在显示器的无边框透明置顶遮罩（`fullscreen-overlay`），宿主会在捕获阶段强制绑定 `Esc` 一键关闭，防止遮罩卡死屏幕。
+
+### 8.2 在 `manifest.json` 中声明独立窗口与推荐快捷键
+
+```json
+{
+  "id": "quick-snap",
+  "name": "屏幕截图与取色",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "permissions": ["window.create", "window.overlay", "screen.capture", "clipboard.write", "clipboard.writeImage"],
+  "suggestedShortcut": "Ctrl+Shift+A",
+  "windowMode": {
+    "mode": "fullscreen-overlay",
+    "entry": "overlay.html",
+    "transparent": true,
+    "alwaysOnTop": true,
+    "hideMainWindow": true
+  }
+}
+```
+
+对于底部横向剪贴板条等场景，可使用 `bottom-dock`：
+
+```json
+{
+  "suggestedShortcut": "Ctrl+Shift+V",
+  "windowMode": {
+    "mode": "bottom-dock",
+    "entry": "dock.html",
+    "height": 240,
+    "transparent": true,
+    "alwaysOnTop": true,
+    "hideOnBlur": true,
+    "hideMainWindow": true
+  }
+}
+```
+
+> 说明：`suggestedShortcut` 仅作为推荐值展示在插件详情页的「全局快捷键与独立窗口」卡片中，用户可一键采用或自行录制任意组合键（持久化于 `~/.lukit/config.json` 的 `pluginShortcuts` 字段，并自动做冲突检测）。
+
+### 8.3 SDK 独立窗口透明桥接与窗口 API
+
+`@lukit/plugin-sdk` 会自动识别运行环境（停靠 `iframe` 或独立插件窗口），同一份插件业务代码无需修改即可直接调用 `lukit.screen.capture()`、`lukit.clipboardHistory.list()`、`lukit.window.hideAndPaste()` 等全部能力：
+
+```ts
+import { createLukitClient } from "@lukit/plugin-sdk";
+
+const lukit = createLukitClient();
+const ctx = lukit.getWindowContext(); // { standalone: true, pluginId, label, mode }
+
+// 也可由停靠态按需主动拉起独立窗口
+await lukit.window.open({
+  mode: "fullscreen-overlay",
+  entry: "overlay.html",
+  hideMainWindow: true,
+});
+
+// 调整窗口尺寸或关闭当前独立窗口
+await lukit.window.setBounds({ width: 960, height: 260 });
+await lukit.window.close();
+```
