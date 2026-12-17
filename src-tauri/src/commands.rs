@@ -293,6 +293,18 @@ pub fn hide_window(app: AppHandle) -> LukitResult<()> {
 }
 
 #[tauri::command]
+pub async fn get_app_icon(exec: String, state: State<'_, AppState>) -> LukitResult<Option<String>> {
+    let icon_cache_dir = state.paths.cache_dir.join("icons");
+    let uri = tauri::async_runtime::spawn_blocking(move || {
+        scanner::icon::extract_app_icon_data_uri(&exec, &icon_cache_dir)
+    })
+    .await
+    .ok()
+    .flatten();
+    Ok(uri)
+}
+
+#[tauri::command]
 pub fn resize_window(height: f64, app: AppHandle) -> LukitResult<()> {
     let clamped = height.clamp(68.0, 520.0);
     if let Some(win) = app.get_webview_window("main") {

@@ -225,7 +225,14 @@ body,
 
 .lukit-shell.is-adaptive {
   height: auto;
-  max-height: 100vh;
+  max-height: none;
+}
+
+.tile-app-img {
+  width: 30px;
+  height: 30px;
+  object-fit: contain;
+  border-radius: 6px;
 }
 
 .lukit-shell.is-full {

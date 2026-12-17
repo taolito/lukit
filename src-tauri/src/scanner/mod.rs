@@ -1,3 +1,4 @@
+pub mod icon;
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};

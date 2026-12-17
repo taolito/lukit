@@ -22,7 +22,7 @@
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "center": true,
+        "center": false,
         "visible": true,
         "shadow": false
       }

@@ -19,7 +19,7 @@ type ActiveView = "search" | "store" | "plugin" | "settings";
 const GRID_COLUMNS = 5;
 const COMPACT_HEIGHT = 76;
 const SUBVIEW_HEIGHT = 500;
-const MAX_SEARCH_HEIGHT = 492;
+const MAX_SEARCH_HEIGHT = 508;
 
 const DEFAULT_CONFIG: LukitConfig = {
   shortcut: "Alt+Space",
@@ -58,9 +58,9 @@ export function App() {
   const showSearchPanel = view === "search" && hasQuery;
   const showFooter = view !== "search" || hasQuery || Boolean(statusMessage);
 
-  const syncWindowHeight = useCallback((height: number) => {
-    const rounded = Math.round(height);
-    if (Math.abs(rounded - lastHeightRef.current) < 2) return;
+  const syncWindowHeight = useCallback((height: number, force = false) => {
+    const rounded = Math.ceil(height);
+    if (!force && Math.abs(rounded - lastHeightRef.current) < 2) return;
     lastHeightRef.current = rounded;
     invoke("resize_window", { height: rounded }).catch(() => {});
   }, []);
@@ -145,7 +145,7 @@ export function App() {
     refreshStats();
   }, [refreshStats]);
 
-  // 根据当前视图与搜索内容自适应调整窗口高度
+  // 监听壳体自然高度变化并同步到原生窗口，彻底解决初次搜索时下方内容被裁剪的问题
   useEffect(() => {
     if (view !== "search") {
       syncWindowHeight(SUBVIEW_HEIGHT);
@@ -155,21 +155,36 @@ export function App() {
       syncWindowHeight(COMPACT_HEIGHT);
       return;
     }
-    const raf = window.requestAnimationFrame(() => {
+
+    const measureAndResize = () => {
       const el = shellRef.current;
       if (!el) return;
-      const measured = Math.min(
+      const natural = Math.max(el.scrollHeight, el.getBoundingClientRect().height);
+      const target = Math.min(
         MAX_SEARCH_HEIGHT,
-        Math.max(COMPACT_HEIGHT, el.scrollHeight)
+        Math.max(COMPACT_HEIGHT, Math.ceil(natural) + 2)
       );
-      syncWindowHeight(measured);
-    });
-    return () => window.cancelAnimationFrame(raf);
+      syncWindowHeight(target);
+    };
+
+    const raf = window.requestAnimationFrame(measureAndResize);
+    const el = shellRef.current;
+    let observer: ResizeObserver | undefined;
+    if (el && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(measureAndResize);
+      observer.observe(el);
+    }
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      observer?.disconnect();
+    };
   }, [view, hasQuery, results.length, statusMessage, syncWindowHeight]);
 
   useEffect(() => {
     let unlistenShown: (() => void) | undefined;
     let unlistenIndex: (() => void) | undefined;
+    let unlistenOpenView: (() => void) | undefined;
 
     listen("lukit://window-shown", () => {
       setView("search");
@@ -177,12 +192,27 @@ export function App() {
       setStatusMessage(null);
       setQuery("");
       setResults([]);
+      syncWindowHeight(COMPACT_HEIGHT, true);
       window.setTimeout(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
       }, 0);
     }).then((fn) => {
       unlistenShown = fn;
+    });
+
+    listen<string>("lukit://open-view", (event) => {
+      if (event.payload === "settings") {
+        setView("settings");
+        setActivePlugin(null);
+        syncWindowHeight(SUBVIEW_HEIGHT, true);
+      } else if (event.payload === "store") {
+        setView("store");
+        setActivePlugin(null);
+        syncWindowHeight(SUBVIEW_HEIGHT, true);
+      }
+    }).then((fn) => {
+      unlistenOpenView = fn;
     });
 
     listen<number>("lukit://index-updated", (event) => {
@@ -197,8 +227,9 @@ export function App() {
     return () => {
       unlistenShown?.();
       unlistenIndex?.();
+      unlistenOpenView?.();
     };
-  }, [runSearch]);
+  }, [runSearch, syncWindowHeight]);
 
   const executeItem = useCallback(
     async (id: string) => {
