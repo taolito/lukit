@@ -1,0 +1,400 @@
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::config::write_json_atomic;
+use crate::error::{LukitError, LukitResult};
+use crate::paths::LukitPaths;
+use crate::plugin::gateway::rgba_to_png_base64;
+
+const MAX_HISTORY_ITEMS: usize = 200;
+const MAX_TEXT_BYTES: usize = 512 * 1024;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardHistoryItem {
+    pub id: String,
+    /// "text" | "image"
+    pub kind: String,
+    pub content_hash: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    pub preview: String,
+    #[serde(default)]
+    pub image_file: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    pub size_bytes: usize,
+    #[serde(default)]
+    pub pinned: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipboardHistoryStore {
+    paths: LukitPaths,
+    items: Arc<Mutex<Vec<ClipboardHistoryItem>>>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn build_text_preview(text: &str) -> String {
+    let collapsed: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut preview: String = collapsed.chars().take(140).collect();
+    if collapsed.chars().count() > 140 {
+        preview.push('…');
+    }
+    if preview.is_empty() {
+        "(空白文本)".to_string()
+    } else {
+        preview
+    }
+}
+
+impl ClipboardHistoryStore {
+    pub fn load_or_init(paths: LukitPaths) -> Self {
+        let _ = fs::create_dir_all(paths.clipboard_history_images_dir());
+        let index_path = paths.clipboard_history_index_path();
+        let items = fs::read_to_string(&index_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<ClipboardHistoryItem>>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            paths,
+            items: Arc::new(Mutex::new(items)),
+        }
+    }
+
+    fn persist_locked(&self, items: &[ClipboardHistoryItem]) -> LukitResult<()> {
+        let _ = fs::create_dir_all(self.paths.clipboard_history_dir());
+        write_json_atomic(&self.paths.clipboard_history_index_path(), items)
+    }
+
+    fn prune_locked(&self, items: &mut Vec<ClipboardHistoryItem>) {
+        if items.len() <= MAX_HISTORY_ITEMS {
+            return;
+        }
+        let mut to_remove = items.len() - MAX_HISTORY_ITEMS;
+        let mut i = items.len();
+        while i > 0 && to_remove > 0 {
+            i -= 1;
+            if !items[i].pinned {
+                let removed = items.remove(i);
+                if let Some(img_file) = removed.image_file {
+                    let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(img_file));
+                }
+                to_remove -= 1;
+            }
+        }
+    }
+
+    fn sort_locked(items: &mut [ClipboardHistoryItem]) {
+        items.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+    }
+
+    /// 记录文本剪贴板条目；若内容哈希已存在则置顶刷新时间戳
+    pub fn record_text(&self, text: &str) -> LukitResult<Option<ClipboardHistoryItem>> {
+        if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+            return Ok(None);
+        }
+        let hash = sha256_hex(text.as_bytes());
+        let ts = now_ms();
+
+        let mut guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+        if let Some(pos) = guard
+            .iter()
+            .position(|item| item.kind == "text" && item.content_hash == hash)
+        {
+            guard[pos].updated_at = ts;
+            let updated = guard[pos].clone();
+            Self::sort_locked(&mut guard);
+            self.persist_locked(&guard)?;
+            return Ok(Some(updated));
+        }
+
+        let id = format!("cb_{ts}_{}", &hash[..8]);
+        let item = ClipboardHistoryItem {
+            id,
+            kind: "text".to_string(),
+            content_hash: hash,
+            text: Some(text.to_string()),
+            preview: build_text_preview(text),
+            image_file: None,
+            width: None,
+            height: None,
+            size_bytes: text.len(),
+            pinned: false,
+            created_at: ts,
+            updated_at: ts,
+        };
+        guard.insert(0, item.clone());
+        Self::sort_locked(&mut guard);
+        self.prune_locked(&mut guard);
+        self.persist_locked(&guard)?;
+        Ok(Some(item))
+    }
+
+    /// 记录 PNG 图片剪贴板条目并落盘至 ~/.lukit/clipboard-history/images/
+    pub fn record_png_image(
+        &self,
+        width: u32,
+        height: u32,
+        png_bytes: &[u8],
+    ) -> LukitResult<Option<ClipboardHistoryItem>> {
+        if png_bytes.is_empty() || png_bytes.len() > MAX_IMAGE_BYTES {
+            return Ok(None);
+        }
+        let hash = sha256_hex(png_bytes);
+        let ts = now_ms();
+
+        let mut guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+        if let Some(pos) = guard
+            .iter()
+            .position(|item| item.kind == "image" && item.content_hash == hash)
+        {
+            guard[pos].updated_at = ts;
+            let updated = guard[pos].clone();
+            Self::sort_locked(&mut guard);
+            self.persist_locked(&guard)?;
+            return Ok(Some(updated));
+        }
+
+        let id = format!("cb_{ts}_{}", &hash[..8]);
+        let file_name = format!("{id}.png");
+        let img_dir = self.paths.clipboard_history_images_dir();
+        fs::create_dir_all(&img_dir)?;
+        fs::write(img_dir.join(&file_name), png_bytes)?;
+
+        let item = ClipboardHistoryItem {
+            id,
+            kind: "image".to_string(),
+            content_hash: hash,
+            text: None,
+            preview: format!("图片 {width}×{height}"),
+            image_file: Some(file_name),
+            width: Some(width),
+            height: Some(height),
+            size_bytes: png_bytes.len(),
+            pinned: false,
+            created_at: ts,
+            updated_at: ts,
+        };
+        guard.insert(0, item.clone());
+        Self::sort_locked(&mut guard);
+        self.prune_locked(&mut guard);
+        self.persist_locked(&guard)?;
+        Ok(Some(item))
+    }
+
+    pub fn list(
+        &self,
+        limit: usize,
+        offset: usize,
+        kind: Option<&str>,
+    ) -> LukitResult<(Vec<ClipboardHistoryItem>, usize)> {
+        let guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+        let filtered: Vec<&ClipboardHistoryItem> = guard
+            .iter()
+            .filter(|item| kind.map_or(true, |k| item.kind == k))
+            .collect();
+        let total = filtered.len();
+        let slice = filtered
+            .into_iter()
+            .skip(offset)
+            .take(limit.clamp(1, 200))
+            .cloned()
+            .collect();
+        Ok((slice, total))
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> LukitResult<Vec<ClipboardHistoryItem>> {
+        let q = query.trim().to_lowercase();
+        let guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+        let limit = limit.clamp(1, 200);
+        if q.is_empty() {
+            return Ok(guard.iter().take(limit).cloned().collect());
+        }
+        Ok(guard
+            .iter()
+            .filter(|item| {
+                item.preview.to_lowercase().contains(&q)
+                    || item
+                        .text
+                        .as_deref()
+                        .map_or(false, |t| t.to_lowercase().contains(&q))
+            })
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    pub fn get_item(&self, id: &str) -> LukitResult<Option<ClipboardHistoryItem>> {
+        let guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+        Ok(guard.iter().find(|i| i.id == id).cloned())
+    }
+
+    pub fn get_image_base64(&self, id: &str) -> LukitResult<(u32, u32, String)> {
+        let item = self
+            .get_item(id)?
+            .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
+        let file = item
+            .image_file
+            .ok_or_else(|| LukitError::InvalidPluginAction("该剪贴板记录不是图片类型".into()))?;
+        let bytes = fs::read(self.paths.clipboard_history_images_dir().join(file))?;
+        let b64 = BASE64_STANDARD.encode(&bytes);
+        Ok((item.width.unwrap_or(0), item.height.unwrap_or(0), b64))
+    }
+
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> LukitResult<ClipboardHistoryItem> {
+        let mut guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+        let pos = guard
+            .iter()
+            .position(|i| i.id == id)
+            .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
+        guard[pos].pinned = pinned;
+        let updated = guard[pos].clone();
+        Self::sort_locked(&mut guard);
+        self.persist_locked(&guard)?;
+        Ok(updated)
+    }
+
+    pub fn delete(&self, id: &str) -> LukitResult<bool> {
+        let mut guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+        let Some(pos) = guard.iter().position(|i| i.id == id) else {
+            return Ok(false);
+        };
+        let removed = guard.remove(pos);
+        if let Some(img_file) = removed.image_file {
+            let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(img_file));
+        }
+        self.persist_locked(&guard)?;
+        Ok(true)
+    }
+
+    pub fn clear(&self, include_pinned: bool) -> LukitResult<usize> {
+        let mut guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+        let before = guard.len();
+        let mut kept = Vec::new();
+        for item in guard.drain(..) {
+            if !include_pinned && item.pinned {
+                kept.push(item);
+            } else if let Some(img_file) = item.image_file {
+                let _ = fs::remove_file(self.paths.clipboard_history_images_dir().join(img_file));
+            }
+        }
+        *guard = kept;
+        let removed = before.saturating_sub(guard.len());
+        self.persist_locked(&guard)?;
+        Ok(removed)
+    }
+}
+
+/// 启动 Rust 宿主级剪贴板后台监听线程（仅在内容哈希变化时写盘，空闲零磁盘 IO）
+pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
+    std::thread::Builder::new()
+        .name("lukit-clipboard-watcher".into())
+        .spawn(move || {
+            let mut last_text_hash = String::new();
+            let mut last_img_hash = String::new();
+
+            loop {
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    if let Ok(text) = clipboard.get_text() {
+                        if !text.is_empty() && text.len() <= MAX_TEXT_BYTES {
+                            let h = sha256_hex(text.as_bytes());
+                            if h != last_text_hash {
+                                last_text_hash = h;
+                                let _ = store.record_text(&text);
+                            }
+                        }
+                    } else if let Ok(img) = clipboard.get_image() {
+                        let raw_hash = sha256_hex(&img.bytes);
+                        if raw_hash != last_img_hash {
+                            last_img_hash = raw_hash;
+                            if let Ok(b64) = rgba_to_png_base64(
+                                img.width as u32,
+                                img.height as u32,
+                                &img.bytes,
+                            ) {
+                                if let Ok(png_bytes) = BASE64_STANDARD.decode(&b64) {
+                                    let _ = store.record_png_image(
+                                        img.width as u32,
+                                        img.height as u32,
+                                        &png_bytes,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(650));
+            }
+        })
+        .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clipboard_history_text_pin_search_and_clear() {
+        let tmp = std::env::temp_dir().join(format!("lukit_cb_hist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = LukitPaths::from_root(tmp.clone());
+        let store = ClipboardHistoryStore::load_or_init(paths);
+
+        let a = store.record_text("hello lukit").unwrap().unwrap();
+        let b = store.record_text("second entry").unwrap().unwrap();
+        // 去重校验
+        let a_dup = store.record_text("hello lukit").unwrap().unwrap();
+        assert_eq!(a.id, a_dup.id);
+
+        let (all, total) = store.list(10, 0, None).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(all.len(), 2);
+
+        store.set_pinned(&b.id, true).unwrap();
+        let hits = store.search("lukit", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, a.id);
+
+        // 清空未置顶条目
+        let removed = store.clear(false).unwrap();
+        assert_eq!(removed, 1);
+        let (remaining, _) = store.list(10, 0, None).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, b.id);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

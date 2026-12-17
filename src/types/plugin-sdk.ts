@@ -1,5 +1,5 @@
 /**
- * Lukit Plugin Host API (P0) TypeScript 协议定义
+ * Lukit Plugin Host API (P0 + P1) TypeScript 协议定义
  * 插件通过 window.parent.postMessage({ type: "lukit:invoke", reqId, action, payload }, "*") 调用。
  */
 
@@ -13,6 +13,39 @@ export interface ClipboardImageResult {
   height: number;
   base64: string;
   dataUrl: string;
+}
+
+export interface ClipboardHistoryItem {
+  id: string;
+  kind: "text" | "image";
+  contentHash: string;
+  text?: string | null;
+  preview: string;
+  imageFile?: string | null;
+  width?: number | null;
+  height?: number | null;
+  sizeBytes: number;
+  pinned: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CaptureRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ScreenCaptureOptions {
+  /** 截图前自动隐藏 Lukit 主窗口（默认 true） */
+  hideWindow?: boolean;
+  /** 截图完成后自动恢复 Lukit 主窗口（默认 true） */
+  restoreWindow?: boolean;
+  /** 交互式选区截图（macOS 原生支持） */
+  interactive?: boolean;
+  /** 指定截屏区域 */
+  region?: CaptureRegion;
 }
 
 export interface OpenFileDialogOptions {
@@ -72,6 +105,7 @@ export interface ThemeInfo {
 }
 
 export interface LukitPluginPermissionMap {
+  // === P0 基础能力 ===
   "clipboard.read": { args: Record<string, never>; result: { text: string } };
   "clipboard.write": { args: { text: string }; result: { ok: boolean } };
   "clipboard.readImage": {
@@ -98,6 +132,78 @@ export interface LukitPluginPermissionMap {
     result: { ok: boolean };
   };
   "theme.get": { args: Record<string, never>; result: ThemeInfo };
+
+  // === P1 启动器高频与后台能力 ===
+  "window.hide": { args: Record<string, never>; result: { ok: boolean } };
+  "window.hideAndPaste": {
+    args: { text?: string; base64?: string; dataUrl?: string; delayMs?: number };
+    result: { ok: boolean };
+  };
+  "clipboardHistory.list": {
+    args: { limit?: number; offset?: number; kind?: "text" | "image" };
+    result: { items: ClipboardHistoryItem[]; total: number };
+  };
+  "clipboardHistory.search": {
+    args: { query: string; limit?: number };
+    result: { items: ClipboardHistoryItem[] };
+  };
+  "clipboardHistory.getImage": {
+    args: { id: string };
+    result: {
+      id: string;
+      width: number;
+      height: number;
+      base64: string;
+      dataUrl: string;
+    };
+  };
+  "clipboardHistory.pin": {
+    args: { id: string; pinned: boolean };
+    result: { item: ClipboardHistoryItem };
+  };
+  "clipboardHistory.delete": {
+    args: { id: string };
+    result: { ok: boolean };
+  };
+  "clipboardHistory.clear": {
+    args: { includePinned?: boolean };
+    result: { removed: number };
+  };
+  "clipboardHistory.paste": {
+    args: { id: string };
+    result: { ok: boolean };
+  };
+  "storage.writeBlob": {
+    args: { key: string; base64?: string; dataUrl?: string; text?: string };
+    result: { ok: boolean; key: string; sizeBytes: number; totalBytes: number };
+  };
+  "storage.readBlob": {
+    args: { key: string };
+    result: {
+      exists: boolean;
+      key?: string;
+      sizeBytes?: number;
+      base64?: string;
+    };
+  };
+  "storage.deleteBlob": {
+    args: { key: string };
+    result: { ok: boolean; deleted: boolean };
+  };
+  "storage.listBlobs": {
+    args: Record<string, never>;
+    result: {
+      items: Array<{ key: string; sizeBytes: number }>;
+      totalBytes: number;
+      maxTotalBytes: number;
+    };
+  };
+  "screen.capture": {
+    args: ScreenCaptureOptions;
+    result: ClipboardImageResult;
+  };
+
+  // === 配置、同步与加密 ===
   "fs.read": { args: Record<string, never>; result: Record<string, unknown> };
   "fs.write": {
     args: { data: Record<string, unknown> };

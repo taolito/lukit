@@ -35,6 +35,7 @@ impl LukitPaths {
         fs::create_dir_all(&self.cache_dir)?;
         fs::create_dir_all(&self.icons_dir)?;
         fs::create_dir_all(&self.plugins_dir)?;
+        fs::create_dir_all(self.clipboard_history_images_dir())?;
         Ok(())
     }
 
@@ -59,9 +60,27 @@ impl LukitPaths {
         self.plugins_dir.join(plugin_id)
     }
 
+    /// 插件私有二进制附件目录（不参与 WebDAV 同步）
+    pub fn plugin_blobs_dir(&self, plugin_id: &str) -> PathBuf {
+        self.plugin_dir(plugin_id).join("blobs")
+    }
+
     /// 插件可同步配置数据文件（与仅本地的 data.json 隔离）
     pub fn plugin_sync_data_path(&self, plugin_id: &str) -> PathBuf {
         self.plugin_dir(plugin_id).join("sync-data.json")
+    }
+
+    /// 宿主级剪贴板历史目录（永不上传到 WebDAV）
+    pub fn clipboard_history_dir(&self) -> PathBuf {
+        self.root.join("clipboard-history")
+    }
+
+    pub fn clipboard_history_index_path(&self) -> PathBuf {
+        self.clipboard_history_dir().join("index.json")
+    }
+
+    pub fn clipboard_history_images_dir(&self) -> PathBuf {
+        self.clipboard_history_dir().join("images")
     }
 
     pub fn app_index_cache_path(&self) -> PathBuf {

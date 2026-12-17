@@ -3,14 +3,16 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
+use tauri::AppHandle;
 
+use crate::clipboard_history::ClipboardHistoryStore;
 use crate::config::{load_config, load_enabled_plugins, write_json_atomic};
 use crate::crypto::{
     decrypt_secret, decrypt_secrets_in_value, encrypt_marked_secrets_in_value, encrypt_secret,
@@ -22,9 +24,12 @@ use crate::sync::{
     delete_plugin_sync_data, max_plugin_sync_bytes, plugin_sync_used_bytes, read_plugin_sync_data,
     write_plugin_sync_data,
 };
+use crate::window;
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 15;
+const MAX_BLOB_BYTES: usize = 10 * 1024 * 1024;
+const MAX_PLUGIN_BLOBS_TOTAL_BYTES: usize = 50 * 1024 * 1024;
 
 /// 读取并校验插件已启用
 fn load_enabled_manifest(paths: &LukitPaths, plugin_id: &str) -> LukitResult<PluginManifest> {
@@ -62,6 +67,23 @@ pub fn verify_plugin_permission(
     }
 
     Ok(manifest)
+}
+
+/// 严格校验插件二进制存储 key，杜绝目录穿越
+pub fn validate_blob_key(key: &str) -> LukitResult<()> {
+    let valid = !key.is_empty()
+        && key.len() <= 96
+        && !key.starts_with('.')
+        && !key.contains("..")
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if !valid {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "非法的二进制存储键名：{key}"
+        )));
+    }
+    Ok(())
 }
 
 /// 校验插件是否声明了目标域名的 http.fetch 权限（支持 `http.fetch:api.example.com` 或 `http.fetch:*.example.com`）
@@ -199,6 +221,267 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> LukitResult<()> {
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// 跨平台模拟系统粘贴按键（Ctrl+V / Cmd+V）
+fn simulate_paste() -> LukitResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+            VK_V,
+        };
+
+        let make_key = |vk: u16, flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        let inputs = [
+            make_key(VK_CONTROL, 0),
+            make_key(VK_V, 0),
+            make_key(VK_V, KEYEVENTF_KEYUP),
+            make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent != inputs.len() as u32 {
+            return Err(LukitError::InvalidPluginAction(
+                "模拟粘贴按键发送未完整执行".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("osascript")
+            .args([
+                "-e",
+                r#"tell application "System Events" to keystroke "v" using command down"#,
+            ])
+            .status()?;
+        if !status.success() {
+            return Err(LukitError::InvalidPluginAction(
+                "macOS 模拟粘贴失败，请检查辅助功能权限".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let status = Command::new("xdotool")
+            .args(["key", "--clearmodifiers", "ctrl+v"])
+            .status()
+            .map_err(|_| {
+                LukitError::InvalidPluginAction("Linux 自动粘贴需要安装 xdotool".into())
+            })?;
+        if !status.success() {
+            return Err(LukitError::InvalidPluginAction("xdotool 粘贴执行失败".into()));
+        }
+        return Ok(());
+    }
+
+    #[allow(unreachable_code)]
+    Err(LukitError::InvalidPluginAction(
+        "当前平台不支持模拟粘贴".into(),
+    ))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CaptureRegion {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn parse_capture_region(payload: &Value) -> Option<CaptureRegion> {
+    let reg = payload.get("region")?.as_object()?;
+    let x = reg.get("x")?.as_i64()? as i32;
+    let y = reg.get("y")?.as_i64()? as i32;
+    let width = reg.get("width")?.as_u64()? as u32;
+    let height = reg.get("height")?.as_u64()? as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(CaptureRegion {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// 跨平台屏幕截图（返回 width, height, PNG Base64）
+fn capture_screen_png(
+    region: Option<CaptureRegion>,
+    _interactive: bool,
+) -> LukitResult<(u32, u32, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            DIB_RGB_COLORS, SRCCOPY,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+
+        let (x, y, width, height) = if let Some(r) = region {
+            (r.x, r.y, r.width.min(8192), r.height.min(8192))
+        } else {
+            let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1) as u32;
+            let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1) as u32;
+            (0, 0, sw, sh)
+        };
+
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err(LukitError::InvalidPluginAction("无法获取屏幕 DC".into()));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+            if mem_dc.is_null() || bmp.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err(LukitError::InvalidPluginAction("创建截图位图失败".into()));
+            }
+
+            let old_obj = SelectObject(mem_dc, bmp);
+            let blt_ok = BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                screen_dc,
+                x,
+                y,
+                SRCCOPY,
+            );
+
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = width as i32;
+            // 负高度表示自顶向下排列，直接匹配 PNG 扫描行顺序
+            bmi.bmiHeader.biHeight = -(height as i32);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+            let lines = if blt_ok != 0 {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    height,
+                    bgra.as_mut_ptr() as *mut _,
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+
+            SelectObject(mem_dc, old_obj);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+            if blt_ok == 0 || lines == 0 {
+                return Err(LukitError::InvalidPluginAction("读取屏幕像素数据失败".into()));
+            }
+
+            // BGRA -> RGBA
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            let b64 = rgba_to_png_base64(width, height, &bgra)?;
+            return Ok((width, height, b64));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("lukit_cap_{ts}.png"));
+        let mut cmd = Command::new("screencapture");
+        cmd.arg("-x");
+        if _interactive {
+            cmd.arg("-i");
+        } else if let Some(r) = region {
+            cmd.arg("-R")
+                .arg(format!("{},{},{},{}", r.x, r.y, r.width, r.height));
+        }
+        cmd.arg(&tmp);
+        let status = cmd.status()?;
+        if !status.success() || !tmp.exists() {
+            let _ = fs::remove_file(&tmp);
+            return Err(LukitError::InvalidPluginAction("截图已取消或失败".into()));
+        }
+        let bytes = fs::read(&tmp)?;
+        let _ = fs::remove_file(&tmp);
+        let b64 = BASE64_STANDARD.encode(&bytes);
+        let (w, h, _) = decode_image_base64_to_rgba(&b64)?;
+        return Ok((w, h, b64));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = region;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("lukit_cap_{ts}.png"));
+        let tried = Command::new("grim")
+            .arg(&tmp)
+            .status()
+            .or_else(|_| Command::new("gnome-screenshot").args(["-f"]).arg(&tmp).status())
+            .or_else(|_| Command::new("scrot").arg(&tmp).status());
+        let ok = tried.map(|s| s.success()).unwrap_or(false);
+        if !ok || !tmp.exists() {
+            let _ = fs::remove_file(&tmp);
+            return Err(LukitError::InvalidPluginAction(
+                "Linux 截图需要安装 grim、gnome-screenshot 或 scrot".into(),
+            ));
+        }
+        let bytes = fs::read(&tmp)?;
+        let _ = fs::remove_file(&tmp);
+        let b64 = BASE64_STANDARD.encode(&bytes);
+        let (w, h, _) = decode_image_base64_to_rgba(&b64)?;
+        return Ok((w, h, b64));
+    }
+
+    #[allow(unreachable_code)]
+    Err(LukitError::InvalidPluginAction("当前平台不支持截图".into()))
 }
 
 fn open_external_url(url: &str) -> LukitResult<()> {
@@ -478,17 +761,195 @@ fn pick_save_file(
     Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
 }
 
-/// 异步统一入口：在同步网关基础上支持受域名白名单约束的 `http.fetch`
+fn dir_total_bytes(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len() as usize)
+        .sum()
+}
+
+/// 异步统一入口：支持网络代理、窗口联动、剪贴板历史及屏幕截图
 pub async fn dispatch_plugin_action_async(
+    app: &AppHandle,
     paths: &LukitPaths,
+    history: &ClipboardHistoryStore,
     plugin_id: &str,
     action: &str,
     payload: Value,
 ) -> LukitResult<Value> {
-    if action == "http.fetch" {
-        return handle_http_fetch(paths, plugin_id, payload).await;
+    match action {
+        "http.fetch" => handle_http_fetch(paths, plugin_id, payload).await,
+        "window.hide" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            window::hide_launcher(app)?;
+            Ok(json!({ "ok": true }))
+        }
+        "window.hideAndPaste" => {
+            verify_plugin_permission(paths, plugin_id, "window.hideAndPaste")?;
+            if let Some(text) = payload.get("text").and_then(|v| v.as_str()) {
+                let mut clipboard = arboard::Clipboard::new()
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+                clipboard
+                    .set_text(text.to_string())
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            } else if let Some(img_raw) = payload
+                .get("dataUrl")
+                .or_else(|| payload.get("base64"))
+                .and_then(|v| v.as_str())
+            {
+                let (w, h, rgba) = decode_image_base64_to_rgba(img_raw)?;
+                let mut clipboard = arboard::Clipboard::new()
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+                clipboard
+                    .set_image(arboard::ImageData {
+                        width: w as usize,
+                        height: h as usize,
+                        bytes: Cow::Owned(rgba),
+                    })
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            }
+            window::hide_launcher(app)?;
+            let delay_ms = payload
+                .get("delayMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120)
+                .clamp(40, 500);
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            simulate_paste()?;
+            Ok(json!({ "ok": true }))
+        }
+        "clipboardHistory.list" => {
+            verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
+            let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let offset = payload.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let kind = payload.get("kind").and_then(|v| v.as_str());
+            let (items, total) = history.list(limit, offset, kind)?;
+            Ok(json!({ "items": items, "total": total }))
+        }
+        "clipboardHistory.search" => {
+            verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
+            let query = payload.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let items = history.search(query, limit)?;
+            Ok(json!({ "items": items }))
+        }
+        "clipboardHistory.getImage" => {
+            verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
+            let (width, height, base64) = history.get_image_base64(id)?;
+            Ok(json!({
+                "id": id,
+                "width": width,
+                "height": height,
+                "base64": base64,
+                "dataUrl": format!("data:image/png;base64,{base64}"),
+            }))
+        }
+        "clipboardHistory.pin" => {
+            verify_plugin_permission(paths, plugin_id, "clipboardHistory.write")?;
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
+            let pinned = payload
+                .get("pinned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let item = history.set_pinned(id, pinned)?;
+            Ok(json!({ "item": item }))
+        }
+        "clipboardHistory.delete" => {
+            verify_plugin_permission(paths, plugin_id, "clipboardHistory.write")?;
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
+            let deleted = history.delete(id)?;
+            Ok(json!({ "ok": deleted }))
+        }
+        "clipboardHistory.clear" => {
+            verify_plugin_permission(paths, plugin_id, "clipboardHistory.write")?;
+            let include_pinned = payload
+                .get("includePinned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let removed = history.clear(include_pinned)?;
+            Ok(json!({ "removed": removed }))
+        }
+        "clipboardHistory.paste" => {
+            verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
+            verify_plugin_permission(paths, plugin_id, "window.hideAndPaste")?;
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
+            let item = history
+                .get_item(id)?
+                .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
+            let mut clipboard =
+                arboard::Clipboard::new().map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            if item.kind == "image" {
+                let (_, _, b64) = history.get_image_base64(id)?;
+                let (w, h, rgba) = decode_image_base64_to_rgba(&b64)?;
+                clipboard
+                    .set_image(arboard::ImageData {
+                        width: w as usize,
+                        height: h as usize,
+                        bytes: Cow::Owned(rgba),
+                    })
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            } else if let Some(text) = item.text {
+                clipboard
+                    .set_text(text)
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            }
+            window::hide_launcher(app)?;
+            std::thread::sleep(Duration::from_millis(120));
+            simulate_paste()?;
+            Ok(json!({ "ok": true }))
+        }
+        "screen.capture" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            let hide_window = payload
+                .get("hideWindow")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let restore_window = payload
+                .get("restoreWindow")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let interactive = payload
+                .get("interactive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let region = parse_capture_region(&payload);
+
+            if hide_window {
+                let _ = window::hide_launcher(app);
+                std::thread::sleep(Duration::from_millis(160));
+            }
+            let result = capture_screen_png(region, interactive);
+            if hide_window && restore_window {
+                let _ = window::show_launcher(app);
+            }
+            let (width, height, base64) = result?;
+            Ok(json!({
+                "width": width,
+                "height": height,
+                "base64": base64,
+                "dataUrl": format!("data:image/png;base64,{base64}"),
+            }))
+        }
+        _ => dispatch_plugin_action(paths, plugin_id, action, payload),
     }
-    dispatch_plugin_action(paths, plugin_id, action, payload)
 }
 
 async fn handle_http_fetch(
@@ -566,10 +1027,7 @@ async fn handle_http_fetch(
         }
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(LukitError::Network)?;
+    let resp = req.send().await.map_err(LukitError::Network)?;
     let status = resp.status().as_u16();
     let mut resp_headers = Map::new();
     for (k, v) in resp.headers() {
@@ -584,10 +1042,7 @@ async fn handle_http_fetch(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(LukitError::Network)?;
+    let bytes = resp.bytes().await.map_err(LukitError::Network)?;
     if bytes.len() > MAX_HTTP_RESPONSE_BYTES {
         return Err(LukitError::InvalidPluginAction(format!(
             "响应体超出 {} MB 上限",
@@ -755,6 +1210,113 @@ pub fn dispatch_plugin_action(
                 "canceled": false,
                 "path": path.to_string_lossy(),
                 "bytesWritten": written_bytes,
+            }))
+        }
+        // 插件私有二进制存储（~/.lukit/plugins/<id>/blobs/<key>）
+        "storage.writeBlob" => {
+            verify_plugin_permission(paths, plugin_id, "storage.write")?;
+            let key = payload
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("storage.writeBlob 缺少参数 key".into()))?;
+            validate_blob_key(key)?;
+            let bytes = if let Some(b64_raw) = payload
+                .get("base64")
+                .or_else(|| payload.get("dataUrl"))
+                .and_then(|v| v.as_str())
+            {
+                BASE64_STANDARD
+                    .decode(strip_base64_prefix(b64_raw))
+                    .map_err(|e| LukitError::InvalidPluginAction(format!("Base64 解码失败：{e}")))?
+            } else if let Some(text) = payload.get("text").and_then(|v| v.as_str()) {
+                text.as_bytes().to_vec()
+            } else {
+                return Err(LukitError::InvalidPluginAction(
+                    "storage.writeBlob 缺少 base64、dataUrl 或 text 参数".into(),
+                ));
+            };
+
+            if bytes.len() > MAX_BLOB_BYTES {
+                return Err(LukitError::InvalidPluginAction(format!(
+                    "单个二进制附件不能超过 {} MB",
+                    MAX_BLOB_BYTES / (1024 * 1024)
+                )));
+            }
+            let blobs_dir = paths.plugin_blobs_dir(plugin_id);
+            let target = blobs_dir.join(key);
+            let existing = fs::metadata(&target).map(|m| m.len() as usize).unwrap_or(0);
+            let total = dir_total_bytes(&blobs_dir).saturating_sub(existing) + bytes.len();
+            if total > MAX_PLUGIN_BLOBS_TOTAL_BYTES {
+                return Err(LukitError::InvalidPluginAction(format!(
+                    "插件二进制存储总容量超出 {} MB 上限",
+                    MAX_PLUGIN_BLOBS_TOTAL_BYTES / (1024 * 1024)
+                )));
+            }
+            write_bytes_atomic(&target, &bytes)?;
+            Ok(json!({
+                "ok": true,
+                "key": key,
+                "sizeBytes": bytes.len(),
+                "totalBytes": total,
+            }))
+        }
+        "storage.readBlob" => {
+            verify_plugin_permission(paths, plugin_id, "storage.read")?;
+            let key = payload
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("storage.readBlob 缺少参数 key".into()))?;
+            validate_blob_key(key)?;
+            let target = paths.plugin_blobs_dir(plugin_id).join(key);
+            if !target.exists() {
+                return Ok(json!({ "exists": false }));
+            }
+            let bytes = fs::read(&target)?;
+            Ok(json!({
+                "exists": true,
+                "key": key,
+                "sizeBytes": bytes.len(),
+                "base64": BASE64_STANDARD.encode(&bytes),
+            }))
+        }
+        "storage.deleteBlob" => {
+            verify_plugin_permission(paths, plugin_id, "storage.write")?;
+            let key = payload
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("storage.deleteBlob 缺少参数 key".into()))?;
+            validate_blob_key(key)?;
+            let target = paths.plugin_blobs_dir(plugin_id).join(key);
+            if target.exists() {
+                fs::remove_file(&target)?;
+                Ok(json!({ "ok": true, "deleted": true }))
+            } else {
+                Ok(json!({ "ok": true, "deleted": false }))
+            }
+        }
+        "storage.listBlobs" => {
+            verify_plugin_permission(paths, plugin_id, "storage.read")?;
+            let blobs_dir = paths.plugin_blobs_dir(plugin_id);
+            let mut items = Vec::new();
+            let mut total_bytes: usize = 0;
+            if let Ok(entries) = fs::read_dir(&blobs_dir) {
+                for entry in entries.flatten() {
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_file() {
+                            let size = meta.len() as usize;
+                            total_bytes += size;
+                            items.push(json!({
+                                "key": entry.file_name().to_string_lossy(),
+                                "sizeBytes": size,
+                            }));
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "items": items,
+                "totalBytes": total_bytes,
+                "maxTotalBytes": MAX_PLUGIN_BLOBS_TOTAL_BYTES,
             }))
         }
         "shell.openExternal" => {
@@ -995,12 +1557,22 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_blob_key() {
+        assert!(validate_blob_key("thumb_01.png").is_ok());
+        assert!(validate_blob_key("cache-v2.bin").is_ok());
+        assert!(validate_blob_key("../secret").is_err());
+        assert!(validate_blob_key("a/b.png").is_err());
+        assert!(validate_blob_key(".hidden").is_err());
+        assert!(validate_blob_key("").is_err());
+    }
+
+    #[test]
     fn test_png_base64_rgba_roundtrip() {
         let rgba = vec![
-            255, 0, 0, 255, // red
-            0, 255, 0, 255, // green
-            0, 0, 255, 255, // blue
-            255, 255, 255, 128, // semi-transparent white
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 255, 128,
         ];
         let b64 = rgba_to_png_base64(2, 2, &rgba).expect("encode");
         let (w, h, decoded) =

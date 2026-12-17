@@ -7,6 +7,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
 use crate::cache::{save_app_index, AppIndexCache};
+use crate::clipboard_history::ClipboardHistoryStore;
 use crate::crypto::{
     decrypt_secret, encrypt_secret, has_master_passphrase, set_master_passphrase,
 };
@@ -33,6 +34,7 @@ use crate::window;
 pub struct AppState {
     pub search_engine: Mutex<SearchEngine>,
     pub config: Mutex<LukitConfig>,
+    pub clipboard_history: ClipboardHistoryStore,
     pub paths: LukitPaths,
 }
 
@@ -315,10 +317,12 @@ pub async fn plugin_invoke(
     plugin_id: String,
     action: String,
     payload: Value,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<Value> {
     let paths = state.paths.clone();
-    dispatch_plugin_action_async(&paths, &plugin_id, &action, payload).await
+    let history = state.clipboard_history.clone();
+    dispatch_plugin_action_async(&app, &paths, &history, &plugin_id, &action, payload).await
 }
 
 #[tauri::command]

@@ -1,4 +1,5 @@
 mod cache;
+mod clipboard_history;
 mod commands;
 mod config;
 mod crypto;
@@ -19,6 +20,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, WindowEvent};
 
 use crate::cache::load_app_index;
+use crate::clipboard_history::{spawn_clipboard_watcher, ClipboardHistoryStore};
 use crate::commands::{spawn_background_app_scan, AppState};
 use crate::config::{ensure_default_files, load_config, load_enabled_plugins};
 use crate::paths::LukitPaths;
@@ -64,6 +66,8 @@ pub fn run() {
     }
 
     let search_engine = SearchEngine::from_indexed(initial_indexed);
+    let clipboard_history = ClipboardHistoryStore::load_or_init(paths.clone());
+    let clipboard_watcher_store = clipboard_history.clone();
     let protocol_paths = paths.clone();
 
     let mut builder = tauri::Builder::default()
@@ -74,6 +78,7 @@ pub fn run() {
         .manage(AppState {
             search_engine: Mutex::new(search_engine),
             config: Mutex::new(initial_config),
+            clipboard_history,
             paths,
         })
         .invoke_handler(tauri::generate_handler![
@@ -218,6 +223,7 @@ pub fn run() {
                     eprintln!("[lukit] failed to register global shortcut: {err}");
                 }
                 spawn_background_app_scan(app.handle().clone());
+                spawn_clipboard_watcher(clipboard_watcher_store);
                 Ok(())
             });
     }
