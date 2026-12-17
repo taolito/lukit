@@ -89,7 +89,7 @@ const TileIcon: React.FC<{ item: SearchItem }> = ({ item }) => {
     <div className="tile-icon-box">
       <FluentIcon
         kind={resolveFluentIconKind(item.id, item.icon, item.category)}
-        size={32}
+        size={36}
       />
     </div>
   );
