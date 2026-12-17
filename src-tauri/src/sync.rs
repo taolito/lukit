@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::config::{
     load_enabled_plugins, load_stores, save_config, save_enabled_plugins, save_stores,
@@ -44,6 +45,7 @@ pub struct SyncableAppConfig {
     pub search: SearchConfig,
     pub color_scheme: String,
     pub window: WindowConfig,
+    pub plugin_shortcuts: BTreeMap<String, String>,
 }
 
 impl From<&LukitConfig> for SyncableAppConfig {
@@ -57,6 +59,11 @@ impl From<&LukitConfig> for SyncableAppConfig {
             search: cfg.search.clone(),
             color_scheme: cfg.color_scheme.clone(),
             window: cfg.window.clone(),
+            plugin_shortcuts: cfg
+                .plugin_shortcuts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         }
     }
 }
@@ -70,7 +77,6 @@ pub struct SyncBundle {
     pub stores: Vec<StoreSource>,
     pub enabled_plugins: Vec<String>,
     /// 插件通过 sync.write API 显式写入的可同步配置（每插件受大小上限约束）
-    #[serde(default)]
     pub plugin_sync_data: BTreeMap<String, Value>,
 }
 
@@ -81,6 +87,67 @@ pub struct SyncReport {
     pub plugin_count: usize,
     pub total_bytes: usize,
     pub remote_url: String,
+    pub skipped: bool,
+    pub content_hash: String,
+    pub etag: Option<String>,
+    pub missing_plugins: Vec<String>,
+}
+
+/// 计算同步内容的确定性 SHA-256（排除 updated_at），用于无变更跳过与去重
+pub fn compute_bundle_content_hash(bundle: &SyncBundle) -> LukitResult<String> {
+    #[derive(Serialize)]
+    struct HashView<'a> {
+        version: u32,
+        config: &'a SyncableAppConfig,
+        stores: &'a [StoreSource],
+        enabled_plugins: &'a [String],
+        plugin_sync_data: &'a BTreeMap<String, Value>,
+    }
+    let bytes = serde_json::to_vec(&HashView {
+        version: bundle.version,
+        config: &bundle.config,
+        stores: &bundle.stores,
+        enabled_plugins: &bundle.enabled_plugins,
+        plugin_sync_data: &bundle.plugin_sync_data,
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn save_pre_pull_backup(paths: &LukitPaths, current_cfg: &LukitConfig, ts: u64) {
+    let backup_dir = paths.root.join("backups");
+    if fs::create_dir_all(&backup_dir).is_err() {
+        return;
+    }
+    let snapshot = serde_json::json!({
+        "backedUpAt": ts,
+        "config": SyncableAppConfig::from(current_cfg),
+        "stores": load_stores(paths).unwrap_or_default(),
+        "enabledPlugins": load_enabled_plugins(paths).unwrap_or_default(),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+        let _ = fs::write(backup_dir.join(format!("sync-pre-pull-{ts}.json")), bytes);
+    }
+    // 仅保留最近 3 份拉取前本地快照
+    if let Ok(entries) = fs::read_dir(&backup_dir) {
+        let mut backups: Vec<_> = entries
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.starts_with("sync-pre-pull-") && n.ends_with(".json"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if backups.len() > 3 {
+            backups.sort_by_key(|e| e.file_name());
+            let remove_count = backups.len() - 3;
+            for old in backups.into_iter().take(remove_count) {
+                let _ = fs::remove_file(old.path());
+            }
+        }
+    }
 }
 
 /// 读取指定插件的可同步配置（不存在则返回空对象 {}）
@@ -313,8 +380,38 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> LukitResult<String> {
     )))
 }
 
+fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn send_put_request(
+    client: &reqwest::Client,
+    cfg: &WebDavConfig,
+    remote_url: &str,
+    body: Vec<u8>,
+) -> LukitResult<reqwest::Response> {
+    let mut req = client
+        .put(remote_url)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .body(body);
+    if !cfg.username.trim().is_empty() {
+        req = req.basic_auth(cfg.username.trim(), Some(cfg.password.as_str()));
+    }
+    Ok(req.send().await?)
+}
+
 /// 将软件配置、商店源、启用插件及所有插件的可同步配置上传至 WebDAV
-pub async fn push_sync_bundle(paths: &LukitPaths, cfg: &LukitConfig) -> LukitResult<SyncReport> {
+/// - `force = false`（自动同步）：内容哈希未变时零网络跳过；检测到云端 ETag 变化时拒绝盲覆盖
+/// - PUT 优先：仅在父目录缺失（404/409）时才执行 MKCOL 建目录并重试，减少常规同步 RTT
+pub async fn push_sync_bundle(
+    paths: &LukitPaths,
+    cfg: &LukitConfig,
+    force: bool,
+) -> LukitResult<SyncReport> {
     let (folder_urls, remote_url) = resolve_remote_urls(
         &cfg.webdav.url,
         &cfg.webdav.sync_folder,
@@ -329,7 +426,7 @@ pub async fn push_sync_bundle(paths: &LukitPaths, cfg: &LukitConfig) -> LukitRes
     let synced_at = now_unix_secs();
 
     let bundle = SyncBundle {
-        version: 1,
+        version: 2,
         updated_at: synced_at,
         config: SyncableAppConfig::from(cfg),
         stores,
@@ -337,20 +434,57 @@ pub async fn push_sync_bundle(paths: &LukitPaths, cfg: &LukitConfig) -> LukitRes
         plugin_sync_data,
     };
 
-    let body = serde_json::to_vec_pretty(&bundle)?;
-    let total_bytes = body.len();
-
-    let client = build_http_client()?;
-    ensure_remote_folders(&client, &cfg.webdav, &folder_urls).await?;
-    let mut req = client
-        .put(&remote_url)
-        .header("Content-Type", "application/json; charset=utf-8")
-        .body(body);
-    if !cfg.webdav.username.trim().is_empty() {
-        req = req.basic_auth(cfg.webdav.username.trim(), Some(cfg.webdav.password.as_str()));
+    let content_hash = compute_bundle_content_hash(&bundle)?;
+    if !force && cfg.webdav.last_sync_hash.as_deref() == Some(content_hash.as_str()) {
+        return Ok(SyncReport {
+            synced_at,
+            plugin_count,
+            total_bytes: 0,
+            remote_url,
+            skipped: true,
+            content_hash,
+            etag: cfg.webdav.last_sync_etag.clone(),
+            missing_plugins: Vec::new(),
+        });
     }
 
-    let resp = req.send().await?;
+    let client = build_http_client()?;
+
+    // 自动同步防盲覆盖：若本地记录了上次 ETag，先用轻量 HEAD 校验云端是否已被其他设备更新
+    if !force {
+        if let Some(expected_etag) = cfg.webdav.last_sync_etag.as_deref() {
+            let mut head_req = client.head(&remote_url);
+            if !cfg.webdav.username.trim().is_empty() {
+                head_req = head_req.basic_auth(
+                    cfg.webdav.username.trim(),
+                    Some(cfg.webdav.password.as_str()),
+                );
+            }
+            if let Ok(head_resp) = head_req.send().await {
+                if head_resp.status().is_success() {
+                    if let Some(remote_etag) = extract_etag(head_resp.headers()) {
+                        if remote_etag != expected_etag {
+                            return Err(LukitError::SyncError(
+                                "检测到云端存在其他设备更新的配置，已暂停自动覆盖，请先手动拉取或强制上传".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 紧凑 JSON 序列化减小传输体积
+    let body = serde_json::to_vec(&bundle)?;
+    let total_bytes = body.len();
+
+    let mut resp = send_put_request(&client, &cfg.webdav, &remote_url, body.clone()).await?;
+    let code = resp.status().as_u16();
+    if code == 404 || code == 409 {
+        ensure_remote_folders(&client, &cfg.webdav, &folder_urls).await?;
+        resp = send_put_request(&client, &cfg.webdav, &remote_url, body).await?;
+    }
+
     let status = resp.status();
     if !status.is_success() {
         return Err(LukitError::SyncError(format!(
@@ -358,16 +492,21 @@ pub async fn push_sync_bundle(paths: &LukitPaths, cfg: &LukitConfig) -> LukitRes
             status.as_u16()
         )));
     }
+    let etag = extract_etag(resp.headers()).or_else(|| cfg.webdav.last_sync_etag.clone());
 
     Ok(SyncReport {
         synced_at,
         plugin_count,
         total_bytes,
         remote_url,
+        skipped: false,
+        content_hash,
+        etag,
+        missing_plugins: Vec::new(),
     })
 }
 
-/// 从 WebDAV 拉取同步包并恢复本地配置与插件可同步数据（保留本地 WebDAV 连接凭据）
+/// 从 WebDAV 拉取同步包并恢复本地配置与插件可同步数据（保留本地 WebDAV 连接凭据，覆盖前自动快照）
 pub async fn pull_sync_bundle(
     paths: &LukitPaths,
     current_cfg: &LukitConfig,
@@ -402,12 +541,25 @@ pub async fn pull_sync_bundle(
         )));
     }
 
+    let etag = extract_etag(resp.headers());
     let raw_bytes = resp.bytes().await?;
     let total_bytes = raw_bytes.len();
     let bundle: SyncBundle = serde_json::from_slice(&raw_bytes)
         .map_err(|e| LukitError::SyncError(format!("解析云端同步包失败: {e}")))?;
 
+    let content_hash = compute_bundle_content_hash(&bundle)?;
     let synced_at = now_unix_secs();
+
+    // 覆盖本地配置前自动保留最近 3 份快照
+    save_pre_pull_backup(paths, current_cfg, synced_at);
+
+    let missing_plugins: Vec<String> = bundle
+        .enabled_plugins
+        .iter()
+        .filter(|id| !paths.plugin_dir(id).join("manifest.json").is_file())
+        .cloned()
+        .collect();
+
     let mut merged = current_cfg.clone();
     merged.shortcut = bundle.config.shortcut;
     merged.theme = bundle.config.theme;
@@ -417,7 +569,10 @@ pub async fn pull_sync_bundle(
     merged.search = bundle.config.search;
     merged.color_scheme = bundle.config.color_scheme;
     merged.window = bundle.config.window;
+    merged.plugin_shortcuts = bundle.config.plugin_shortcuts.into_iter().collect();
     merged.webdav.last_sync_at = Some(synced_at);
+    merged.webdav.last_sync_hash = Some(content_hash.clone());
+    merged.webdav.last_sync_etag = etag.clone();
 
     save_config(paths, &merged)?;
     save_stores(paths, &bundle.stores)?;
@@ -431,6 +586,10 @@ pub async fn pull_sync_bundle(
             plugin_count,
             total_bytes,
             remote_url,
+            skipped: false,
+            content_hash,
+            etag,
+            missing_plugins,
         },
     ))
 }

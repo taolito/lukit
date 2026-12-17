@@ -50,6 +50,8 @@ interface SyncReport {
   pluginCount: number;
   totalBytes: number;
   remoteUrl: string;
+  skipped?: boolean;
+  missingPlugins?: string[];
 }
 
 interface PullSyncResponse {
@@ -546,8 +548,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       const resp = await invoke<PullSyncResponse>("webdav_sync_pull");
       onApplyRemoteConfig(resp.config);
+      const missing = resp.report.missingPlugins ?? [];
+      const missingTip =
+        missing.length > 0
+          ? `（本机尚未安装：${missing.join("、")}，可在插件商店补装）`
+          : "";
       setSyncNotice(
-        `拉取成功：已覆盖恢复软件配置及 ${resp.report.pluginCount} 个插件同步数据`
+        `拉取成功：已备份本地快照并恢复配置及 ${resp.report.pluginCount} 个插件同步数据${missingTip}`
       );
     } catch (err) {
       setSyncNotice(String(err));

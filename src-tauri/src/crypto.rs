@@ -241,6 +241,84 @@ pub fn decrypt_secrets_in_value(paths: &LukitPaths, val: &mut serde_json::Value)
     Ok(())
 }
 
+pub const LOCAL_ENC_PREFIX: &str = "lukit:local:v1:";
+
+fn load_or_create_local_key(paths: &LukitPaths) -> LukitResult<[u8; KEY_LEN]> {
+    let key_path = paths.root.join(".local-key");
+    if let Ok(raw) = fs::read(&key_path) {
+        if raw.len() == KEY_LEN {
+            let mut key = [0u8; KEY_LEN];
+            key.copy_from_slice(&raw);
+            return Ok(key);
+        }
+    }
+    let _ = fs::create_dir_all(&paths.root);
+    let rng = SystemRandom::new();
+    let mut key = [0u8; KEY_LEN];
+    rng.fill(&mut key)
+        .map_err(|_| LukitError::CryptoError("生成本机加密密钥失败".to_string()))?;
+    fs::write(&key_path, &key)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
+/// 使用本机随机 AES-256-GCM 密钥加密本地配置凭据（不上传云端）
+pub fn seal_local_secret(paths: &LukitPaths, plaintext: &str) -> LukitResult<String> {
+    if plaintext.is_empty() || plaintext.starts_with(LOCAL_ENC_PREFIX) {
+        return Ok(plaintext.to_string());
+    }
+    let key_bytes = load_or_create_local_key(paths)?;
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| LukitError::CryptoError("生成随机 Nonce 失败".to_string()))?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        .map_err(|_| LukitError::CryptoError("初始化本机 AES-256-GCM 密钥失败".to_string()))?;
+    let key = LessSafeKey::new(unbound);
+    let mut in_out = plaintext.as_bytes().to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::empty(),
+        &mut in_out,
+    )
+    .map_err(|_| LukitError::CryptoError("加密本机凭据失败".to_string()))?;
+    let mut combined = Vec::with_capacity(NONCE_LEN + in_out.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&in_out);
+    Ok(format!("{LOCAL_ENC_PREFIX}{}", STANDARD.encode(combined)))
+}
+
+/// 解密由 seal_local_secret 加密的本机配置凭据
+pub fn open_local_secret(paths: &LukitPaths, stored: &str) -> String {
+    let Some(b64) = stored.strip_prefix(LOCAL_ENC_PREFIX) else {
+        return stored.to_string();
+    };
+    let Ok(key_bytes) = load_or_create_local_key(paths) else {
+        return String::new();
+    };
+    let Ok(decoded) = STANDARD.decode(b64) else {
+        return String::new();
+    };
+    if decoded.len() <= NONCE_LEN + AES_256_GCM.tag_len() {
+        return String::new();
+    }
+    let Ok(unbound) = UnboundKey::new(&AES_256_GCM, &key_bytes) else {
+        return String::new();
+    };
+    let key = LessSafeKey::new(unbound);
+    let mut nonce_arr = [0u8; NONCE_LEN];
+    nonce_arr.copy_from_slice(&decoded[..NONCE_LEN]);
+    let mut buf = decoded[NONCE_LEN..].to_vec();
+    match key.open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::empty(), &mut buf) {
+        Ok(plain) => String::from_utf8(plain.to_vec()).unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
