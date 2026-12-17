@@ -16,6 +16,11 @@ import type {
 
 type ActiveView = "search" | "store" | "plugin" | "settings";
 
+const GRID_COLUMNS = 5;
+const COMPACT_HEIGHT = 76;
+const SUBVIEW_HEIGHT = 500;
+const MAX_SEARCH_HEIGHT = 492;
+
 const DEFAULT_CONFIG: LukitConfig = {
   shortcut: "Alt+Space",
   theme: "system",
@@ -42,10 +47,23 @@ export function App() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [appCount, setAppCount] = useState<number>(0);
   const [dataRoot, setDataRoot] = useState<string>("~/.lukit");
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const queryRef = useRef(query);
   const noticeTimerRef = useRef<number | null>(null);
+  const lastHeightRef = useRef<number>(0);
   queryRef.current = query;
+
+  const hasQuery = query.trim().length > 0;
+  const showSearchPanel = view === "search" && hasQuery;
+  const showFooter = view !== "search" || hasQuery || Boolean(statusMessage);
+
+  const syncWindowHeight = useCallback((height: number) => {
+    const rounded = Math.round(height);
+    if (Math.abs(rounded - lastHeightRef.current) < 2) return;
+    lastHeightRef.current = rounded;
+    invoke("resize_window", { height: rounded }).catch(() => {});
+  }, []);
 
   const flashStatus = useCallback((msg: string, ms = 3000) => {
     setStatusMessage(msg);
@@ -59,10 +77,15 @@ export function App() {
   }, []);
 
   const runSearch = useCallback(async (q: string) => {
+    if (!q.trim()) {
+      setResults([]);
+      setSelectedIndex(0);
+      return;
+    }
     try {
       const list = await invoke<SearchResult[]>("search_items", {
         query: q,
-        limit: 12,
+        limit: 25,
       });
       setResults(list);
       setSelectedIndex(0);
@@ -98,16 +121,21 @@ export function App() {
     return () => mq.removeEventListener("change", onChange);
   }, [config]);
 
-  const handleUpdateConfig = useCallback(async (next: LukitConfig) => {
-    setConfig(next);
-    applyThemeToRoot(next);
-    try {
-      const saved = await invoke<LukitConfig>("update_config", { config: next });
-      setConfig(saved);
-    } catch (err) {
-      flashStatus(`保存设置失败：${String(err)}`);
-    }
-  }, [flashStatus]);
+  const handleUpdateConfig = useCallback(
+    async (next: LukitConfig) => {
+      setConfig(next);
+      applyThemeToRoot(next);
+      try {
+        const saved = await invoke<LukitConfig>("update_config", {
+          config: next,
+        });
+        setConfig(saved);
+      } catch (err) {
+        flashStatus(`保存设置失败：${String(err)}`);
+      }
+    },
+    [flashStatus]
+  );
 
   useEffect(() => {
     runSearch(query);
@@ -116,6 +144,28 @@ export function App() {
   useEffect(() => {
     refreshStats();
   }, [refreshStats]);
+
+  // 根据当前视图与搜索内容自适应调整窗口高度
+  useEffect(() => {
+    if (view !== "search") {
+      syncWindowHeight(SUBVIEW_HEIGHT);
+      return;
+    }
+    if (!hasQuery && !statusMessage) {
+      syncWindowHeight(COMPACT_HEIGHT);
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      const el = shellRef.current;
+      if (!el) return;
+      const measured = Math.min(
+        MAX_SEARCH_HEIGHT,
+        Math.max(COMPACT_HEIGHT, el.scrollHeight)
+      );
+      syncWindowHeight(measured);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [view, hasQuery, results.length, statusMessage, syncWindowHeight]);
 
   useEffect(() => {
     let unlistenShown: (() => void) | undefined;
@@ -126,7 +176,7 @@ export function App() {
       setActivePlugin(null);
       setStatusMessage(null);
       setQuery("");
-      runSearch("");
+      setResults([]);
       window.setTimeout(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -137,8 +187,9 @@ export function App() {
 
     listen<number>("lukit://index-updated", (event) => {
       setAppCount(event.payload);
-      flashStatus(`已更新索引 · ${event.payload} 个本地应用`);
-      runSearch(queryRef.current);
+      if (queryRef.current.trim()) {
+        runSearch(queryRef.current);
+      }
     }).then((fn) => {
       unlistenIndex = fn;
     });
@@ -147,7 +198,7 @@ export function App() {
       unlistenShown?.();
       unlistenIndex?.();
     };
-  }, [runSearch, flashStatus]);
+  }, [runSearch]);
 
   const executeItem = useCallback(
     async (id: string) => {
@@ -170,6 +221,7 @@ export function App() {
           setStatusMessage(null);
         } else if (resp.shouldHide) {
           setQuery("");
+          setResults([]);
           setStatusMessage(null);
         } else {
           flashStatus(resp.message);
@@ -203,18 +255,26 @@ export function App() {
         return;
       }
 
-      if (view !== "search") return;
+      if (view !== "search" || !hasQuery || results.length === 0) return;
 
-      if (e.key === "ArrowDown") {
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setSelectedIndex((prev) => (prev + 1) % results.length);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setSelectedIndex((prev) => (prev - 1 + results.length) % results.length);
+      } else if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIndex((prev) =>
-          results.length === 0 ? 0 : (prev + 1) % results.length
+          prev + GRID_COLUMNS < results.length
+            ? prev + GRID_COLUMNS
+            : (prev + 1) % results.length
         );
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedIndex((prev) =>
-          results.length === 0
-            ? 0
+          prev >= GRID_COLUMNS
+            ? prev - GRID_COLUMNS
             : (prev - 1 + results.length) % results.length
         );
       } else if (e.key === "Enter") {
@@ -225,11 +285,24 @@ export function App() {
         }
       }
     },
-    [view, results, selectedIndex, query, executeItem, returnToSearch]
+    [view, hasQuery, results, selectedIndex, query, executeItem, returnToSearch]
   );
 
+  const selectedItem = results[selectedIndex]?.item;
+  const isCompactSearch = view === "search" && !hasQuery && !statusMessage;
+
   return (
-    <div className="lukit-shell" onKeyDown={handleKeyDown}>
+    <div
+      ref={shellRef}
+      className={`lukit-shell ${
+        view !== "search"
+          ? "is-full"
+          : isCompactSearch
+          ? "is-compact"
+          : "is-adaptive"
+      }`}
+      onKeyDown={handleKeyDown}
+    >
       {view === "store" ? (
         <PluginStoreView onBack={returnToSearch} />
       ) : view === "settings" ? (
@@ -250,37 +323,47 @@ export function App() {
         <>
           <SearchBar
             query={query}
+            compact={isCompactSearch}
             inputRef={inputRef}
             onChange={setQuery}
+            onOpenStore={() => setView("store")}
             onOpenSettings={() => setView("settings")}
           />
-          <ResultList
-            results={results}
-            selectedIndex={selectedIndex}
-            onSelect={setSelectedIndex}
-            onExecute={executeItem}
-          />
+          {showSearchPanel && (
+            <ResultList
+              results={results}
+              selectedIndex={selectedIndex}
+              onSelect={setSelectedIndex}
+              onExecute={executeItem}
+            />
+          )}
         </>
       )}
-      <footer className="footer-bar">
-        <span>
-          {statusMessage ??
-            (view === "plugin" && activePlugin
-              ? `沙箱协议 · ${activePlugin.entryUrl}`
-              : `Lukit · ${results.length} 项匹配 · 已索引 ${appCount} 个应用`)}
-        </span>
-        <div className="footer-keys">
-          {view !== "search" ? (
-            <span>Esc 返回搜索</span>
-          ) : (
-            <>
-              <span>↑↓ 选择</span>
-              <span>↵ 执行</span>
-              <span>Esc 清空 / 隐藏</span>
-            </>
-          )}
-        </div>
-      </footer>
+      {showFooter && (
+        <footer className="footer-bar">
+          <span className="footer-status">
+            {statusMessage ??
+              (view === "plugin" && activePlugin
+                ? `沙箱协议 · ${activePlugin.entryUrl}`
+                : selectedItem
+                ? `${selectedItem.title}${
+                    selectedItem.subtitle ? ` · ${selectedItem.subtitle}` : ""
+                  }`
+                : `Lukit · ${results.length} 项匹配 · 已索引 ${appCount} 个应用`)}
+          </span>
+          <div className="footer-keys">
+            {view !== "search" ? (
+              <span>Esc 返回搜索</span>
+            ) : (
+              <>
+                <span>←↑↓→ 选择</span>
+                <span>↵ 打开</span>
+                <span>Esc 清空</span>
+              </>
+            )}
+          </div>
+        </footer>
+      )}
     </div>
   );
 }

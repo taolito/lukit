@@ -48,7 +48,7 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                 .header(
                     header::CONTENT_SECURITY_POLICY,
-                    "default-src 'self' plugin: http://plugin.localhost; style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost; script-src 'self' 'unsafe-inline' plugin: http://plugin.localhost;",
+                    "default-src 'self' plugin: http://plugin.localhost https://plugin.localhost; style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost; script-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost;",
                 )
                 .body(bytes)
                 .unwrap_or_else(|_| Response::new(Vec::new()))
@@ -58,29 +58,24 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
 }
 
 fn parse_plugin_uri(uri: &str) -> Option<(String, String)> {
-    // 兼容 plugin://<id>/<path> 与 Windows WebView2 的 http://plugin.localhost/<id>/<path>
-    if let Some(rest) = uri.strip_prefix("plugin://") {
-        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-        let mut parts = rest.splitn(2, '/');
-        let plugin_id = parts.next()?.to_string();
-        let rel = parts.next().unwrap_or("index.html");
-        let rel = if rel.is_empty() { "index.html" } else { rel };
-        return Some((plugin_id, rel.to_string()));
-    }
-
-    if let Some(rest) = uri
-        .strip_prefix("http://plugin.localhost/")
+    // Windows WebView2 / wry 会将 http://plugin.localhost/<id>/<path> 规范化为 plugin://localhost/<id>/<path>
+    // 必须优先剥离带 localhost 主机名的前缀，避免将 "localhost" 误判为 plugin_id
+    let rest = uri
+        .strip_prefix("plugin://localhost/")
+        .or_else(|| uri.strip_prefix("http://plugin.localhost/"))
         .or_else(|| uri.strip_prefix("https://plugin.localhost/"))
-    {
-        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-        let mut parts = rest.splitn(2, '/');
-        let plugin_id = parts.next()?.to_string();
-        let rel = parts.next().unwrap_or("index.html");
-        let rel = if rel.is_empty() { "index.html" } else { rel };
-        return Some((plugin_id, rel.to_string()));
-    }
+        .or_else(|| uri.strip_prefix("plugin://"))?;
 
-    None
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let rest = rest.trim_start_matches('/');
+    let mut parts = rest.splitn(2, '/');
+    let plugin_id = parts.next()?.to_string();
+    if plugin_id.is_empty() {
+        return None;
+    }
+    let rel = parts.next().unwrap_or("index.html");
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    Some((plugin_id, rel.to_string()))
 }
 
 fn resolve_safe_asset_path(plugin_root: &Path, rel_path: &str) -> Option<PathBuf> {
@@ -137,12 +132,15 @@ mod tests {
         ensure_default_files(&paths).expect("defaults");
         ensure_builtin_plugins(&paths).expect("builtin");
 
-        let ok_resp = handle_plugin_request(
-            &paths,
-            &format!("plugin://{BUILTIN_JSON_FORMATTER_ID}/index.html"),
-        );
-        assert_eq!(ok_resp.status(), StatusCode::OK);
-        assert!(String::from_utf8_lossy(ok_resp.body()).contains("JSON 格式化工具"));
+        for uri in [
+            format!("plugin://{BUILTIN_JSON_FORMATTER_ID}/index.html"),
+            format!("plugin://localhost/{BUILTIN_JSON_FORMATTER_ID}/index.html"),
+            format!("http://plugin.localhost/{BUILTIN_JSON_FORMATTER_ID}/index.html"),
+        ] {
+            let ok_resp = handle_plugin_request(&paths, &uri);
+            assert_eq!(ok_resp.status(), StatusCode::OK, "failed for {uri}");
+            assert!(String::from_utf8_lossy(ok_resp.body()).contains("JSON 格式化工具"));
+        }
 
         let escape_resp = handle_plugin_request(
             &paths,

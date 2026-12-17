@@ -75,6 +75,7 @@ pub fn run() {
             commands::execute_item,
             commands::plugin_invoke,
             commands::hide_window,
+            commands::resize_window,
             commands::get_index_stats,
             commands::rescan_apps,
             commands::get_config,

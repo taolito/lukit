@@ -293,6 +293,15 @@ pub fn hide_window(app: AppHandle) -> LukitResult<()> {
 }
 
 #[tauri::command]
+pub fn resize_window(height: f64, app: AppHandle) -> LukitResult<()> {
+    let clamped = height.clamp(68.0, 520.0);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(680.0, clamped)));
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn get_stores(state: State<'_, AppState>) -> LukitResult<Vec<StoreSource>> {
     load_stores(&state.paths)
 }
