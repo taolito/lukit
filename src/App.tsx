@@ -404,12 +404,18 @@ export function App() {
       unlistenIndex = fn;
     });
 
+    let unlistenSyncConflict: (() => void) | undefined;
     listen<LukitConfig>("lukit:auto-sync-completed", (event) => {
       if (event.payload) {
         setConfig(event.payload);
       }
     }).then((fn) => {
       unlistenAutoSync = fn;
+    });
+    listen<string>("lukit:auto-sync-conflict", (event) => {
+      flashStatus(event.payload || "检测到云端配置更新，已暂停自动覆盖", 6000);
+    }).then((fn) => {
+      unlistenSyncConflict = fn;
     });
 
     return () => {
@@ -418,6 +424,7 @@ export function App() {
       unlistenOpenView?.();
       unlistenOpenPlugin?.();
       unlistenAutoSync?.();
+      unlistenSyncConflict?.();
     };
   }, [loadRecent, runSearch, syncWindowHeight]);
 

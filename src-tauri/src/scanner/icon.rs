@@ -30,8 +30,6 @@ fn ensure_cache_dir_once(cache_dir: &Path) {
 
 fn icon_cache_file(trimmed: &str, cache_dir: &Path) -> PathBuf {
     let mut hasher = Sha256::new();
-    // v2 前缀：自动刷新旧版可能缓存的空白/低兼容性图标
-    hasher.update(b"v2:");
     hasher.update(trimmed.as_bytes());
     let key = hex::encode(hasher.finalize());
     cache_dir.join(format!("{}.png", &key[..16]))

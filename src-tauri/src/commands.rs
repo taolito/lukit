@@ -899,10 +899,14 @@ pub async fn webdav_sync_push(state: State<'_, AppState>) -> LukitResult<SyncRep
         (state.paths.clone(), guard.clone())
     };
 
-    let report = sync::push_sync_bundle(&paths, &cfg).await?;
+    let report = sync::push_sync_bundle(&paths, &cfg, true).await?;
 
     if let Ok(mut guard) = state.config.lock() {
         guard.webdav.last_sync_at = Some(report.synced_at);
+        guard.webdav.last_sync_hash = Some(report.content_hash.clone());
+        if report.etag.is_some() {
+            guard.webdav.last_sync_etag = report.etag.clone();
+        }
         let _ = save_config(&state.paths, &guard);
     }
 
@@ -1270,10 +1274,15 @@ pub fn is_auto_sync_due(webdav: &WebDavConfig, now_unix_secs: u64) -> bool {
     now_unix_secs.saturating_sub(last) >= interval_secs
 }
 
-/// 后台定时同步调度器：每 60 秒检查一次配置，到达间隔且启用 WebDAV 时自动加密推送
+/// 后台定时同步调度器：每 60 秒检查一次配置，支持无变更跳过、ETag 冲突保护与失败指数退避
 pub fn spawn_background_auto_sync(app: AppHandle) {
     std::thread::spawn(move || {
         use tauri::Emitter;
+        const BACKOFF_SECS: [u64; 4] = [120, 300, 900, 1800];
+        let mut consecutive_failures: usize = 0;
+        let mut next_retry_at: u64 = 0;
+        let mut last_endpoint = String::new();
+
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
             let now_secs = std::time::SystemTime::now()
@@ -1286,30 +1295,53 @@ pub fn spawn_background_auto_sync(app: AppHandle) {
                 let Ok(guard) = state.config.lock() else {
                     continue;
                 };
-                if !is_auto_sync_due(&guard.webdav, now_secs) {
+                if guard.webdav.url != last_endpoint {
+                    last_endpoint = guard.webdav.url.clone();
+                    consecutive_failures = 0;
+                    next_retry_at = 0;
+                }
+                if now_secs < next_retry_at || !is_auto_sync_due(&guard.webdav, now_secs) {
                     continue;
                 }
                 (state.paths.clone(), guard.clone())
             };
 
             let (paths, cfg) = snapshot;
-            let result = tauri::async_runtime::block_on(sync::push_sync_bundle(&paths, &cfg));
+            let result =
+                tauri::async_runtime::block_on(sync::push_sync_bundle(&paths, &cfg, false));
             match result {
                 Ok(report) => {
+                    consecutive_failures = 0;
+                    next_retry_at = 0;
                     let state = app.state::<AppState>();
                     let updated_cfg = if let Ok(mut guard) = state.config.lock() {
                         guard.webdav.last_sync_at = Some(report.synced_at);
-                        let _ = save_config(&state.paths, &guard);
+                        guard.webdav.last_sync_hash = Some(report.content_hash.clone());
+                        if report.etag.is_some() {
+                            guard.webdav.last_sync_etag = report.etag.clone();
+                        }
+                        if !report.skipped {
+                            let _ = save_config(&state.paths, &guard);
+                        }
                         Some(guard.clone())
                     } else {
                         None
                     };
-                    if let Some(next_cfg) = updated_cfg {
-                        let _ = app.emit("lukit:auto-sync-completed", &next_cfg);
+                    if !report.skipped {
+                        if let Some(next_cfg) = updated_cfg {
+                            let _ = app.emit("lukit:auto-sync-completed", &next_cfg);
+                        }
                     }
                 }
                 Err(err) => {
-                    eprintln!("[lukit] background auto-sync skipped/failed: {err}");
+                    let delay = BACKOFF_SECS[consecutive_failures.min(BACKOFF_SECS.len() - 1)];
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    next_retry_at = now_secs.saturating_add(delay);
+                    let msg = err.to_string();
+                    eprintln!("[lukit] background auto-sync failed (retry in {delay}s): {msg}");
+                    if msg.contains("暂停自动覆盖") {
+                        let _ = app.emit("lukit:auto-sync-conflict", &msg);
+                    }
                 }
             }
         }

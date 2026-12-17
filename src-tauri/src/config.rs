@@ -136,6 +136,10 @@ pub struct WebDavConfig {
     #[serde(default)]
     pub last_sync_at: Option<u64>,
     #[serde(default)]
+    pub last_sync_hash: Option<String>,
+    #[serde(default)]
+    pub last_sync_etag: Option<String>,
+    #[serde(default)]
     pub auto_sync_enabled: bool,
     #[serde(default = "default_auto_sync_interval_minutes")]
     pub auto_sync_interval_minutes: u64,
@@ -170,6 +174,8 @@ impl Default for WebDavConfig {
             encrypt_enabled: false,
             max_plugin_sync_kb: default_max_plugin_sync_kb(),
             last_sync_at: None,
+            last_sync_hash: None,
+            last_sync_etag: None,
             auto_sync_enabled: false,
             auto_sync_interval_minutes: default_auto_sync_interval_minutes(),
             git_repo_url: String::new(),
@@ -278,14 +284,28 @@ pub fn ensure_default_files(paths: &LukitPaths) -> LukitResult<()> {
 
 pub fn load_config(paths: &LukitPaths) -> LukitConfig {
     let path = paths.config_path();
-    fs::read_to_string(&path)
+    let mut cfg = fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str::<LukitConfig>(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.webdav.password = crate::crypto::open_local_secret(paths, &cfg.webdav.password);
+    cfg.webdav.git_token = crate::crypto::open_local_secret(paths, &cfg.webdav.git_token);
+    cfg.webdav.s3_secret_key = crate::crypto::open_local_secret(paths, &cfg.webdav.s3_secret_key);
+    cfg
 }
 
 pub fn save_config(paths: &LukitPaths, cfg: &LukitConfig) -> LukitResult<()> {
-    write_json_atomic(&paths.config_path(), cfg)
+    let mut sealed = cfg.clone();
+    if let Ok(enc) = crate::crypto::seal_local_secret(paths, &sealed.webdav.password) {
+        sealed.webdav.password = enc;
+    }
+    if let Ok(enc) = crate::crypto::seal_local_secret(paths, &sealed.webdav.git_token) {
+        sealed.webdav.git_token = enc;
+    }
+    if let Ok(enc) = crate::crypto::seal_local_secret(paths, &sealed.webdav.s3_secret_key) {
+        sealed.webdav.s3_secret_key = enc;
+    }
+    write_json_atomic(&paths.config_path(), &sealed)
 }
 
 pub fn load_stores(paths: &LukitPaths) -> LukitResult<Vec<StoreSource>> {
@@ -369,6 +389,26 @@ mod tests {
         assert_eq!(stores.len(), 1);
         assert_eq!(stores[0].id, "lukit-official");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_local_webdav_password_encrypted_on_disk() {
+        let tmp = std::env::temp_dir().join(format!("lukit_cfg_enc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = LukitPaths::from_root(tmp.clone());
+        paths.ensure_dirs().unwrap();
+
+        let mut c = LukitConfig::default();
+        c.webdav.password = "super-secret-dav-pass".to_string();
+        save_config(&paths, &c).unwrap();
+
+        let raw = fs::read_to_string(paths.config_path()).unwrap();
+        assert!(!raw.contains("super-secret-dav-pass"));
+        assert!(raw.contains(crate::crypto::LOCAL_ENC_PREFIX));
+
+        let loaded = load_config(&paths);
+        assert_eq!(loaded.webdav.password, "super-secret-dav-pass");
         let _ = fs::remove_dir_all(&tmp);
     }
 }
