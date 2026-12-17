@@ -27,7 +27,7 @@ const CATEGORY_LABEL: Record<ItemCategory, string> = {
 };
 
 function renderIcon(iconName: string) {
-  const props = { size: 19, strokeWidth: 1.9 };
+  const props = { size: 22, strokeWidth: 1.9 };
   switch (iconName) {
     case "code":
       return <Code2 {...props} />;
@@ -66,7 +66,7 @@ export const ResultList: React.FC<ResultListProps> = ({
   onSelect,
   onExecute,
 }) => {
-  const itemRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
     itemRefs.current[selectedIndex]?.scrollIntoView({ block: "nearest" });
@@ -74,7 +74,7 @@ export const ResultList: React.FC<ResultListProps> = ({
 
   if (results.length === 0) {
     return (
-      <div className="empty-state">
+      <div className="empty-state compact-empty">
         <span>未找到匹配项</span>
         <span style={{ fontSize: 12, opacity: 0.7 }}>
           试试输入应用名称、拼音首字母或英文缩写
@@ -85,33 +85,34 @@ export const ResultList: React.FC<ResultListProps> = ({
 
   return (
     <main className="result-list" role="listbox">
-      {results.map((res, idx) => {
-        const isSelected = idx === selectedIndex;
-        return (
-          <div
-            key={res.item.id}
-            ref={(el) => {
-              itemRefs.current[idx] = el;
-            }}
-            role="option"
-            aria-selected={isSelected}
-            className={`result-item ${isSelected ? "is-selected" : ""}`}
-            onMouseEnter={() => onSelect(idx)}
-            onClick={() => onExecute(res.item.id)}
-          >
-            <div className="item-icon">{renderIcon(res.item.icon)}</div>
-            <div className="item-content">
-              <div className="item-title">
+      <div className="result-grid">
+        {results.map((res, idx) => {
+          const isSelected = idx === selectedIndex;
+          return (
+            <button
+              key={res.item.id}
+              ref={(el) => {
+                itemRefs.current[idx] = el;
+              }}
+              type="button"
+              role="option"
+              aria-selected={isSelected}
+              title={res.item.subtitle ? `${res.item.title} · ${res.item.subtitle}` : res.item.title}
+              className={`result-tile ${isSelected ? "is-selected" : ""}`}
+              onMouseEnter={() => onSelect(idx)}
+              onClick={() => onExecute(res.item.id)}
+            >
+              <span className="tile-badge">
+                {CATEGORY_LABEL[res.item.category]}
+              </span>
+              <div className="tile-icon">{renderIcon(res.item.icon)}</div>
+              <div className="tile-title">
                 {renderHighlightedTitle(res.item.title, res.matchedIndices)}
               </div>
-              <div className="item-subtitle">{res.item.subtitle}</div>
-            </div>
-            <span className="pill-badge">
-              {CATEGORY_LABEL[res.item.category]}
-            </span>
-          </div>
-        );
-      })}
+            </button>
+          );
+        })}
+      </div>
     </main>
   );
 };

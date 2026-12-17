@@ -1,21 +1,28 @@
 import React from "react";
-import { Search, Settings } from "lucide-react";
+import { Search, Settings, Store } from "lucide-react";
 
 interface SearchBarProps {
   query: string;
+  compact?: boolean;
   inputRef: React.RefObject<HTMLInputElement>;
   onChange: (value: string) => void;
+  onOpenStore: () => void;
   onOpenSettings: () => void;
 }
 
 export const SearchBar: React.FC<SearchBarProps> = ({
   query,
+  compact = false,
   inputRef,
   onChange,
+  onOpenStore,
   onOpenSettings,
 }) => {
   return (
-    <header className="search-bar-wrap" data-tauri-drag-region>
+    <header
+      className={`search-bar-wrap ${compact ? "is-compact" : ""}`}
+      data-tauri-drag-region
+    >
       <div className="search-bar">
         <Search size={20} strokeWidth={2.2} className="search-icon" />
         <input
@@ -29,8 +36,15 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           spellCheck={false}
           autoComplete="off"
         />
-        <span className="kbd-hint">Alt + Space</span>
+        {!query && <span className="kbd-hint">Alt + Space</span>}
       </div>
+      <button
+        className="icon-btn round"
+        onClick={onOpenStore}
+        title="插件商店"
+      >
+        <Store size={18} />
+      </button>
       <button
         className="icon-btn round"
         onClick={onOpenSettings}
