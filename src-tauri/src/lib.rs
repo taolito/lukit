@@ -192,7 +192,7 @@ pub fn run() {
                     .lock()
                     .map(|c| c.window.hide_on_blur)
                     .unwrap_or(true);
-                if hide_on_blur && !window::is_main_window_pinned() {
+                if hide_on_blur && !window::is_main_window_pinned() && !window::is_within_show_grace_period() {
                     if let Some(main_win) = win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL) {
                         window::hide_window_and_schedule_trim(win.app_handle(), &main_win);
                     } else {
@@ -328,6 +328,7 @@ pub fn run() {
                     if silent_autostart {
                         memory::on_main_window_hidden(app.handle());
                     } else {
+                        window::mark_window_shown();
                         window::position_on_cursor_monitor(&main_win);
                         let _ = main_win.show();
                         let _ = main_win.set_focus();

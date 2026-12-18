@@ -127,6 +127,8 @@ export function App() {
   const isComposingRef = useRef<boolean>(false);
   const searchTimerRef = useRef<number | null>(null);
   const searchSeqRef = useRef<number>(0);
+  const blurHideTimerRef = useRef<number | null>(null);
+  const lastShownAtRef = useRef<number>(Date.now());
 
   queryRef.current = query;
   clipboardAttachmentRef.current = clipboardAttachment;
@@ -299,16 +301,36 @@ export function App() {
   useEffect(() => {
     const onWindowBlur = () => {
       if (!config.window.hideOnBlur) return;
-      // 点击沙箱插件 iframe 内部时也会触发宿主 window blur，需排除
-      window.setTimeout(() => {
+      if (Date.now() - lastShownAtRef.current < 350) return;
+      if (blurHideTimerRef.current !== null) {
+        window.clearTimeout(blurHideTimerRef.current);
+      }
+      // 延迟 40ms 二次确认，排除点击插件 iframe 或连续呼出切窗时的瞬时假失焦
+      blurHideTimerRef.current = window.setTimeout(() => {
+        blurHideTimerRef.current = null;
+        if (Date.now() - lastShownAtRef.current < 350) return;
         if (document.activeElement?.tagName === "IFRAME") return;
         if (!document.hasFocus()) {
           invoke("hide_window", { fromBlur: true }).catch(() => {});
         }
-      }, 0);
+      }, 40);
+    };
+    const onWindowFocus = () => {
+      if (blurHideTimerRef.current !== null) {
+        window.clearTimeout(blurHideTimerRef.current);
+        blurHideTimerRef.current = null;
+      }
     };
     window.addEventListener("blur", onWindowBlur);
-    return () => window.removeEventListener("blur", onWindowBlur);
+    window.addEventListener("focus", onWindowFocus);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("focus", onWindowFocus);
+      if (blurHideTimerRef.current !== null) {
+        window.clearTimeout(blurHideTimerRef.current);
+        blurHideTimerRef.current = null;
+      }
+    };
   }, [config.window.hideOnBlur]);
 
   const handleUpdateConfig = useCallback(
@@ -380,6 +402,11 @@ export function App() {
     let unlistenAutoSync: (() => void) | undefined;
 
     listen<number>("lukit://window-shown", (event) => {
+      lastShownAtRef.current = Date.now();
+      if (blurHideTimerRef.current !== null) {
+        window.clearTimeout(blurHideTimerRef.current);
+        blurHideTimerRef.current = null;
+      }
       const elapsedMs = typeof event.payload === "number" ? event.payload : Number.MAX_SAFE_INTEGER;
       const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 180;
       const retentionMs = retentionSec * 1000;
@@ -421,6 +448,11 @@ export function App() {
     });
 
     listen<string>("lukit://open-view", (event) => {
+      lastShownAtRef.current = Date.now();
+      if (blurHideTimerRef.current !== null) {
+        window.clearTimeout(blurHideTimerRef.current);
+        blurHideTimerRef.current = null;
+      }
       if (event.payload === "settings") {
         setMode("settings");
         setActivePlugin(null);
@@ -446,6 +478,11 @@ export function App() {
     }>(
       "lukit://open-plugin",
       (event) => {
+        lastShownAtRef.current = Date.now();
+        if (blurHideTimerRef.current !== null) {
+          window.clearTimeout(blurHideTimerRef.current);
+          blurHideTimerRef.current = null;
+        }
         if (!event.payload?.pluginId) return;
         const { pluginId, featureCode, route, params } = event.payload;
         const feature = featureCode || "default";

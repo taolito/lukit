@@ -28,7 +28,26 @@ pub const MAX_WINDOWS_PER_PLUGIN: usize = 2;
 const WINDOW_LOGICAL_WIDTH: f64 = 760.0;
 
 static LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 static MAIN_WINDOW_PINNED: AtomicBool = AtomicBool::new(false);
+
+/// 主窗口刚显示后的焦点稳定保护期（毫秒）：屏蔽 Windows 切窗/释放 Alt/托盘点击/WebView2 焦点交接引发的瞬时假失焦
+pub const SHOW_BLUR_GRACE_MS: u64 = 320;
+/// 全局热键/托盘重复触发防抖窗口（毫秒）
+const TOGGLE_DEBOUNCE_MS: u64 = 80;
+
+pub fn mark_window_shown() {
+    LAST_SHOWN_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+pub fn is_within_show_grace_period() -> bool {
+    let last = LAST_SHOWN_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    now_ms().saturating_sub(last) < SHOW_BLUR_GRACE_MS
+}
 /// 独立插件窗口失焦隐藏状态表：label -> (hide_on_blur, reusable)
 static PLUGIN_WINDOW_BLUR_STATE: OnceLock<Mutex<HashMap<String, (bool, bool)>>> = OnceLock::new();
 
@@ -1112,8 +1131,12 @@ pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
         .ok_or(LukitError::WindowNotFound)?;
 
     let elapsed_ms = elapsed_since_hidden_ms();
+    mark_window_shown();
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
     window.show()?;
     window.set_focus()?;
     let _ = window.emit(EVENT_WINDOW_SHOWN, elapsed_ms);
@@ -1125,8 +1148,12 @@ pub fn show_launcher_view(app: &AppHandle, view: &str) -> LukitResult<()> {
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
+    mark_window_shown();
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
     window.show()?;
     window.set_focus()?;
     let _ = window.emit(EVENT_OPEN_VIEW, view);
@@ -1145,8 +1172,12 @@ pub fn emit_open_plugin_with_route(
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
+    mark_window_shown();
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
     window.show()?;
     window.set_focus()?;
     let _ = window.emit(
@@ -1167,6 +1198,13 @@ pub fn emit_open_plugin(app: &AppHandle, plugin_id: &str, feature_code: &str) ->
 }
 
 pub fn toggle_launcher(app: &AppHandle) -> LukitResult<()> {
+    let now = now_ms();
+    let prev = LAST_TOGGLE_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < TOGGLE_DEBOUNCE_MS {
+        return Ok(());
+    }
+    LAST_TOGGLE_MS.store(now, Ordering::Relaxed);
+
     let window = app
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
@@ -1283,6 +1321,12 @@ mod tests {
         assert_eq!(merged.height, Some(320.0));
         assert_eq!(merged.height_percent, None);
         assert_eq!(merged.hide_on_blur, Some(true));
+    }
+
+    #[test]
+    fn test_show_grace_period_blocks_immediate_transient_blur() {
+        mark_window_shown();
+        assert!(is_within_show_grace_period());
     }
 
     #[test]
