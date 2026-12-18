@@ -16,7 +16,7 @@
         "label": "main",
         "title": "Lukit",
         "width": 760,
-        "height": 214,
+        "height": 187,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -25,7 +25,7 @@
         "center": false,
         "visible": false,
         "shadow": false,
-        "additionalBrowserArgs": "--disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --renderer-process-limit=2"
+        "additionalBrowserArgs": "--disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --renderer-process-limit=2 --in-process-gpu --disk-cache-size=1048576 --media-cache-size=1048576 --js-flags=--max-old-space-size=48"
       }
     ],
     "security": {
