@@ -112,7 +112,7 @@ export const DEFAULT_CONFIG: LukitConfig = {
     frecency: true,
     appsFirst: true,
     regexMatch: true,
-    clipboardAutoFillSeconds: 180,
+    clipboardAutoFillSeconds: 10,
   },
   colorScheme: "fluent",
   window: {
