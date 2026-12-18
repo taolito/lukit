@@ -1103,14 +1103,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               description="唤起 Lukit 时仅自动填入该时间段内最新复制的文本，超时自动忽略"
               action={
                 <SegmentedControl<number>
-                  value={config.search.clipboardAutoFillSeconds ?? 180}
+                  value={config.search.clipboardAutoFillSeconds ?? 10}
                   onChange={handleClipboardAutoFillChange}
                   options={[
                     { value: 0, label: "关闭" },
+                    { value: 5, label: "5 秒" },
+                    { value: 10, label: "10 秒" },
+                    { value: 30, label: "30 秒" },
                     { value: 60, label: "1 分钟" },
-                    { value: 180, label: "3 分钟" },
-                    { value: 300, label: "5 分钟" },
-                    { value: 600, label: "10 分钟" },
                   ]}
                 />
               }

@@ -37,7 +37,7 @@ fn default_view_retention_seconds() -> u64 {
 }
 
 fn default_clipboard_auto_fill_seconds() -> u64 {
-    180
+    10
 }
 
 fn default_sync_protocol() -> String {

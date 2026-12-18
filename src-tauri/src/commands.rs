@@ -246,7 +246,7 @@ pub async fn consume_new_clipboard_text(
         .config
         .lock()
         .map(|cfg| cfg.search.clipboard_auto_fill_seconds)
-        .unwrap_or(180);
+        .unwrap_or(10);
     let history = state.clipboard_history.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         history.consume_new_clipboard_text(max_age_secs)
