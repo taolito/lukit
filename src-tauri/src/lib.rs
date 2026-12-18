@@ -241,6 +241,9 @@ pub fn run() {
                         memory::on_main_window_hidden(win.app_handle());
                     }
                 }
+                WindowEvent::Focused(true) => {
+                    window::mark_main_had_foreground();
+                }
                 WindowEvent::Focused(false) => {
                     let hide_on_blur = win
                         .app_handle()
@@ -396,14 +399,14 @@ pub fn run() {
                         memory::on_main_window_hidden(app.handle());
                     } else {
                         window::mark_window_shown();
+                        let startup_gen = window::current_main_show_gen();
                         window::position_on_cursor_monitor(&main_win);
                         window::force_activate_window(&main_win);
-                        // 安装完成后由 NSIS 拉起时前台焦点可能仍停留在安装器上，延迟补发一次 set_focus 确保失焦自动隐藏生效
-                        let win_for_focus = main_win.clone();
-                        tauri::async_runtime::spawn(async move {
-                            std::thread::sleep(std::time::Duration::from_millis(180));
-                            let _ = win_for_focus.set_focus();
-                        });
+                        window::spawn_main_foreground_watchdog(
+                            app.handle(),
+                            &main_win,
+                            startup_gen,
+                        );
                     }
                 }
 

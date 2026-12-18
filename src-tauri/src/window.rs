@@ -30,44 +30,92 @@ const WINDOW_LOGICAL_WIDTH: f64 = 760.0;
 static LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
 static MAIN_SHOW_GEN: AtomicU64 = AtomicU64::new(0);
+static MAIN_VISIBLE: AtomicBool = AtomicBool::new(false);
+static MAIN_HAD_FOREGROUND: AtomicBool = AtomicBool::new(false);
 static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 static MAIN_WINDOW_PINNED: AtomicBool = AtomicBool::new(false);
 
-/// 主窗口刚显示后的焦点稳定保护期（毫秒）：覆盖 WebView2 唤醒、插件 iframe 焦点交接及热键释放时的瞬时假失焦
-pub const SHOW_BLUR_GRACE_MS: u64 = 500;
-/// 失焦后二次确认延迟（毫秒）：过滤主窗 HWND 与 WebView2/iframe 子窗口之间的瞬时焦点切换
-const BLUR_CONFIRM_DELAY_MS: u64 = 70;
+/// 主窗口仅在尚未拿到首次前台焦点时的短暂激活宽限（毫秒）；一旦拿过前台焦点即不再盲目吞掉失焦事件
+pub const SHOW_BLUR_GRACE_MS: u64 = 160;
+/// 失焦后二次确认延迟（毫秒）：过滤主窗 HWND 与 WebView2/iframe 子窗口之间的瞬时焦点交接，同时保证外部点击毫秒级响应
+const BLUR_CONFIRM_DELAY_MS: u64 = 60;
+/// 主窗口可见期前台不变式轮询间隔（毫秒）：隐藏时零线程零开销，可见时兜底任何丢失的 WM_ACTIVATE(WA_INACTIVE)
+const FOREGROUND_WATCHDOG_INTERVAL_MS: u64 = 100;
 /// 全局热键/托盘重复触发防抖窗口（毫秒）
 const TOGGLE_DEBOUNCE_MS: u64 = 100;
 
+/// 纯状态决策：根据当前显示阶段决定“未处于前台”时应采取的动作（可单测）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnfocusedAction {
+    /// 保持打开（已固定或关闭了失焦自动隐藏）
+    KeepOpen,
+    /// 尚未获得首次前台焦点且在激活宽限内（且无外部鼠标点击），允许补发一次置前激活
+    RetryActivate,
+    /// 确认焦点已离开主窗，立即隐藏（杜绝任何“可见但失焦卡死”状态）
+    Hide,
+}
+
+pub fn decide_unfocused_action(
+    hide_on_blur: bool,
+    pinned: bool,
+    had_foreground: bool,
+    elapsed_since_show_ms: u64,
+    retried_activate: bool,
+    mouse_down: bool,
+) -> UnfocusedAction {
+    if !hide_on_blur || pinned {
+        return UnfocusedAction::KeepOpen;
+    }
+    if !had_foreground && !retried_activate && !mouse_down && elapsed_since_show_ms < SHOW_BLUR_GRACE_MS {
+        return UnfocusedAction::RetryActivate;
+    }
+    UnfocusedAction::Hide
+}
+
 pub fn mark_window_shown() {
     MAIN_SHOW_GEN.fetch_add(1, Ordering::AcqRel);
+    MAIN_VISIBLE.store(true, Ordering::Release);
+    MAIN_HAD_FOREGROUND.store(false, Ordering::Release);
     LAST_SHOWN_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+pub fn mark_main_had_foreground() {
+    MAIN_HAD_FOREGROUND.store(true, Ordering::Release);
+}
+
+pub fn main_had_foreground() -> bool {
+    MAIN_HAD_FOREGROUND.load(Ordering::Acquire)
 }
 
 pub fn current_main_show_gen() -> u64 {
     MAIN_SHOW_GEN.load(Ordering::Acquire)
 }
 
-pub fn is_within_show_grace_period() -> bool {
+pub fn elapsed_since_shown_ms() -> u64 {
     let last = LAST_SHOWN_MS.load(Ordering::Relaxed);
     if last == 0 {
-        return false;
+        return u64::MAX;
     }
-    now_ms().saturating_sub(last) < SHOW_BLUR_GRACE_MS
+    now_ms().saturating_sub(last)
 }
 
-/// 判断目标窗口（或其 WebView2 / 跨源 iframe 子窗口与所属弹窗）当前是否仍处于系统前台
+/// 仅在“尚未获得首次前台焦点”且处于极短激活宽限内返回 true；一旦曾获得前台焦点，外部点击立刻生效
+pub fn is_within_show_grace_period() -> bool {
+    if main_had_foreground() {
+        return false;
+    }
+    elapsed_since_shown_ms() < SHOW_BLUR_GRACE_MS
+}
+
 #[cfg(target_os = "windows")]
-pub fn is_window_foreground_or_owned(window: &WebviewWindow) -> bool {
+fn is_hwnd_foreground_or_owned(hwnd_raw: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetForegroundWindow, IsChild, GA_ROOTOWNER,
     };
-
-    let Ok(raw_hwnd) = window.hwnd() else {
-        return window.is_focused().unwrap_or(false);
-    };
-    let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_null() {
@@ -80,14 +128,46 @@ pub fn is_window_foreground_or_owned(window: &WebviewWindow) -> bool {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn is_any_mouse_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    };
+    unsafe {
+        ((GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0)
+            || ((GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0)
+            || ((GetAsyncKeyState(VK_MBUTTON as i32) as u16 & 0x8000) != 0)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_any_mouse_button_down() -> bool {
+    false
+}
+
+/// 判断目标窗口（或其 WebView2 / 跨源 iframe 子窗口与所属弹窗）当前是否仍处于系统前台
+#[cfg(target_os = "windows")]
+pub fn is_window_foreground_or_owned(window: &WebviewWindow) -> bool {
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return window.is_focused().unwrap_or(false);
+    };
+    is_hwnd_foreground_or_owned(raw_hwnd.0 as isize)
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn is_window_foreground_or_owned(window: &WebviewWindow) -> bool {
     window.is_focused().unwrap_or(false)
 }
 
-/// 主窗口收到原生失焦事件后做短延迟二次校验：仅当系统前台确实已切出主窗及其子窗口时才隐藏
+fn read_hide_on_blur(app: &AppHandle) -> bool {
+    app.try_state::<crate::commands::AppState>()
+        .and_then(|s| s.config.lock().ok().map(|c| c.window.hide_on_blur))
+        .unwrap_or(true)
+}
+
+/// 主窗口收到原生失焦事件后做短延迟二次校验：不盲目吞掉事件，仅过滤仍属于主窗/WebView2 子窗口的内部焦点交接
 pub fn schedule_main_blur_hide(app: &AppHandle) {
-    if is_main_window_pinned() || is_within_show_grace_period() {
+    if is_main_window_pinned() {
         return;
     }
     let expected_gen = current_main_show_gen();
@@ -95,16 +175,19 @@ pub fn schedule_main_blur_hide(app: &AppHandle) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(BLUR_CONFIRM_DELAY_MS));
         if current_main_show_gen() != expected_gen
+            || !MAIN_VISIBLE.load(Ordering::Acquire)
             || is_main_window_pinned()
-            || is_within_show_grace_period()
         {
+            return;
+        }
+        if !read_hide_on_blur(&app_handle) {
             return;
         }
         let app_for_main = app_handle.clone();
         let _ = app_handle.run_on_main_thread(move || {
             if current_main_show_gen() != expected_gen
+                || !MAIN_VISIBLE.load(Ordering::Acquire)
                 || is_main_window_pinned()
-                || is_within_show_grace_period()
             {
                 return;
             }
@@ -115,10 +198,122 @@ pub fn schedule_main_blur_hide(app: &AppHandle) {
                 return;
             }
             if is_window_foreground_or_owned(&main_win) {
+                mark_main_had_foreground();
                 return;
             }
-            hide_window_and_schedule_trim(&app_for_main, &main_win);
+            // 仅当尚未拿到过前台焦点且处于极短激活宽限内且无鼠标按下时，交由看门狗补激活；否则立即隐藏
+            if matches!(
+                decide_unfocused_action(
+                    true,
+                    false,
+                    main_had_foreground(),
+                    elapsed_since_shown_ms(),
+                    false,
+                    is_any_mouse_button_down(),
+                ),
+                UnfocusedAction::Hide
+            ) {
+                hide_window_and_schedule_trim(&app_for_main, &main_win);
+            }
         });
+    });
+}
+
+/// 主窗口可见期的前台不变式守护线程（仅在窗口可见时运行，隐藏即刻退出、零后台开销）：
+/// 确保“可见 + 开启失焦隐藏 + 未固定”时，窗口要么真正持有系统前台焦点（光标在搜索框），要么在失焦后可靠关闭。
+pub fn spawn_main_foreground_watchdog(app: &AppHandle, window: &WebviewWindow, expected_gen: u64) {
+    #[cfg(target_os = "windows")]
+    let hwnd_raw: isize = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(target_os = "windows"))]
+    let _ = window;
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let mut retried_activate = false;
+        let mut unfocused_ticks: u8 = 0;
+
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(
+                FOREGROUND_WATCHDOG_INTERVAL_MS,
+            ));
+            if current_main_show_gen() != expected_gen || !MAIN_VISIBLE.load(Ordering::Acquire) {
+                break;
+            }
+
+            #[cfg(target_os = "windows")]
+            let fg_owned = is_hwnd_foreground_or_owned(hwnd_raw);
+            #[cfg(not(target_os = "windows"))]
+            let fg_owned = app_handle
+                .get_webview_window(MAIN_WINDOW_LABEL)
+                .map(|w| w.is_focused().unwrap_or(false))
+                .unwrap_or(false);
+
+            if fg_owned {
+                mark_main_had_foreground();
+                unfocused_ticks = 0;
+                continue;
+            }
+
+            let hide_on_blur = read_hide_on_blur(&app_handle);
+            let pinned = is_main_window_pinned();
+            let action = decide_unfocused_action(
+                hide_on_blur,
+                pinned,
+                main_had_foreground(),
+                elapsed_since_shown_ms(),
+                retried_activate,
+                is_any_mouse_button_down(),
+            );
+
+            match action {
+                UnfocusedAction::KeepOpen => {
+                    unfocused_ticks = 0;
+                }
+                UnfocusedAction::RetryActivate => {
+                    retried_activate = true;
+                    let app_for_main = app_handle.clone();
+                    let _ = app_handle.run_on_main_thread(move || {
+                        if current_main_show_gen() != expected_gen
+                            || !MAIN_VISIBLE.load(Ordering::Acquire)
+                        {
+                            return;
+                        }
+                        if let Some(main_win) = app_for_main.get_webview_window(MAIN_WINDOW_LABEL) {
+                            if main_win.is_visible().unwrap_or(false)
+                                && !is_window_foreground_or_owned(&main_win)
+                            {
+                                force_activate_window(&main_win);
+                            }
+                        }
+                    });
+                }
+                UnfocusedAction::Hide => {
+                    unfocused_ticks = unfocused_ticks.saturating_add(1);
+                    if unfocused_ticks >= 1 {
+                        let app_for_main = app_handle.clone();
+                        let _ = app_handle.run_on_main_thread(move || {
+                            if current_main_show_gen() != expected_gen
+                                || !MAIN_VISIBLE.load(Ordering::Acquire)
+                                || is_main_window_pinned()
+                                || !read_hide_on_blur(&app_for_main)
+                            {
+                                return;
+                            }
+                            if let Some(main_win) =
+                                app_for_main.get_webview_window(MAIN_WINDOW_LABEL)
+                            {
+                                if main_win.is_visible().unwrap_or(false)
+                                    && !is_window_foreground_or_owned(&main_win)
+                                {
+                                    hide_window_and_schedule_trim(&app_for_main, &main_win);
+                                }
+                            }
+                        });
+                        break;
+                    }
+                }
+            }
+        }
     });
 }
 /// 独立插件窗口首次冷创建后的焦点稳定保护期（毫秒）：覆盖 WebView2 子窗口初始化与热键释放时的瞬时假失焦
@@ -268,6 +463,9 @@ pub fn force_activate_window(window: &WebviewWindow) {
 
     let _ = window.set_focus();
     crate::memory::focus_webview_controller(window);
+    if window.label() == MAIN_WINDOW_LABEL && is_window_foreground_or_owned(window) {
+        mark_main_had_foreground();
+    }
 }
 
 pub fn is_main_window_pinned() -> bool {
@@ -547,6 +745,8 @@ fn now_ms() -> u64 {
 }
 
 pub fn mark_window_hidden() {
+    MAIN_VISIBLE.store(false, Ordering::Release);
+    MAIN_HAD_FOREGROUND.store(false, Ordering::Release);
     LAST_HIDDEN_MS.store(now_ms(), Ordering::Relaxed);
 }
 
@@ -1384,29 +1584,6 @@ pub fn hide_window_and_schedule_trim(app: &AppHandle, window: &WebviewWindow) {
     crate::memory::on_main_window_hidden(app);
 }
 
-/// 显示后 90ms 复检：若主窗可见但仍未获得系统前台焦点（如热键松手或 WebView2 唤醒抖动），补发一次可靠置前
-fn schedule_main_focus_verify(app: &AppHandle, expected_gen: u64) {
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(90));
-        if current_main_show_gen() != expected_gen {
-            return;
-        }
-        let app_for_main = app_handle.clone();
-        let _ = app_handle.run_on_main_thread(move || {
-            if current_main_show_gen() != expected_gen {
-                return;
-            }
-            let Some(main_win) = app_for_main.get_webview_window(MAIN_WINDOW_LABEL) else {
-                return;
-            };
-            if main_win.is_visible().unwrap_or(false) && !is_window_foreground_or_owned(&main_win) {
-                force_activate_window(&main_win);
-            }
-        });
-    });
-}
-
 pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
     let window = app
         .get_webview_window(MAIN_WINDOW_LABEL)
@@ -1418,7 +1595,7 @@ pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     force_activate_window(&window);
-    schedule_main_focus_verify(app, expected_gen);
+    spawn_main_foreground_watchdog(app, &window, expected_gen);
     let _ = window.emit(EVENT_WINDOW_SHOWN, elapsed_ms);
     Ok(())
 }
@@ -1429,9 +1606,11 @@ pub fn show_launcher_view(app: &AppHandle, view: &str) -> LukitResult<()> {
         .ok_or(LukitError::WindowNotFound)?;
 
     mark_window_shown();
+    let expected_gen = current_main_show_gen();
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     force_activate_window(&window);
+    spawn_main_foreground_watchdog(app, &window, expected_gen);
     let _ = window.emit(EVENT_OPEN_VIEW, view);
     Ok(())
 }
@@ -1449,9 +1628,11 @@ pub fn emit_open_plugin_with_route(
         .ok_or(LukitError::WindowNotFound)?;
 
     mark_window_shown();
+    let expected_gen = current_main_show_gen();
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     force_activate_window(&window);
+    spawn_main_foreground_watchdog(app, &window, expected_gen);
     let _ = window.emit(
         EVENT_OPEN_PLUGIN,
         json!({
@@ -1604,6 +1785,44 @@ mod tests {
     fn test_show_grace_period_blocks_immediate_transient_blur() {
         mark_window_shown();
         assert!(is_within_show_grace_period());
+        // 一旦拿到过前台焦点，立即结束激活宽限，确保“打开瞬间点击外部”能立刻隐藏
+        mark_main_had_foreground();
+        assert!(!is_within_show_grace_period());
+
+        // 决策状态机覆盖全部边界场景：
+        // 1. 刚打开已拿到前台焦点，50ms 时用户点击外部 -> 立即隐藏（不吞事件）
+        assert_eq!(
+            decide_unfocused_action(true, false, true, 50, false, false),
+            UnfocusedAction::Hide
+        );
+        // 2. 刚打开尚未拿到前台焦点、未重试、未点鼠标、在 160ms 内 -> 允许补发一次置前激活
+        assert_eq!(
+            decide_unfocused_action(true, false, false, 80, false, false),
+            UnfocusedAction::RetryActivate
+        );
+        // 3. 刚打开但用户正在外部点击鼠标 -> 不抢回焦点，直接隐藏
+        assert_eq!(
+            decide_unfocused_action(true, false, false, 80, false, true),
+            UnfocusedAction::Hide
+        );
+        // 4. 已重试仍未拿到前台焦点或超过宽限 -> 隐藏（杜绝卡死可见无光标状态）
+        assert_eq!(
+            decide_unfocused_action(true, false, false, 120, true, false),
+            UnfocusedAction::Hide
+        );
+        assert_eq!(
+            decide_unfocused_action(true, false, false, 200, false, false),
+            UnfocusedAction::Hide
+        );
+        // 5. 窗口固定或关闭失焦隐藏 -> 保持打开
+        assert_eq!(
+            decide_unfocused_action(true, true, true, 50, false, false),
+            UnfocusedAction::KeepOpen
+        );
+        assert_eq!(
+            decide_unfocused_action(false, false, true, 50, false, false),
+            UnfocusedAction::KeepOpen
+        );
     }
 
     #[test]
