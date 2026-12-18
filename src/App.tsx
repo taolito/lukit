@@ -415,6 +415,12 @@ export function App() {
       if (modeRef.current !== "search" && retentionMs > 0 && elapsedMs < retentionMs) {
         setMenuOpen(false);
         syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+        window.setTimeout(() => {
+          window.focus();
+          if (modeRef.current !== "plugin") {
+            inputRef.current?.focus();
+          }
+        }, 0);
         return;
       }
 

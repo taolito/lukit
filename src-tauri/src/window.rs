@@ -48,11 +48,114 @@ pub fn is_within_show_grace_period() -> bool {
     }
     now_ms().saturating_sub(last) < SHOW_BLUR_GRACE_MS
 }
+/// 独立插件窗口首次冷创建后的焦点稳定保护期（毫秒）：覆盖 WebView2 子窗口初始化与热键释放时的瞬时假失焦
+pub const PLUGIN_COLD_BLUR_GRACE_MS: u64 = 500;
+/// 独立插件窗口复现显示后的焦点稳定保护期（毫秒）
+pub const PLUGIN_WARM_BLUR_GRACE_MS: u64 = 320;
+/// 独立插件窗口切换快捷键防抖窗口（毫秒）
+const PLUGIN_TOGGLE_DEBOUNCE_MS: u64 = 120;
+
 /// 独立插件窗口失焦隐藏状态表：label -> (hide_on_blur, reusable)
 static PLUGIN_WINDOW_BLUR_STATE: OnceLock<Mutex<HashMap<String, (bool, bool)>>> = OnceLock::new();
+/// 独立插件窗口显示保护期记录：label -> (shown_ms, grace_ms)
+static PLUGIN_WINDOW_SHOWN_STATE: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
+/// 独立插件窗口防抖记录：label -> last_toggle_ms
+static PLUGIN_WINDOW_TOGGLE_STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 
 fn plugin_blur_map() -> &'static Mutex<HashMap<String, (bool, bool)>> {
     PLUGIN_WINDOW_BLUR_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plugin_shown_map() -> &'static Mutex<HashMap<String, (u64, u64)>> {
+    PLUGIN_WINDOW_SHOWN_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plugin_toggle_map() -> &'static Mutex<HashMap<String, u64>> {
+    PLUGIN_WINDOW_TOGGLE_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn mark_plugin_window_shown(label: &str, grace_ms: u64) {
+    if let Ok(mut map) = plugin_shown_map().lock() {
+        map.insert(label.to_string(), (now_ms(), grace_ms));
+    }
+}
+
+pub fn is_plugin_window_within_grace(label: &str) -> bool {
+    let Ok(map) = plugin_shown_map().lock() else {
+        return false;
+    };
+    let Some(&(shown_ms, grace_ms)) = map.get(label) else {
+        return false;
+    };
+    now_ms().saturating_sub(shown_ms) < grace_ms
+}
+
+fn should_debounce_plugin_toggle(label: &str) -> bool {
+    let now = now_ms();
+    let Ok(mut map) = plugin_toggle_map().lock() else {
+        return false;
+    };
+    if let Some(&prev) = map.get(label) {
+        if now.saturating_sub(prev) < PLUGIN_TOGGLE_DEBOUNCE_MS {
+            return true;
+        }
+    }
+    map.insert(label.to_string(), now);
+    false
+}
+
+fn clear_plugin_window_tracking(label: &str) {
+    if let Ok(mut map) = plugin_blur_map().lock() {
+        map.remove(label);
+    }
+    if let Ok(mut map) = plugin_shown_map().lock() {
+        map.remove(label);
+    }
+    if let Ok(mut map) = plugin_toggle_map().lock() {
+        map.remove(label);
+    }
+}
+
+/// 跨平台可靠前台激活窗口：在 Windows 上绕过 Foreground Lock，确保窗口稳定置前并把焦点交给 WebView2
+pub fn force_activate_window(window: &WebviewWindow) {
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
+    let _ = window.show();
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+            ShowWindow, SW_SHOW,
+        };
+
+        if let Ok(raw_hwnd) = window.hwnd() {
+            let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                ShowWindow(hwnd, SW_SHOW);
+                let fg_hwnd = GetForegroundWindow();
+                let fg_tid = if !fg_hwnd.is_null() {
+                    GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+                } else {
+                    0
+                };
+                let cur_tid = GetCurrentThreadId();
+                let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+                if attached {
+                    AttachThreadInput(cur_tid, fg_tid, 0);
+                }
+            }
+        }
+    }
+
+    let _ = window.set_focus();
+    crate::memory::focus_webview_controller(window);
 }
 
 pub fn is_main_window_pinned() -> bool {
@@ -335,7 +438,7 @@ pub fn mark_window_hidden() {
     LAST_HIDDEN_MS.store(now_ms(), Ordering::Relaxed);
 }
 
-fn elapsed_since_hidden_ms() -> u64 {
+pub fn elapsed_since_hidden_ms() -> u64 {
     let last = LAST_HIDDEN_MS.load(Ordering::Relaxed);
     if last == 0 {
         return u64::MAX;
@@ -696,8 +799,11 @@ pub fn open_plugin_window(
     let label = build_plugin_window_label(plugin_id, opts.label_suffix.as_deref());
     let cursor_pos = find_cursor_position_from_app(app);
 
-    // 若同名独立窗口已存在，当窗口处于隐藏态或使用 cursor 锚点时重新定位到当前光标处并聚焦
+    // 若同名独立窗口已存在，按配置隐藏主窗并在隐藏态或 cursor 锚点时重定位后可靠置前聚焦
     if let Some(existing) = app.get_webview_window(&label) {
+        if opts.hide_main_window {
+            let _ = hide_launcher(app);
+        }
         let is_cursor_anchor = opts
             .layout
             .anchor
@@ -727,8 +833,9 @@ pub fn open_plugin_window(
                 let _ = existing.set_position(Position::Physical(PhysicalPosition::new(x, y)));
             }
         }
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        mark_plugin_window_shown(&label, PLUGIN_WARM_BLUR_GRACE_MS);
+        force_activate_window(&existing);
+        let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
         return Ok(snapshot_window_info(&existing, mode));
     }
 
@@ -862,6 +969,9 @@ pub fn open_plugin_window(
         let label_for_event = label.clone();
         win.on_window_event(move |event| match event {
             WindowEvent::Focused(false) => {
+                if is_plugin_window_within_grace(&label_for_event) {
+                    return;
+                }
                 let (should_hide, should_reuse) = plugin_blur_map()
                     .lock()
                     .ok()
@@ -876,16 +986,15 @@ pub fn open_plugin_window(
                 }
             }
             WindowEvent::Destroyed => {
-                if let Ok(mut map) = plugin_blur_map().lock() {
-                    map.remove(&label_for_event);
-                }
+                clear_plugin_window_tracking(&label_for_event);
             }
             _ => {}
         });
     }
 
-    win.show()?;
-    let _ = win.set_focus();
+    mark_plugin_window_shown(&label, PLUGIN_COLD_BLUR_GRACE_MS);
+    force_activate_window(&win);
+    let _ = win.emit(EVENT_WINDOW_SHOWN, 0u64);
 
     Ok(PluginWindowInfo {
         label,
@@ -1006,9 +1115,16 @@ pub fn toggle_plugin_window_for_manifest(
         .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
     let layout = WindowLayoutSpec::from_spec(spec);
 
+    if should_debounce_plugin_toggle(&target_label) {
+        return Ok(false);
+    }
+
     if let Some(existing) = app.get_webview_window(&target_label) {
         let visible = existing.is_visible().unwrap_or(false);
-        if visible {
+        let focused = existing.is_focused().unwrap_or(false);
+        let minimized = existing.is_minimized().unwrap_or(false);
+        // 仅当独立窗口确实可见、未最小化且处于前台聚焦态时才按热键隐藏；若被其他窗口遮挡或失焦，则直接拉起置前
+        if visible && !minimized && focused {
             if reusable {
                 let _ = existing.hide();
             } else {
@@ -1042,8 +1158,8 @@ pub fn toggle_plugin_window_for_manifest(
             let _ = existing.set_size(Size::Physical(PhysicalSize::new(width, height)));
             let _ = existing.set_position(Position::Physical(PhysicalPosition::new(x, y)));
         }
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        mark_plugin_window_shown(&target_label, PLUGIN_WARM_BLUR_GRACE_MS);
+        force_activate_window(&existing);
         let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
         return Ok(true);
     }
@@ -1134,11 +1250,7 @@ pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
     mark_window_shown();
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
-    if window.is_minimized().unwrap_or(false) {
-        let _ = window.unminimize();
-    }
-    window.show()?;
-    window.set_focus()?;
+    force_activate_window(&window);
     let _ = window.emit(EVENT_WINDOW_SHOWN, elapsed_ms);
     Ok(())
 }
@@ -1151,11 +1263,7 @@ pub fn show_launcher_view(app: &AppHandle, view: &str) -> LukitResult<()> {
     mark_window_shown();
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
-    if window.is_minimized().unwrap_or(false) {
-        let _ = window.unminimize();
-    }
-    window.show()?;
-    window.set_focus()?;
+    force_activate_window(&window);
     let _ = window.emit(EVENT_OPEN_VIEW, view);
     Ok(())
 }
@@ -1175,11 +1283,7 @@ pub fn emit_open_plugin_with_route(
     mark_window_shown();
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
-    if window.is_minimized().unwrap_or(false) {
-        let _ = window.unminimize();
-    }
-    window.show()?;
-    window.set_focus()?;
+    force_activate_window(&window);
     let _ = window.emit(
         EVENT_OPEN_PLUGIN,
         json!({
@@ -1209,7 +1313,12 @@ pub fn toggle_launcher(app: &AppHandle) -> LukitResult<()> {
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
-    if window.is_visible()? {
+    let visible = window.is_visible()?;
+    let focused = window.is_focused().unwrap_or(false);
+    let minimized = window.is_minimized().unwrap_or(false);
+
+    // 仅当主窗口确实可见、未最小化且处于前台聚焦状态时才隐藏；若失焦/被遮挡/最小化，则重新拉起置前
+    if visible && !minimized && focused {
         hide_window_and_schedule_trim(app, &window);
     } else {
         show_launcher(app)?;
@@ -1327,6 +1436,19 @@ mod tests {
     fn test_show_grace_period_blocks_immediate_transient_blur() {
         mark_window_shown();
         assert!(is_within_show_grace_period());
+    }
+
+    #[test]
+    fn test_plugin_window_grace_and_debounce_lifecycle() {
+        let label = "plugin-win-clipboard-main";
+        clear_plugin_window_tracking(label);
+        assert!(!is_plugin_window_within_grace(label));
+        mark_plugin_window_shown(label, PLUGIN_COLD_BLUR_GRACE_MS);
+        assert!(is_plugin_window_within_grace(label));
+        assert!(!should_debounce_plugin_toggle(label));
+        assert!(should_debounce_plugin_toggle(label));
+        clear_plugin_window_tracking(label);
+        assert!(!is_plugin_window_within_grace(label));
     }
 
     #[test]

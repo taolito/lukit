@@ -32,49 +32,93 @@ use crate::plugin::protocol::handle_plugin_request;
 use crate::search::engine::{builtin_items, IndexedItem, SearchEngine};
 
 #[cfg(target_os = "windows")]
-fn acquire_single_instance_or_focus_existing() -> Option<isize> {
+const SINGLE_INSTANCE_MUTEX: &str = r"Local\LukitSingleInstanceMutex";
+#[cfg(target_os = "windows")]
+const SINGLE_INSTANCE_ACTIVATE_EVENT: &str = r"Local\LukitActivateEvent";
+
+#[cfg(target_os = "windows")]
+fn encode_wide_null(text: &str) -> Vec<u16> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_SHOW,
-    };
-
-    let mutex_name: Vec<u16> = OsStr::new(r"Local\LukitSingleInstanceMutex")
+    OsStr::new(text)
         .encode_wide()
         .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
-    if handle.is_null() {
-        return Some(0);
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_single_instance_or_focus_existing() -> Option<(isize, isize)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, FindWindowW, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_SHOW,
+    };
+
+    let mutex_name = encode_wide_null(SINGLE_INSTANCE_MUTEX);
+    let mutex_handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if mutex_handle.is_null() {
+        return Some((0, 0));
     }
     let err = unsafe { GetLastError() };
+    let event_name = encode_wide_null(SINGLE_INSTANCE_ACTIVATE_EVENT);
     if err == ERROR_ALREADY_EXISTS {
-        // 已有实例运行：唤起现有主窗并退出重复进程
-        let title_w: Vec<u16> = OsStr::new("Lukit")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let hwnd = unsafe { FindWindowW(std::ptr::null(), title_w.as_ptr()) };
-        if !hwnd.is_null() {
-            unsafe {
-                ShowWindow(hwnd, SW_SHOW);
-                SetForegroundWindow(hwnd);
+        // 已有实例运行：授予前台激活权限并通过命名事件通知主实例走统一的 show_launcher 流程（唤醒 WebView2 + 保护期 + 定位）
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
+            if !ev.is_null() {
+                let _ = SetEvent(ev);
+                CloseHandle(ev);
+            } else {
+                // 兼容旧实例尚未创建事件时的兜底唤起
+                let title_w = encode_wide_null("Lukit");
+                let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
+                if !hwnd.is_null() {
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetForegroundWindow(hwnd);
+                }
             }
+            CloseHandle(mutex_handle);
         }
         return None;
     }
-    Some(handle as isize)
+
+    let activate_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
+    Some((mutex_handle as isize, activate_event as isize))
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_single_instance_activate_listener(app: tauri::AppHandle, event_handle: isize) {
+    if event_handle == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        let handle = event_handle as HANDLE;
+        loop {
+            let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+            if wait != WAIT_OBJECT_0 {
+                break;
+            }
+            let app_for_main = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _ = window::show_launcher(&app_for_main);
+            });
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
-    let _single_instance_guard = match acquire_single_instance_or_focus_existing() {
-        Some(h) => h,
-        None => return,
-    };
+    let (_single_instance_mutex, single_instance_event) =
+        match acquire_single_instance_or_focus_existing() {
+            Some(handles) => handles,
+            None => return,
+        };
     let paths = match LukitPaths::resolve() {
         Ok(p) => p,
         Err(err) => {
@@ -184,15 +228,10 @@ pub fn run() {
             if win.label() != window::MAIN_WINDOW_LABEL {
                 return;
             }
-            if let WindowEvent::Focused(false) = event {
-                let hide_on_blur = win
-                    .app_handle()
-                    .state::<AppState>()
-                    .config
-                    .lock()
-                    .map(|c| c.window.hide_on_blur)
-                    .unwrap_or(true);
-                if hide_on_blur && !window::is_main_window_pinned() && !window::is_within_show_grace_period() {
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    // 启动器主窗口常驻后台，拦截关闭请求改为隐藏，避免 Alt+F4 销毁主窗导致后续快捷键与二次启动失效
+                    api.prevent_close();
                     if let Some(main_win) = win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL) {
                         window::hide_window_and_schedule_trim(win.app_handle(), &main_win);
                     } else {
@@ -201,6 +240,30 @@ pub fn run() {
                         memory::on_main_window_hidden(win.app_handle());
                     }
                 }
+                WindowEvent::Focused(false) => {
+                    let hide_on_blur = win
+                        .app_handle()
+                        .state::<AppState>()
+                        .config
+                        .lock()
+                        .map(|c| c.window.hide_on_blur)
+                        .unwrap_or(true);
+                    if hide_on_blur
+                        && !window::is_main_window_pinned()
+                        && !window::is_within_show_grace_period()
+                    {
+                        if let Some(main_win) =
+                            win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL)
+                        {
+                            window::hide_window_and_schedule_trim(win.app_handle(), &main_win);
+                        } else {
+                            window::mark_window_hidden();
+                            let _ = win.hide();
+                            memory::on_main_window_hidden(win.app_handle());
+                        }
+                    }
+                }
+                _ => {}
             }
         });
 
@@ -321,6 +384,9 @@ pub fn run() {
                     .build(),
             )
             .setup(move |app| {
+                #[cfg(target_os = "windows")]
+                spawn_single_instance_activate_listener(app.handle().clone(), single_instance_event);
+
                 let silent_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
                 if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                     memory::configure_webview_low_memory(&main_win);
@@ -330,8 +396,7 @@ pub fn run() {
                     } else {
                         window::mark_window_shown();
                         window::position_on_cursor_monitor(&main_win);
-                        let _ = main_win.show();
-                        let _ = main_win.set_focus();
+                        window::force_activate_window(&main_win);
                         // 安装完成后由 NSIS 拉起时前台焦点可能仍停留在安装器上，延迟补发一次 set_focus 确保失焦自动隐藏生效
                         let win_for_focus = main_win.clone();
                         tauri::async_runtime::spawn(async move {
@@ -381,7 +446,10 @@ pub fn run() {
                                         ..
                                     } = event
                                     {
-                                        let _ = window::toggle_launcher(tray.app_handle());
+                                        // 点击托盘图标时 MouseDown 会先触发主窗失焦隐藏，若刚在 260ms 内隐藏则本次点击意为关闭，不再立刻弹回
+                                        if window::elapsed_since_hidden_ms() >= 260 {
+                                            let _ = window::toggle_launcher(tray.app_handle());
+                                        }
                                     }
                                 });
 
