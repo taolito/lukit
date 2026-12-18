@@ -46,6 +46,9 @@
 
   --shadow-window: 0 22px 54px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.05) inset;
   --code-bg: rgba(0, 0, 0, 0.28);
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 :root[data-resolved-theme="dark"][data-material="acrylic"] {
@@ -210,76 +213,89 @@ body,
 .clipboard-attachment-pill {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   height: 34px;
   max-width: 280px;
-  padding: 0 5px 0 0;
-  border-radius: var(--r-pill);
-  border: 1px solid var(--accent-border);
-  background: var(--accent-soft);
+  padding: 0 6px 0 12px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.095);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 1px 3px rgba(0, 0, 0, 0.14);
   color: var(--text-primary);
   flex-shrink: 0;
   overflow: hidden;
-  transition: background 0.14s ease, border-color 0.14s ease;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
 }
 
 .clipboard-attachment-pill:hover {
-  background: var(--card-bg-hover);
-  border-color: var(--accent);
+  background: rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 6px rgba(0, 0, 0, 0.16);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-pill {
+  background: rgba(255, 255, 255, 0.90);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 1), 0 2px 6px rgba(15, 23, 42, 0.07);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-pill:hover {
+  background: rgba(255, 255, 255, 0.98);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 1), 0 2px 8px rgba(15, 23, 42, 0.10);
 }
 
 .clipboard-attachment-body {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  flex: 1;
   height: 100%;
   min-width: 0;
-  padding: 0 6px 0 10px;
+  padding: 0;
   border: none;
   background: transparent;
-  color: inherit;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 400;
   cursor: pointer;
 }
 
-.clipboard-attachment-icon {
-  color: var(--accent);
-  flex-shrink: 0;
-}
-
 .clipboard-attachment-text {
-  max-width: 185px;
+  display: block;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-primary);
 }
 
-.clipboard-attachment-meta {
-  font-size: 11px;
-  color: var(--text-secondary);
-  background: var(--control-bg);
-  padding: 1px 5px;
-  border-radius: 999px;
-  flex-shrink: 0;
+.clipboard-attachment-text.is-mono {
+  font-family: var(--font-mono);
 }
 
 .clipboard-attachment-close {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
   cursor: pointer;
   flex-shrink: 0;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
 .clipboard-attachment-close:hover {
-  background: var(--control-bg-hover);
+  background: rgba(255, 255, 255, 0.10);
+  color: var(--text-primary);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-close:hover {
+  background: rgba(15, 23, 42, 0.07);
   color: var(--text-primary);
 }
 
