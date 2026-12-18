@@ -246,6 +246,14 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
     });
   }, [session.routeSeq, session.route, session.routeParams]);
 
+  useEffect(() => {
+    if (!loadedRef.current || !session.attachmentSeq || !session.attachment) return;
+    postToSandbox({
+      type: "lukit:attachment",
+      attachment: session.attachment,
+    });
+  }, [session.attachmentSeq, session.attachment]);
+
   return (
     <div className="plugin-host">
       {secretPrompt && (
@@ -314,6 +322,12 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
               type: "lukit:route",
               route: session.route ?? null,
               params: session.routeParams ?? null,
+            });
+          }
+          if (session.attachment) {
+            postToSandbox({
+              type: "lukit:attachment",
+              attachment: session.attachment,
             });
           }
           if (pluginInput) {

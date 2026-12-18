@@ -6,7 +6,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::pinyin_util::{preprocess_text, PreprocessedText};
+use crate::clipboard_history::ClipboardFileEntry;
 use crate::config::{CustomAppEntry, CustomRegexRule};
+use crate::plugin::manifest::PluginFileMatchRule;
 use crate::scanner::ScannedApp;
 
 pub const CUSTOM_APP_ID_PREFIX: &str = "custom:app:";
@@ -61,6 +63,10 @@ pub struct SearchItem {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub regex_patterns: Vec<String>,
+    #[serde(default)]
+    pub file_rules: Vec<PluginFileMatchRule>,
+    #[serde(default)]
+    pub accept_image: bool,
     pub frecency: u32,
     #[serde(default)]
     pub exec: Option<String>,
@@ -70,6 +76,16 @@ pub struct SearchItem {
     pub working_dir: Option<String>,
 }
 
+/// 搜索框当前附带的非文本附件上下文（供插件文件/图片规则匹配）
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SearchAttachmentContext {
+    Image,
+    Files {
+        files: Vec<ClipboardFileEntry>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResult {
@@ -77,6 +93,87 @@ pub struct SearchResult {
     pub score: u32,
     pub matched_indices: Vec<u32>,
     pub matched_by_regex: bool,
+    pub matched_by_attachment: bool,
+}
+
+/// 校验文件列表是否满足单条插件文件匹配规则
+pub fn matches_single_file_rule(
+    rule: &PluginFileMatchRule,
+    files: &[ClipboardFileEntry],
+) -> bool {
+    let min_len = rule.min_length.unwrap_or(1).max(1);
+    if files.len() < min_len {
+        return false;
+    }
+    if let Some(max_len) = rule.max_length {
+        if files.len() > max_len {
+            return false;
+        }
+    }
+
+    let eff_type = rule
+        .file_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| {
+            if rule.extensions.is_empty() {
+                "any".to_string()
+            } else {
+                "file".to_string()
+            }
+        });
+
+    let norm_exts: Vec<String> = rule
+        .extensions
+        .iter()
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+
+    let compiled_re = match rule.regex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pat) => match Regex::new(pat) {
+            Ok(re) => Some(re),
+            Err(_) => return false,
+        },
+        None => None,
+    };
+
+    files.iter().all(|f| {
+        let type_ok = match eff_type.as_str() {
+            "file" => !f.is_dir,
+            "directory" | "dir" | "folder" => f.is_dir,
+            _ => true,
+        };
+        if !type_ok {
+            return false;
+        }
+        if !norm_exts.is_empty() {
+            let f_ext = f.ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            if f_ext.is_empty() || !norm_exts.iter().any(|e| e == &f_ext) {
+                return false;
+            }
+        }
+        if let Some(ref re) = compiled_re {
+            if !re.is_match(&f.name) && !re.is_match(&f.path) {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+pub fn item_matches_attachment(item: &SearchItem, ctx: &SearchAttachmentContext) -> bool {
+    if item.category != ItemCategory::Plugin {
+        return false;
+    }
+    match ctx {
+        SearchAttachmentContext::Image => item.accept_image,
+        SearchAttachmentContext::Files { files } => {
+            !files.is_empty() && item.file_rules.iter().any(|r| matches_single_file_rule(r, files))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -275,6 +372,8 @@ impl SearchEngine {
                     icon: e.exec.trim().to_string(),
                     aliases,
                     regex_patterns: Vec::new(),
+                    file_rules: Vec::new(),
+                    accept_image: false,
                     frecency: 12,
                     exec: Some(e.exec.trim().to_string()),
                     args: e.args.clone(),
@@ -387,6 +486,8 @@ impl SearchEngine {
                     icon: app.icon_path.unwrap_or_else(|| "app".to_string()),
                     aliases: app.aliases,
                     regex_patterns: Vec::new(),
+                    file_rules: Vec::new(),
+                    accept_image: false,
                     frecency: 10,
                     exec: Some(app.exec),
                     args: app.args,
@@ -414,6 +515,7 @@ impl SearchEngine {
                         score: entry.item.frecency,
                         matched_indices: Vec::new(),
                         matched_by_regex: false,
+                        matched_by_attachment: false,
                     });
                 }
             }
@@ -443,6 +545,7 @@ impl SearchEngine {
                     score: entry.item.frecency,
                     matched_indices: Vec::new(),
                     matched_by_regex: false,
+                    matched_by_attachment: false,
                 });
             }
         }
@@ -453,6 +556,58 @@ impl SearchEngine {
     #[allow(dead_code)]
     pub fn search(&mut self, query: &str, limit: usize) -> Vec<SearchResult> {
         self.search_with_options(query, limit, &SearchOptions::default())
+    }
+
+    /// 支持文件/图片附件上下文的搜索：自动命中声明了对应 fileCmds/imageCmd 的插件，同时允许用户继续输入关键词筛选
+    pub fn search_with_attachment(
+        &mut self,
+        query: &str,
+        limit: usize,
+        opts: &SearchOptions,
+        attachment: Option<&SearchAttachmentContext>,
+    ) -> Vec<SearchResult> {
+        let Some(att_ctx) = attachment else {
+            return self.search_with_options(query, limit, opts);
+        };
+
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            let mut matched: Vec<SearchResult> = self
+                .items
+                .iter()
+                .filter(|idx| item_matches_attachment(&idx.item, att_ctx))
+                .map(|idx| SearchResult {
+                    item: idx.item.clone(),
+                    score: 10_000 + idx.item.frecency,
+                    matched_indices: Vec::new(),
+                    matched_by_regex: false,
+                    matched_by_attachment: true,
+                })
+                .collect();
+            matched.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| a.item.title.cmp(&b.item.title))
+            });
+            matched.truncate(limit);
+            return matched;
+        }
+
+        let mut results = self.search_with_options(trimmed, limit.saturating_mul(2).max(24), opts);
+        for res in &mut results {
+            if item_matches_attachment(&res.item, att_ctx) {
+                res.matched_by_attachment = true;
+                res.score = res.score.saturating_add(5_000);
+            }
+        }
+        results.sort_by(|a, b| {
+            b.matched_by_attachment
+                .cmp(&a.matched_by_attachment)
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.item.title.cmp(&b.item.title))
+        });
+        results.truncate(limit);
+        results
     }
 
     pub fn search_with_options(
@@ -472,6 +627,7 @@ impl SearchEngine {
                     score: idx.item.frecency,
                     matched_indices: Vec::new(),
                     matched_by_regex: false,
+                    matched_by_attachment: false,
                 })
                 .collect();
             results.sort_by(|a, b| {
@@ -560,6 +716,7 @@ impl SearchEngine {
                             score: best_score.saturating_add(frecency_bonus),
                             matched_indices: best_indices,
                             matched_by_regex,
+                            matched_by_attachment: false,
                         },
                     });
                 }
@@ -784,6 +941,7 @@ impl SearchEngine {
                         score: best_score.saturating_add(frecency_bonus),
                         matched_indices: best_indices,
                         matched_by_regex,
+                        matched_by_attachment: false,
                     },
                 });
             }
@@ -927,6 +1085,8 @@ pub fn builtin_items() -> Vec<SearchItem> {
                 "材质".into(),
             ],
             regex_patterns: Vec::new(),
+            file_rules: Vec::new(),
+            accept_image: false,
             frecency: 50,
             exec: None,
             args: Vec::new(),
@@ -940,6 +1100,8 @@ pub fn builtin_items() -> Vec<SearchItem> {
             icon: "store".into(),
             aliases: vec!["store".into(), "plugins".into(), "商店".into(), "扩展".into()],
             regex_patterns: Vec::new(),
+            file_rules: Vec::new(),
+            accept_image: false,
             frecency: 45,
             exec: None,
             args: Vec::new(),
@@ -953,6 +1115,8 @@ pub fn builtin_items() -> Vec<SearchItem> {
             icon: "refresh".into(),
             aliases: vec!["rescan".into(), "refresh".into(), "扫描".into(), "刷新".into()],
             regex_patterns: Vec::new(),
+            file_rules: Vec::new(),
+            accept_image: false,
             frecency: 35,
             exec: None,
             args: Vec::new(),
@@ -1022,6 +1186,8 @@ mod tests {
             category: ItemCategory::Plugin,
             icon: "braces".into(),
             aliases: vec!["json".into()],
+            file_rules: Vec::new(),
+            accept_image: false,
             regex_patterns: vec![
                 r"^\s*\{[\s\S]*\}\s*$".into(),
                 r"^\s*\[[\s\S]*\]\s*$".into(),
@@ -1038,6 +1204,8 @@ mod tests {
             category: ItemCategory::Plugin,
             icon: "calculator".into(),
             aliases: vec!["calc".into()],
+            file_rules: Vec::new(),
+            accept_image: false,
             regex_patterns: vec![
                 r"^\s*[\d(][\d\s.+\-*/%^()]*[+\-*/%^][\d\s.+\-*/%^()]*\d\)?\s*$".into(),
             ],
@@ -1153,6 +1321,8 @@ mod tests {
                 icon: "app".into(),
                 aliases: vec!["json".into()],
                 regex_patterns: Vec::new(),
+                file_rules: Vec::new(),
+                accept_image: false,
                 frecency: 100,
                 exec: Some("json.exe".into()),
                 args: Vec::new(),
@@ -1166,6 +1336,8 @@ mod tests {
                 icon: "plugin".into(),
                 aliases: vec!["json".into()],
                 regex_patterns: Vec::new(),
+                file_rules: Vec::new(),
+                accept_image: false,
                 frecency: 10,
                 exec: None,
                 args: Vec::new(),
@@ -1240,6 +1412,8 @@ mod tests {
             category: ItemCategory::App,
             icon: "app".into(),
             aliases: vec!["code".into()],
+            file_rules: Vec::new(),
+            accept_image: false,
             regex_patterns: vec![],
             frecency: 10,
             exec: Some("code.exe".into()),
@@ -1253,6 +1427,8 @@ mod tests {
             category: ItemCategory::Plugin,
             icon: "plugin".into(),
             aliases: vec!["jira".into()],
+            file_rules: Vec::new(),
+            accept_image: false,
             regex_patterns: vec![],
             frecency: 10,
             exec: None,
@@ -1287,5 +1463,105 @@ mod tests {
 
         let plugin_hits = engine.search("PROJ-1234", 5);
         assert_eq!(plugin_hits.first().map(|r| (r.item.id.as_str(), r.matched_by_regex)), Some(("plugin:jira-helper:open", true)));
+    }
+
+    #[test]
+    fn test_plugin_file_and_image_attachment_matching() {
+        let mut engine = SearchEngine::new(Vec::new());
+        engine.items.push(IndexedItem::from_item(SearchItem {
+            id: "plugin:img-compress:run".to_string(),
+            title: "图片压缩".to_string(),
+            subtitle: "压缩 PNG/JPG/WebP".to_string(),
+            category: ItemCategory::Plugin,
+            icon: "braces".to_string(),
+            aliases: vec!["compress".to_string()],
+            regex_patterns: Vec::new(),
+            file_rules: vec![PluginFileMatchRule {
+                file_type: Some("file".to_string()),
+                extensions: vec!["png".to_string(), ".JPG".to_string(), "webp".to_string()],
+                regex: None,
+                min_length: Some(1),
+                max_length: None,
+            }],
+            accept_image: true,
+            frecency: 50,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
+        }));
+        engine.items.push(IndexedItem::from_item(SearchItem {
+            id: "plugin:pdf-merge:run".to_string(),
+            title: "PDF 合并".to_string(),
+            subtitle: "合并多个 PDF".to_string(),
+            category: ItemCategory::Plugin,
+            icon: "braces".to_string(),
+            aliases: vec!["pdf".to_string()],
+            regex_patterns: Vec::new(),
+            file_rules: vec![PluginFileMatchRule {
+                file_type: Some("file".to_string()),
+                extensions: vec!["pdf".to_string()],
+                regex: None,
+                min_length: Some(2),
+                max_length: Some(10),
+            }],
+            accept_image: false,
+            frecency: 40,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
+        }));
+
+        let opts = SearchOptions::default();
+
+        let img_res = engine.search_with_attachment("", 10, &opts, Some(&SearchAttachmentContext::Image));
+        assert_eq!(img_res.len(), 1);
+        assert_eq!(img_res[0].item.id, "plugin:img-compress:run");
+        assert!(img_res[0].matched_by_attachment);
+
+        let png_files = SearchAttachmentContext::Files {
+            files: vec![ClipboardFileEntry {
+                path: "C:\\pic\\a.PNG".to_string(),
+                name: "a.PNG".to_string(),
+                ext: "png".to_string(),
+                is_dir: false,
+                size: Some(1024),
+            }],
+        };
+        let png_res = engine.search_with_attachment("", 10, &opts, Some(&png_files));
+        assert_eq!(png_res.len(), 1);
+        assert_eq!(png_res[0].item.id, "plugin:img-compress:run");
+
+        let one_pdf = SearchAttachmentContext::Files {
+            files: vec![ClipboardFileEntry {
+                path: "C:\\a.pdf".to_string(),
+                name: "a.pdf".to_string(),
+                ext: "pdf".to_string(),
+                is_dir: false,
+                size: Some(100),
+            }],
+        };
+        assert!(engine.search_with_attachment("", 10, &opts, Some(&one_pdf)).is_empty());
+
+        let two_pdfs = SearchAttachmentContext::Files {
+            files: vec![
+                ClipboardFileEntry {
+                    path: "C:\\a.pdf".to_string(),
+                    name: "a.pdf".to_string(),
+                    ext: "pdf".to_string(),
+                    is_dir: false,
+                    size: Some(100),
+                },
+                ClipboardFileEntry {
+                    path: "C:\\b.pdf".to_string(),
+                    name: "b.pdf".to_string(),
+                    ext: "pdf".to_string(),
+                    is_dir: false,
+                    size: Some(200),
+                },
+            ],
+        };
+        let pdf_res = engine.search_with_attachment("", 10, &opts, Some(&two_pdfs));
+        assert_eq!(pdf_res.len(), 1);
+        assert_eq!(pdf_res[0].item.id, "plugin:pdf-merge:run");
     }
 }

@@ -23,11 +23,18 @@ const PluginStoreView = lazy(() =>
 import { resolveFluentIconKind } from "./components/FluentIcons";
 import { DEFAULT_CONFIG, type LukitConfig } from "./types/config";
 import type {
+  ClipboardAttachment,
   ExecuteResponse,
   IndexStats,
   PluginSession,
   SearchResult,
 } from "./types/search";
+
+function toSearchAttachmentContext(att: ClipboardAttachment | null) {
+  if (!att || att.kind === "text") return null;
+  if (att.kind === "image") return { kind: "image" as const };
+  return { kind: "files" as const, files: att.files };
+}
 
 type ActiveMode = "search" | "settings" | "store" | "plugin";
 
@@ -88,7 +95,8 @@ export function App() {
   const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">("dark");
 
   const [query, setQuery] = useState("");
-  const [clipboardAttachment, setClipboardAttachment] = useState<string | null>(null);
+  const [clipboardAttachment, setClipboardAttachment] =
+    useState<ClipboardAttachment | null>(null);
   const [pluginInput, setPluginInput] = useState("");
 
   const [recentItems, setRecentItems] = useState<SearchResult[]>([]);
@@ -116,7 +124,9 @@ export function App() {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const queryRef = useRef(query);
-  const clipboardAttachmentRef = useRef<string | null>(clipboardAttachment);
+  const clipboardAttachmentRef = useRef<ClipboardAttachment | null>(
+    clipboardAttachment
+  );
   const modeRef = useRef<ActiveMode>(mode);
   const configRef = useRef<LukitConfig>(config);
   const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
@@ -209,37 +219,66 @@ export function App() {
     }
   }, []);
 
-  const runSearch = useCallback(async (q: string, pluginsFirst = false) => {
-    const seq = ++searchSeqRef.current;
-    if (!q.trim()) {
-      setSearchResults([]);
-      setSelectedIndex(0);
-      return;
-    }
-    try {
-      const list = await invoke<SearchResult[]>("search_items", {
-        query: q,
-        limit: 30,
-        pluginsFirst,
-      });
-      if (seq !== searchSeqRef.current) return;
-      setSearchResults(list);
-      setSelectedIndex(0);
-    } catch (err) {
-      if (seq === searchSeqRef.current) {
-        console.error("[lukit] search_items failed:", err);
+  const runSearch = useCallback(
+    async (
+      q: string,
+      pluginsFirst = false,
+      attachment: ClipboardAttachment | null = null
+    ) => {
+      const seq = ++searchSeqRef.current;
+      const attachmentCtx = toSearchAttachmentContext(attachment);
+      if (!q.trim() && attachmentCtx === null) {
+        setSearchResults([]);
+        setSelectedIndex(0);
+        return;
       }
-    }
-  }, []);
+      try {
+        const list = await invoke<SearchResult[]>("search_items", {
+          query: q,
+          limit: 30,
+          pluginsFirst,
+          attachment: attachmentCtx,
+        });
+        if (seq !== searchSeqRef.current) return;
+        setSearchResults(list);
+        setSelectedIndex(0);
+      } catch (err) {
+        if (seq === searchSeqRef.current) {
+          console.error("[lukit] search_items failed:", err);
+        }
+      }
+    },
+    []
+  );
 
   const checkNewClipboard = useCallback(async () => {
     try {
-      const nextText = await invoke<string | null>("consume_new_clipboard_text");
-      if (nextText && modeRef.current === "search") {
-        setClipboardAttachment(nextText);
+      const nextAttachment = await invoke<ClipboardAttachment | null>(
+        "consume_new_clipboard_attachment"
+      );
+      if (nextAttachment && modeRef.current === "search") {
+        setClipboardAttachment(nextAttachment);
       }
     } catch (err) {
-      console.error("[lukit] consume_new_clipboard_text failed:", err);
+      console.error("[lukit] consume_new_clipboard_attachment failed:", err);
+    }
+  }, []);
+
+  const handlePasteClipboardAttachment = useCallback(async () => {
+    if (modeRef.current !== "search") return;
+    try {
+      const nextAttachment = await invoke<ClipboardAttachment | null>(
+        "read_clipboard_attachment"
+      );
+      if (!nextAttachment) return;
+      if (nextAttachment.kind === "text") {
+        const flattened = nextAttachment.text.replace(/\r?\n/g, " ");
+        setQuery((prev) => (prev ? `${prev}${flattened}` : flattened));
+      } else {
+        setClipboardAttachment(nextAttachment);
+      }
+    } catch (err) {
+      console.error("[lukit] read_clipboard_attachment failed:", err);
     }
   }, []);
 
@@ -367,17 +406,19 @@ export function App() {
     }
     const hasAttachment = clipboardAttachment !== null;
     const effectiveQuery =
-      hasAttachment && query.trim().length === 0 ? clipboardAttachment : query;
+      clipboardAttachment?.kind === "text" && query.trim().length === 0
+        ? clipboardAttachment.text
+        : query;
     const pluginsFirst = hasAttachment;
 
     if (isComposingRef.current && query.trim().length > 0) {
       searchTimerRef.current = window.setTimeout(() => {
         searchTimerRef.current = null;
-        runSearch(effectiveQuery, pluginsFirst);
+        runSearch(effectiveQuery, pluginsFirst, clipboardAttachment);
       }, 60);
       return;
     }
-    runSearch(effectiveQuery, pluginsFirst);
+    runSearch(effectiveQuery, pluginsFirst, clipboardAttachment);
   }, [mode, query, clipboardAttachment, runSearch]);
 
   // 确定性一步到位调整窗口高度，避免首屏数据未就绪时触发无意义 resize 导致 WebView2 SwapChain 重复重建
@@ -519,9 +560,13 @@ export function App() {
       loadRecent();
       const attached = clipboardAttachmentRef.current;
       if (queryRef.current.trim()) {
-        runSearch(queryRef.current, attached !== null);
+        runSearch(queryRef.current, attached !== null, attached);
       } else if (attached) {
-        runSearch(attached, true);
+        runSearch(
+          attached.kind === "text" ? attached.text : "",
+          true,
+          attached
+        );
       }
     }).then((fn) => {
       unlistenIndex = fn;
@@ -586,17 +631,21 @@ export function App() {
     }
     const attached = clipboardAttachmentRef.current;
     if (queryRef.current.trim()) {
-      runSearch(queryRef.current, attached !== null);
+      runSearch(queryRef.current, attached !== null, attached);
     } else if (attached) {
-      runSearch(attached, true);
+      runSearch(
+        attached.kind === "text" ? attached.text : "",
+        true,
+        attached
+      );
     }
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [loadRecent, runSearch]);
 
   const handleSplitClipboardAttachment = useCallback(() => {
     const attached = clipboardAttachmentRef.current;
-    if (attached === null) return;
-    const flattened = attached.replace(/\r?\n/g, " ");
+    if (attached === null || attached.kind !== "text") return;
+    const flattened = attached.text.replace(/\r?\n/g, " ");
     const current = queryRef.current;
     const combined = current ? `${flattened} ${current}` : flattened;
     setClipboardAttachment(null);
@@ -622,7 +671,15 @@ export function App() {
       }
       const attached = clipboardAttachmentRef.current;
       const carryInput =
-        attached !== null ? attached : matchedByRegex ? queryRef.current : "";
+        attached !== null
+          ? attached.kind === "text"
+            ? attached.text
+            : attached.kind === "files"
+            ? attached.files.map((f) => f.path).join("\n")
+            : attached.filePath ?? ""
+          : matchedByRegex
+          ? queryRef.current
+          : "";
       try {
         const resp = await invoke<ExecuteResponse>("execute_item", { id, asAdmin });
         if (resp.openView === "store") {
@@ -642,7 +699,13 @@ export function App() {
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.openView === "plugin" && resp.pluginSession) {
-          const nextSession = resp.pluginSession;
+          const nextSession: PluginSession = attached
+            ? {
+                ...resp.pluginSession,
+                attachment: attached,
+                attachmentSeq: Date.now(),
+              }
+            : resp.pluginSession;
           setActivePlugin(nextSession);
           setMountedPlugins((prev) => {
             const key = `${nextSession.pluginId}::${nextSession.entryUrl}`;
@@ -667,8 +730,13 @@ export function App() {
         } else {
           flashStatus(resp.message);
           loadRecent();
-          if (queryRef.current.trim()) {
-            runSearch(queryRef.current, clipboardAttachmentRef.current !== null);
+          if (queryRef.current.trim() || clipboardAttachmentRef.current !== null) {
+            const cur = clipboardAttachmentRef.current;
+            const eff =
+              cur?.kind === "text" && queryRef.current.trim().length === 0
+                ? cur.text
+                : queryRef.current;
+            runSearch(eff, cur !== null, cur);
           }
         }
       } catch (err) {
@@ -732,7 +800,7 @@ export function App() {
         if (target) {
           await executeItem(
             target.item.id,
-            Boolean(target.matchedByRegex),
+            Boolean(target.matchedByRegex || target.matchedByAttachment),
             e.ctrlKey || e.metaKey
           );
         }
@@ -766,10 +834,14 @@ export function App() {
               searchTimerRef.current = null;
             }
             const attached = clipboardAttachmentRef.current;
-            const effective = attached !== null && val.trim().length === 0 ? attached : val;
-            runSearch(effective, attached !== null);
+            const effective =
+              attached?.kind === "text" && val.trim().length === 0
+                ? attached.text
+                : val;
+            runSearch(effective, attached !== null, attached);
           }
         }}
+        onPasteAttachment={handlePasteClipboardAttachment}
         onSplitClipboardAttachment={handleSplitClipboardAttachment}
         onClearClipboardAttachment={handleClearClipboardAttachment}
         onExitPlugin={exitPluginMode}

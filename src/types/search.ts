@@ -1,5 +1,25 @@
 export type ItemCategory = "app" | "plugin" | "command";
 
+export interface ClipboardFileEntry {
+  path: string;
+  name: string;
+  ext: string;
+  isDir: boolean;
+  size: number;
+}
+
+export type ClipboardAttachment =
+  | { kind: "text"; text: string }
+  | {
+      kind: "image";
+      width: number;
+      height: number;
+      thumbDataUrl: string;
+      dataUrl: string;
+      filePath?: string | null;
+    }
+  | { kind: "files"; files: ClipboardFileEntry[] };
+
 export interface SearchItem {
   id: string;
   title: string;
@@ -19,6 +39,7 @@ export interface SearchResult {
   score: number;
   matchedIndices: number[];
   matchedByRegex?: boolean;
+  matchedByAttachment?: boolean;
 }
 
 export interface PluginSession {
@@ -31,6 +52,8 @@ export interface PluginSession {
   route?: string | null;
   routeParams?: unknown;
   routeSeq?: number;
+  attachment?: ClipboardAttachment | null;
+  attachmentSeq?: number;
 }
 
 export interface ExecuteResponse {

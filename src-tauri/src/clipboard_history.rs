@@ -40,45 +40,109 @@ pub struct ClipboardHistoryItem {
     pub updated_at: u64,
 }
 
+/// 剪贴板文件/目录条目（用于搜索框文件胶囊、粘贴与插件文件规则匹配）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardFileEntry {
+    pub path: String,
+    pub name: String,
+    /// 小写扩展名（不含前导点，如 "png"、"pdf"；目录或无扩展名时为空字符串）
+    pub ext: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+impl ClipboardFileEntry {
+    pub fn from_path(path: impl Into<String>) -> Self {
+        let path_str = path.into();
+        let p = std::path::Path::new(&path_str);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| path_str.clone());
+        let meta = fs::metadata(p).ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().and_then(|m| if m.is_dir() { None } else { Some(m.len()) });
+        let ext = if is_dir {
+            String::new()
+        } else {
+            p.extension()
+                .map(|e| e.to_string_lossy().trim_start_matches('.').to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        Self {
+            path: path_str,
+            name,
+            ext,
+            is_dir,
+            size,
+        }
+    }
+}
+
+/// 统一的剪贴板附件模型：支持文本、图片与文件列表，供自动填充、粘贴与插件匹配透传复用
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ClipboardAttachment {
+    Text {
+        text: String,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        #[serde(rename = "thumbDataUrl")]
+        thumb_data_url: String,
+        #[serde(rename = "dataUrl")]
+        data_url: String,
+        #[serde(rename = "filePath")]
+        file_path: Option<String>,
+    },
+    Files {
+        files: Vec<ClipboardFileEntry>,
+    },
+}
+
 #[derive(Debug, Default)]
 struct AutoFillClipboardState {
     last_seq: u32,
-    consumed_text_hash: String,
-    observed_text_hash: String,
-    /// 观察到当前剪贴板文本的毫秒时间戳；0 表示应用启动前已存在的陈旧内容
+    consumed_hash: String,
+    observed_hash: String,
+    /// 观察到当前剪贴板内容的毫秒时间戳；0 表示应用启动前已存在的陈旧内容
     observed_at_ms: u64,
     watcher_seeded: bool,
     initialized: bool,
 }
 
-fn note_observed_text(
+fn note_observed_hash(
     state: &mut AutoFillClipboardState,
-    text_hash: String,
+    content_hash: String,
     observed_at_ms: u64,
     is_initial_seed: bool,
 ) {
     state.watcher_seeded = true;
     if is_initial_seed {
-        state.observed_text_hash = text_hash.clone();
+        state.observed_hash = content_hash.clone();
         state.observed_at_ms = 0;
-        if state.consumed_text_hash.is_empty() {
-            state.consumed_text_hash = text_hash;
+        if state.consumed_hash.is_empty() {
+            state.consumed_hash = content_hash;
         }
         return;
     }
-    if text_hash != state.observed_text_hash {
-        state.observed_text_hash = text_hash;
+    if content_hash != state.observed_hash {
+        state.observed_hash = content_hash;
         state.observed_at_ms = observed_at_ms;
     }
 }
 
-fn check_and_consume_text(
+fn check_and_consume_attachment<T>(
     state: &mut AutoFillClipboardState,
     seq: u32,
-    current_text: Option<String>,
+    current: Option<(String, T)>,
     now_ms: u64,
     max_age_secs: u64,
-) -> Option<String> {
+) -> Option<T> {
     state.initialized = true;
     state.last_seq = seq;
 
@@ -86,46 +150,118 @@ fn check_and_consume_text(
         return None;
     }
 
-    let Some(text) = current_text else {
-        state.consumed_text_hash.clear();
-        state.observed_text_hash.clear();
+    let Some((hash, item)) = current else {
+        state.consumed_hash.clear();
+        state.observed_hash.clear();
         state.observed_at_ms = 0;
         return None;
     };
-    if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
-        state.consumed_text_hash.clear();
+    if hash.is_empty() {
+        state.consumed_hash.clear();
         return None;
     }
 
-    let hash = sha256_hex(text.as_bytes());
-    if hash == state.consumed_text_hash {
+    if hash == state.consumed_hash {
         return None;
     }
 
     let max_age_ms = max_age_secs.saturating_mul(1000);
-    if hash == state.observed_text_hash {
+    if hash == state.observed_hash {
         // 启动前已有内容（observed_at_ms == 0）或超过时间限制，直接标记已消费并忽略
         if state.observed_at_ms == 0 || now_ms.saturating_sub(state.observed_at_ms) > max_age_ms {
-            state.consumed_text_hash = hash;
+            state.consumed_hash = hash;
             return None;
         }
-        state.consumed_text_hash = hash;
-        return Some(text);
+        state.consumed_hash = hash;
+        return Some(item);
     }
 
     // 后台监听线程尚未完成首次种子化时，不把启动前的旧剪贴板当成新复制
     if !state.watcher_seeded {
-        state.observed_text_hash = hash.clone();
+        state.observed_hash = hash.clone();
         state.observed_at_ms = 0;
-        state.consumed_text_hash = hash;
+        state.consumed_hash = hash;
         return None;
     }
 
     // 刚刚复制的内容（早于后台 650ms 轮询捕获）：记录时间并立即消费
-    state.observed_text_hash = hash.clone();
+    state.observed_hash = hash.clone();
     state.observed_at_ms = now_ms;
-    state.consumed_text_hash = hash;
-    Some(text)
+    state.consumed_hash = hash;
+    Some(item)
+}
+
+fn hash_clipboard_files(files: &[ClipboardFileEntry]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"files:");
+    for f in files {
+        hasher.update(f.path.as_bytes());
+        hasher.update(b"
+");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn hash_clipboard_text(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"text:");
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn hash_clipboard_image(rgba: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"img:");
+    hasher.update(rgba);
+    hex::encode(hasher.finalize())
+}
+
+/// 读取系统剪贴板中的文件列表（Windows 原生 CF_HDROP）
+#[cfg(target_os = "windows")]
+pub fn read_clipboard_files_native() -> Vec<ClipboardFileEntry> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    const CF_HDROP: u32 = 15;
+    const MAX_FILES: u32 = 100;
+
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+            return Vec::new();
+        }
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let hglobal = GetClipboardData(CF_HDROP);
+        if !hglobal.is_null() {
+            let hdrop = hglobal as HDROP;
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+            for i in 0..count.min(MAX_FILES) {
+                let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+                if copied > 0 {
+                    let path = String::from_utf16_lossy(&buf[..copied as usize]);
+                    if !path.trim().is_empty() {
+                        out.push(ClipboardFileEntry::from_path(path));
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn read_clipboard_files_native() -> Vec<ClipboardFileEntry> {
+    Vec::new()
 }
 
 #[derive(Debug, Clone)]
@@ -483,15 +619,84 @@ impl ClipboardHistoryStore {
         Ok(removed_count)
     }
 
-    /// 供后台监听线程上报最新观察到的剪贴板文本哈希及时间戳
-    pub(crate) fn note_clipboard_observed(&self, text_hash: String, is_initial_seed: bool) {
+    /// 供后台监听线程上报最新观察到的剪贴板内容哈希（支持文件、图片与文本）
+    pub(crate) fn note_clipboard_observed(&self, content_hash: String, is_initial_seed: bool) {
         if let Ok(mut guard) = self.auto_fill.lock() {
-            note_observed_text(&mut guard, text_hash, now_ms(), is_initial_seed);
+            note_observed_hash(&mut guard, content_hash, now_ms(), is_initial_seed);
         }
     }
 
-    /// 检查系统剪贴板是否有在 max_age_secs 秒内新复制的文本；若有则消费并返回（同一份内容不会重复触发）
-    pub fn consume_new_clipboard_text(&self, max_age_secs: u64) -> Option<String> {
+    fn build_image_attachment(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<(String, ClipboardAttachment)> {
+        let png_bytes = rgba_to_png_bytes(width, height, rgba).ok()?;
+        if png_bytes.len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        let thumb_bytes = downscale_rgba_thumbnail(width, height, rgba, 96)
+            .and_then(|(tw, th, tr)| rgba_to_png_bytes(tw, th, &tr).ok())
+            .unwrap_or_else(|| png_bytes.clone());
+        let data_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&png_bytes));
+        let thumb_data_url = format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&thumb_bytes)
+        );
+        let img_png_hash = sha256_hex(&png_bytes);
+        let file_path = self
+            .items
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .iter()
+                    .find(|it| it.kind == "image" && it.content_hash == img_png_hash)
+                    .and_then(|it| it.image_file.clone())
+            })
+            .map(|f| self.paths.clipboard_history_images_dir().join(f).to_string_lossy().to_string());
+
+        Some((
+            hash_clipboard_image(rgba),
+            ClipboardAttachment::Image {
+                width,
+                height,
+                thumb_data_url,
+                data_url,
+                file_path,
+            },
+        ))
+    }
+
+    /// 读取当前系统剪贴板快照（优先级：文件 CF_HDROP > 非空文本 > 图片）
+    fn read_clipboard_snapshot(&self) -> Option<(String, ClipboardAttachment)> {
+        let files = read_clipboard_files_native();
+        if !files.is_empty() {
+            let h = hash_clipboard_files(&files);
+            return Some((h, ClipboardAttachment::Files { files }));
+        }
+
+        let mut clipboard = arboard::Clipboard::new().ok()?;
+        if let Ok(text) = clipboard.get_text() {
+            if !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES {
+                let h = hash_clipboard_text(&text);
+                return Some((h, ClipboardAttachment::Text { text }));
+            }
+        }
+        if let Ok(img) = clipboard.get_image() {
+            return self.build_image_attachment(img.width as u32, img.height as u32, &img.bytes);
+        }
+        None
+    }
+
+    /// 显式读取当前剪贴板附件（供搜索框主动 Ctrl+V 粘贴文件或图片时调用，不受时间窗与已消费限制）
+    pub fn read_current_attachment(&self) -> Option<ClipboardAttachment> {
+        self.read_clipboard_snapshot().map(|(_, att)| att)
+    }
+
+    /// 检查系统剪贴板是否有在 max_age_secs 秒内新复制的文本/文件/图片；若有则消费并返回（同一份内容不会重复触发）
+    pub fn consume_new_clipboard_attachment(&self, max_age_secs: u64) -> Option<ClipboardAttachment> {
         if max_age_secs == 0 {
             return None;
         }
@@ -512,32 +717,39 @@ impl ClipboardHistoryStore {
             }
         }
 
-        let current_text = arboard::Clipboard::new()
-            .ok()
-            .and_then(|mut cb| cb.get_text().ok());
-
+        let current = self.read_clipboard_snapshot();
         let mut guard = self.auto_fill.lock().ok()?;
-        check_and_consume_text(&mut guard, seq, current_text, now_ms(), max_age_secs)
+        check_and_consume_attachment(&mut guard, seq, current, now_ms(), max_age_secs)
     }
 }
 
-/// 启动 Rust 宿主级剪贴板后台监听线程（仅在内容哈希变化时写盘，空闲零磁盘 IO）
+/// 启动 Rust 宿主级剪贴板后台监听线程（仅在内容哈希变化时写盘，空闲零磁盘 IO；同步跟踪文件/图片/文本哈希供自动填充）
 pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
     std::thread::Builder::new()
         .name("lukit-clipboard-watcher".into())
         .spawn(move || {
+            let mut last_files_hash = String::new();
             let mut last_text_hash = String::new();
             let mut last_img_hash = String::new();
             // 启动时先记录已有剪贴板哈希作为陈旧种子，防止应用启动前很久复制的内容干扰首次搜索
-            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let initial_files = read_clipboard_files_native();
+            if !initial_files.is_empty() {
+                let h = hash_clipboard_files(&initial_files);
+                last_files_hash = h.clone();
+                store.note_clipboard_observed(h, true);
+            } else if let Ok(mut clipboard) = arboard::Clipboard::new() {
                 if let Ok(text) = clipboard.get_text() {
                     if !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES {
-                        let h = sha256_hex(text.as_bytes());
+                        let h = hash_clipboard_text(&text);
                         last_text_hash = h.clone();
                         store.note_clipboard_observed(h, true);
                     } else {
                         store.note_clipboard_observed(String::new(), true);
                     }
+                } else if let Ok(img) = clipboard.get_image() {
+                    let h = hash_clipboard_image(&img.bytes);
+                    last_img_hash = h.clone();
+                    store.note_clipboard_observed(h, true);
                 } else {
                     store.note_clipboard_observed(String::new(), true);
                 }
@@ -562,10 +774,21 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
                     last_seq = seq;
                 }
 
+                let files = read_clipboard_files_native();
+                if !files.is_empty() {
+                    let h = hash_clipboard_files(&files);
+                    if h != last_files_hash {
+                        last_files_hash = h.clone();
+                        store.note_clipboard_observed(h, false);
+                    }
+                    std::thread::sleep(Duration::from_millis(650));
+                    continue;
+                }
+
                 if let Ok(mut clipboard) = arboard::Clipboard::new() {
                     if let Ok(text) = clipboard.get_text() {
                         if !text.is_empty() && text.len() <= MAX_TEXT_BYTES {
-                            let h = sha256_hex(text.as_bytes());
+                            let h = hash_clipboard_text(&text);
                             if h != last_text_hash {
                                 last_text_hash = h.clone();
                                 store.note_clipboard_observed(h, false);
@@ -573,9 +796,10 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
                             }
                         }
                     } else if let Ok(img) = clipboard.get_image() {
-                        let raw_hash = sha256_hex(&img.bytes);
+                        let raw_hash = hash_clipboard_image(&img.bytes);
                         if raw_hash != last_img_hash {
-                            last_img_hash = raw_hash;
+                            last_img_hash = raw_hash.clone();
+                            store.note_clipboard_observed(raw_hash, false);
                             if let Ok(png_bytes) = rgba_to_png_bytes(
                                 img.width as u32,
                                 img.height as u32,
@@ -721,55 +945,56 @@ mod tests {
     fn test_auto_fill_clipboard_consume_once_per_copy() {
         let mut state = AutoFillClipboardState::default();
         // 启动前陈旧内容种子化：首次打开不应被陈旧剪贴板干扰
-        let old_hash = sha256_hex(b"stale pre-launch text");
-        note_observed_text(&mut state, old_hash, 1_000, true);
+        let old_hash = hash_clipboard_text("stale pre-launch text");
+        note_observed_hash(&mut state, old_hash.clone(), 1_000, true);
         assert_eq!(
-            check_and_consume_text(&mut state, 9, Some("stale pre-launch text".to_string()), 5_000, 180),
+            check_and_consume_attachment(&mut state, 9, Some((old_hash, "stale pre-launch text")), 5_000, 180),
             None
         );
 
-        // 复制新文本并在 3 分钟内打开应返回
-        let h1 = sha256_hex(b"hello world");
-        note_observed_text(&mut state, h1, 10_000, false);
+        // 复制新文本/文件/图片并在 3 分钟内打开应返回
+        let h1 = hash_clipboard_text("hello world");
+        note_observed_hash(&mut state, h1.clone(), 10_000, false);
         assert_eq!(
-            check_and_consume_text(&mut state, 10, Some("hello world".to_string()), 40_000, 180),
-            Some("hello world".to_string())
+            check_and_consume_attachment(&mut state, 10, Some((h1.clone(), "hello world")), 40_000, 180),
+            Some("hello world")
         );
         // 再次打开未复制新内容，返回 None
         assert_eq!(
-            check_and_consume_text(&mut state, 10, Some("hello world".to_string()), 45_000, 180),
+            check_and_consume_attachment(&mut state, 10, Some((h1, "hello world")), 45_000, 180),
             None
         );
         // 超过时间窗口（>180s）的复制内容直接忽略
-        let h_exp = sha256_hex(b"expired copy");
-        note_observed_text(&mut state, h_exp, 100_000, false);
+        let h_exp = hash_clipboard_text("expired copy");
+        note_observed_hash(&mut state, h_exp.clone(), 100_000, false);
         assert_eq!(
-            check_and_consume_text(&mut state, 11, Some("expired copy".to_string()), 300_000, 180),
+            check_and_consume_attachment(&mut state, 11, Some((h_exp, "expired copy")), 300_000, 180),
             None
         );
         // 时间窗口为 0（关闭功能）时直接忽略
-        let h_off = sha256_hex(b"disabled copy");
-        note_observed_text(&mut state, h_off, 310_000, false);
+        let h_off = hash_clipboard_text("disabled copy");
+        note_observed_hash(&mut state, h_off.clone(), 310_000, false);
         assert_eq!(
-            check_and_consume_text(&mut state, 12, Some("disabled copy".to_string()), 311_000, 0),
+            check_and_consume_attachment(&mut state, 12, Some((h_off, "disabled copy")), 311_000, 0),
             None
         );
-        // 复制新内容后立即打开（早于轮询）也应返回
+        // 复制新文件后立即打开（早于轮询）也应返回
+        let files = vec![ClipboardFileEntry::from_path("C:\\docs\\report.pdf")];
+        let h_files = hash_clipboard_files(&files);
         assert_eq!(
-            check_and_consume_text(&mut state, 13, Some(r#"{"a":1}"#.to_string()), 320_000, 180),
-            Some(r#"{"a":1}"#.to_string())
+            check_and_consume_attachment(&mut state, 13, Some((h_files.clone(), files.clone())), 320_000, 180),
+            Some(files)
         );
-        // 纯空白不触发，但清空上次已消费哈希
+        // 空剪贴板清空上次已消费哈希
         assert_eq!(
-            check_and_consume_text(&mut state, 14, Some("   ".to_string()), 325_000, 180),
+            check_and_consume_attachment::<&str>(&mut state, 14, None, 325_000, 180),
             None
         );
         // 之后在有效时间内重新复制原内容应再次触发
-        let h_again = sha256_hex(br#"{"a":1}"#);
-        note_observed_text(&mut state, h_again, 330_000, false);
+        note_observed_hash(&mut state, h_files.clone(), 330_000, false);
         assert_eq!(
-            check_and_consume_text(&mut state, 15, Some(r#"{"a":1}"#.to_string()), 335_000, 180),
-            Some(r#"{"a":1}"#.to_string())
+            check_and_consume_attachment(&mut state, 15, Some((h_files, "pdf-re-copied")), 335_000, 180),
+            Some("pdf-re-copied")
         );
     }
 }
