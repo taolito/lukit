@@ -167,6 +167,7 @@ pub fn run() {
             commands::update_hotkey,
             commands::set_plugin_shortcut,
             commands::test_webdav_connection,
+            commands::webdav_sync_merge,
             commands::webdav_sync_push,
             commands::webdav_sync_pull,
             commands::get_sync_encryption_status,
