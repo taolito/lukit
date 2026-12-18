@@ -17,6 +17,7 @@ import {
   Layers,
   Lock,
   Palette,
+  Plus,
   Power,
   RefreshCw,
   RotateCcw,
@@ -212,6 +213,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newShortcutPluginId, setNewShortcutPluginId] = useState("");
   const [newShortcutFeature, setNewShortcutFeature] = useState("");
   const [newShortcutOpenMode, setNewShortcutOpenMode] = useState<"" | "window" | "main">("");
+  const [showAddPluginShortcut, setShowAddPluginShortcut] = useState(false);
 
   // 云同步与加密：按协议独立状态，互不干扰
   const activeProtocol: SyncProtocol =
@@ -297,15 +299,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     if (section !== "shortcuts") return;
-    invoke<InstalledPluginSummary[]>("get_installed_plugins")
+    invoke<InstalledPluginSummary[]>("list_installed_plugins")
       .then((list) => {
         setInstalledPlugins(list);
-        if (!newShortcutPluginId) {
+        setNewShortcutPluginId((prev) => {
+          if (prev && list.some((p) => p.id === prev)) return prev;
           const firstEnabled = list.find((p) => p.enabled) ?? list[0];
-          if (firstEnabled) setNewShortcutPluginId(firstEnabled.id);
-        }
+          return firstEnabled ? firstEnabled.id : "";
+        });
       })
-      .catch(() => {});
+      .catch((err) => {
+        setPluginHotkeyFeedback(`加载已安装插件失败：${String(err)}`);
+      });
   }, [section, config.pluginShortcuts]);
 
   // 插件快捷键录制捕获
@@ -1512,11 +1517,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  className={
+                    showAddPluginShortcut ? "win-btn-secondary" : "win-btn-primary"
+                  }
+                  onClick={() => {
+                    setShowAddPluginShortcut((v) => !v);
+                    setPluginHotkeyFeedback(null);
+                  }}
+                >
+                  <Plus size={13} />
+                  <span>{showAddPluginShortcut ? "收起新增" : "新增快捷键"}</span>
+                </button>
               </div>
 
               {boundPluginShortcuts.length === 0 ? (
                 <div className="win-plugin-shortcuts-empty">
-                  暂未绑定任何插件快捷键，可在下方选择插件新增，或在插件设置页中通过 API 绑定
+                  暂未绑定任何插件快捷键，点击右上角「新增快捷键」绑定，或在插件设置页中通过 API 绑定
                 </div>
               ) : (
                 <div className="win-plugin-shortcuts-list">
@@ -1598,7 +1616,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
-              {installedPlugins.length > 0 && (
+              {showAddPluginShortcut && (
+                installedPlugins.length === 0 ? (
+                  <div className="win-plugin-shortcuts-empty">
+                    当前暂无已安装的插件，请先在「插件商店」安装或启用插件后再绑定快捷键
+                  </div>
+                ) : (
                 <div className="win-plugin-shortcut-add">
                   <select
                     className="win-select"
@@ -1678,6 +1701,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </span>
                   </button>
                 </div>
+                )
               )}
 
               {pluginHotkeyFeedback && (
