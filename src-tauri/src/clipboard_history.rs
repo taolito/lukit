@@ -40,11 +40,44 @@ pub struct ClipboardHistoryItem {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Default)]
+struct AutoFillClipboardState {
+    last_seq: u32,
+    last_text_hash: String,
+    initialized: bool,
+}
+
+fn check_and_consume_text(
+    state: &mut AutoFillClipboardState,
+    seq: u32,
+    current_text: Option<String>,
+) -> Option<String> {
+    state.initialized = true;
+    state.last_seq = seq;
+
+    let Some(text) = current_text else {
+        state.last_text_hash.clear();
+        return None;
+    };
+    if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
+        state.last_text_hash.clear();
+        return None;
+    }
+
+    let hash = sha256_hex(text.as_bytes());
+    if hash == state.last_text_hash {
+        return None;
+    }
+    state.last_text_hash = hash;
+    Some(text)
+}
+
 #[derive(Debug, Clone)]
 pub struct ClipboardHistoryStore {
     paths: LukitPaths,
     items: Arc<Mutex<Vec<ClipboardHistoryItem>>>,
     persist_lock: Arc<Mutex<()>>,
+    auto_fill: Arc<Mutex<AutoFillClipboardState>>,
 }
 
 fn now_ms() -> u64 {
@@ -90,6 +123,7 @@ impl ClipboardHistoryStore {
             paths,
             items: Arc::new(Mutex::new(items)),
             persist_lock: Arc::new(Mutex::new(())),
+            auto_fill: Arc::new(Mutex::new(AutoFillClipboardState::default())),
         }
     }
 
@@ -392,6 +426,32 @@ impl ClipboardHistoryStore {
         self.persist_snapshot(&snapshot)?;
         Ok(removed_count)
     }
+
+    /// 检查系统剪贴板是否有新复制的文本；若有则消费并返回（同一份内容不会重复触发）
+    pub fn consume_new_clipboard_text(&self) -> Option<String> {
+        #[cfg(target_os = "windows")]
+        let seq: u32 = unsafe {
+            windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let seq: u32 = 0;
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(guard) = self.auto_fill.lock() {
+                if guard.initialized && seq != 0 && seq == guard.last_seq {
+                    return None;
+                }
+            }
+        }
+
+        let current_text = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok());
+
+        let mut guard = self.auto_fill.lock().ok()?;
+        check_and_consume_text(&mut guard, seq, current_text)
+    }
 }
 
 /// 启动 Rust 宿主级剪贴板后台监听线程（仅在内容哈希变化时写盘，空闲零磁盘 IO）
@@ -571,5 +631,40 @@ mod tests {
         assert!(thumb_bytes.len() <= full_bytes.len());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_auto_fill_clipboard_consume_once_per_copy() {
+        let mut state = AutoFillClipboardState::default();
+
+        // 首次复制新文本应返回
+        assert_eq!(
+            check_and_consume_text(&mut state, 10, Some("hello world".to_string())),
+            Some("hello world".to_string())
+        );
+        // 再次打开未复制新内容，返回 None
+        assert_eq!(
+            check_and_consume_text(&mut state, 10, Some("hello world".to_string())),
+            None
+        );
+        assert_eq!(
+            check_and_consume_text(&mut state, 11, Some("hello world".to_string())),
+            None
+        );
+        // 复制新内容后再次返回
+        assert_eq!(
+            check_and_consume_text(&mut state, 12, Some(r#"{"a":1}"#.to_string())),
+            Some(r#"{"a":1}"#.to_string())
+        );
+        // 纯空白不触发，但清空上次哈希
+        assert_eq!(
+            check_and_consume_text(&mut state, 13, Some("   ".to_string())),
+            None
+        );
+        // 之后重新复制原内容应再次触发
+        assert_eq!(
+            check_and_consume_text(&mut state, 14, Some(r#"{"a":1}"#.to_string())),
+            Some(r#"{"a":1}"#.to_string())
+        );
     }
 }
