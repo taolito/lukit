@@ -487,7 +487,7 @@ fn capture_screen_png(
     Err(LukitError::InvalidPluginAction("当前平台不支持截图".into()))
 }
 
-fn open_external_url(url: &str) -> LukitResult<()> {
+pub(crate) fn open_external_url(url: &str) -> LukitResult<()> {
     #[cfg(target_os = "windows")]
     {
         Command::new("rundll32")
