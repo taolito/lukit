@@ -121,7 +121,8 @@ export function App() {
   const configRef = useRef<LukitConfig>(config);
   const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
   const noticeTimerRef = useRef<number | null>(null);
-  const lastHeightRef = useRef<number>(0);
+  const [bootstrapped, setBootstrapped] = useState(false);
+  const lastHeightRef = useRef<number>(187);
   const resizeRafRef = useRef<number | null>(null);
   const isComposingRef = useRef<boolean>(false);
   const searchTimerRef = useRef<number | null>(null);
@@ -270,6 +271,9 @@ export function App() {
         setResolvedTheme(applyAppearanceToRoot(DEFAULT_CONFIG));
         loadRecent();
         refreshStats();
+      })
+      .finally(() => {
+        setBootstrapped(true);
       });
     checkNewClipboard();
     return () => {
@@ -354,8 +358,9 @@ export function App() {
     runSearch(effectiveQuery, pluginsFirst);
   }, [mode, query, clipboardAttachment, runSearch]);
 
-  // 确定性一步到位调整窗口高度，避免 ResizeObserver 往返造成缓慢拉长
+  // 确定性一步到位调整窗口高度，避免首屏数据未就绪时触发无意义 resize 导致 WebView2 SwapChain 重复重建
   useLayoutEffect(() => {
+    if (!bootstrapped) return;
     const target = computeWindowHeight(
       mode,
       hasQuery,
@@ -364,7 +369,7 @@ export function App() {
       menuOpen
     );
     syncWindowHeight(target);
-  }, [mode, hasQuery, displayedItems.length, statusMessage, menuOpen, syncWindowHeight]);
+  }, [bootstrapped, mode, hasQuery, displayedItems.length, statusMessage, menuOpen, syncWindowHeight]);
 
   useEffect(() => {
     let unlistenShown: (() => void) | undefined;

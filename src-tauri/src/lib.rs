@@ -307,10 +307,12 @@ pub fn run() {
             )
             .setup(move |app| {
                 let silent_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
-                if silent_autostart {
-                    memory::on_main_window_hidden(app.handle());
-                } else {
-                    if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
+                if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
+                    memory::configure_webview_low_memory(&main_win);
+                    memory::schedule_startup_convergence(app.handle());
+                    if silent_autostart {
+                        memory::on_main_window_hidden(app.handle());
+                    } else {
                         window::position_on_cursor_monitor(&main_win);
                         let _ = main_win.show();
                         let _ = main_win.set_focus();

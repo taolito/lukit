@@ -115,41 +115,119 @@ pub fn scan_apps() -> Vec<ScannedApp> {
     apps
 }
 
-/// 通过 Windows PowerShell 查询 shell:AppsFolder (Get-StartApps) 与 AppxPackage，
-/// 索引所有 Microsoft Store / UWP / MSIX 应用并解析其 AppxManifest.xml 图标路径
+/// 通过 Windows 原生 Shell COM API（FOLDERID_AppsFolder + IEnumShellItems + IShellItem2）
+/// 直接枚举 Microsoft Store / UWP / MSIX 应用并解析其 AppxManifest.xml 图标路径，
+/// 彻底替代 powershell.exe 子进程，消除启动期 60-90 MB 内存峰值。
 fn scan_uwp_store_apps() -> Vec<ScannedApp> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let script = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'SilentlyContinue'; $pkgs = @{}; Get-AppxPackage | ForEach-Object { if ($_.PackageFamilyName -and $_.InstallLocation) { $pkgs[$_.PackageFamilyName] = $_.InstallLocation } }; $items = @(Get-StartApps | Where-Object { $_.AppID -and $_.AppID.Contains('!') } | ForEach-Object { $pfn = $_.AppID.Split('!')[0]; [PSCustomObject]@{ Name = $_.Name; AppID = $_.AppID; InstallLocation = $pkgs[$pfn] } }); if ($items.Count -gt 0) { $items | ConvertTo-Json -Compress -Depth 2 }"#;
-
-        let output = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                script,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-
-        let Ok(out) = output else {
-            return Vec::new();
+        use windows::Win32::Foundation::PROPERTYKEY;
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+            COINIT_DISABLE_OLE1DDE,
         };
-        if !out.status.success() {
-            return Vec::new();
+        use windows::Win32::UI::Shell::{
+            BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
+            SHGetKnownFolderItem, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY,
+        };
+        use windows_core::{GUID, Interface, PWSTR};
+
+        // System.AppUserModel.ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5
+        const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+            fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+            pid: 5,
+        };
+        // System.AppUserModel.PackageInstallPath = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 15
+        const PKEY_APP_USER_MODEL_PACKAGE_INSTALL_PATH: PROPERTYKEY = PROPERTYKEY {
+            fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+            pid: 15,
+        };
+
+        unsafe fn take_pwstr(pwstr: PWSTR) -> Option<String> {
+            if pwstr.is_null() {
+                return None;
+            }
+            let s = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+            s
         }
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        parse_uwp_apps_json(&stdout)
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+
+        let com_hr = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        };
+        let _com_guard = ComGuard(com_hr.is_ok());
+
+        let apps_folder: IShellItem = match unsafe {
+            SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
+        } {
+            Ok(folder) => folder,
+            Err(_) => return Vec::new(),
+        };
+
+        let enum_items: IEnumShellItems = match unsafe {
+            apps_folder.BindToHandler(None, &BHID_EnumItems)
+        } {
+            Ok(e) => e,
+            Err(_) => return Vec::new(),
+        };
+
+        let mut result = Vec::new();
+        loop {
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            let hr = unsafe { enum_items.Next(&mut batch, Some(&mut fetched)) };
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = batch[0].take() else {
+                break;
+            };
+            let Ok(item2) = item.cast::<IShellItem2>() else {
+                continue;
+            };
+
+            let app_id = unsafe {
+                item2
+                    .GetString(&PKEY_APP_USER_MODEL_ID)
+                    .ok()
+                    .and_then(|p| take_pwstr(p))
+            };
+            let Some(app_id) = app_id else {
+                continue;
+            };
+            if !app_id.contains('!') {
+                continue;
+            }
+
+            let name = unsafe {
+                item.GetDisplayName(SIGDN_NORMALDISPLAY)
+                    .ok()
+                    .and_then(|p| take_pwstr(p))
+            }
+            .unwrap_or_default();
+
+            let install_location = unsafe {
+                item2
+                    .GetString(&PKEY_APP_USER_MODEL_PACKAGE_INSTALL_PATH)
+                    .ok()
+                    .and_then(|p| take_pwstr(p))
+            };
+
+            if let Some(app) = build_uwp_scanned_app(&name, &app_id, install_location.as_deref()) {
+                result.push(app);
+            }
+        }
+
+        result
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -158,71 +236,39 @@ fn scan_uwp_store_apps() -> Vec<ScannedApp> {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct RawUwpApp {
-    #[serde(rename = "Name")]
-    name: Option<String>,
-    #[serde(rename = "AppID")]
-    app_id: Option<String>,
-    #[serde(rename = "InstallLocation")]
-    install_location: Option<String>,
-}
-
-fn parse_uwp_apps_json(raw_json: &str) -> Vec<ScannedApp> {
-    let trimmed = raw_json.trim().trim_start_matches('\u{feff}');
-    if trimmed.is_empty() {
-        return Vec::new();
+fn build_uwp_scanned_app(
+    raw_name: &str,
+    raw_app_id: &str,
+    install_location: Option<&str>,
+) -> Option<ScannedApp> {
+    let name = raw_name.trim().to_string();
+    let app_id = raw_app_id.trim().to_string();
+    if name.is_empty() || app_id.is_empty() || !app_id.contains('!') {
+        return None;
     }
 
-    let val: serde_json::Value = match serde_json::from_str(trimmed) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-
-    let raw_items: Vec<RawUwpApp> = match val {
-        serde_json::Value::Array(arr) => arr
-            .into_iter()
-            .filter_map(|item| serde_json::from_value(item).ok())
-            .collect(),
-        serde_json::Value::Object(_) => serde_json::from_value(val).into_iter().collect(),
-        _ => Vec::new(),
-    };
-
-    let mut result = Vec::new();
-    for item in raw_items {
-        let name = item.name.unwrap_or_default().trim().to_string();
-        let app_id = item.app_id.unwrap_or_default().trim().to_string();
-        if name.is_empty() || app_id.is_empty() || !app_id.contains('!') {
-            continue;
-        }
-
-        let lower_name = name.to_lowercase();
-        if lower_name.contains("uninstall") || lower_name.contains("卸载") {
-            continue;
-        }
-
-        let (pfn, entry_id) = app_id.split_once('!').unwrap_or((&app_id, "App"));
-        let icon_path = item
-            .install_location
-            .as_deref()
-            .filter(|loc| !loc.trim().is_empty())
-            .and_then(|loc| resolve_uwp_icon_from_install_dir(Path::new(loc), entry_id));
-
-        let aliases = derive_uwp_aliases(pfn, &name);
-
-        result.push(ScannedApp {
-            id: format!("app:uwp:{}", app_id.to_lowercase()),
-            name,
-            exec: format!("shell:AppsFolder\\{app_id}"),
-            args: Vec::new(),
-            working_dir: None,
-            icon_path,
-            description: "Microsoft Store 应用".to_string(),
-            aliases,
-        });
+    let lower_name = name.to_lowercase();
+    if lower_name.contains("uninstall") || lower_name.contains("卸载") {
+        return None;
     }
 
-    result
+    let (pfn, entry_id) = app_id.split_once('!').unwrap_or((&app_id, "App"));
+    let icon_path = install_location
+        .filter(|loc| !loc.trim().is_empty())
+        .and_then(|loc| resolve_uwp_icon_from_install_dir(Path::new(loc), entry_id));
+
+    let aliases = derive_uwp_aliases(pfn, &name);
+
+    Some(ScannedApp {
+        id: format!("app:uwp:{}", app_id.to_lowercase()),
+        name,
+        exec: format!("shell:AppsFolder\\{app_id}"),
+        args: Vec::new(),
+        working_dir: None,
+        icon_path,
+        description: "Microsoft Store 应用".to_string(),
+        aliases,
+    })
 }
 
 fn resolve_uwp_icon_from_install_dir(install_dir: &Path, entry_id: &str) -> Option<String> {
@@ -664,17 +710,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_single_and_array_uwp_json() {
-        let single = r#"{"Name":"终端","AppID":"Microsoft.WindowsTerminal_8wekyb3d8bbwe!App","InstallLocation":null}"#;
-        let apps = parse_uwp_apps_json(single);
-        assert_eq!(apps.len(), 1);
-        assert_eq!(apps[0].name, "终端");
+    fn builds_uwp_scanned_app_from_com_fields() {
+        let app = build_uwp_scanned_app(
+            "终端",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            None,
+        )
+        .expect("should build valid UWP app");
+        assert_eq!(app.name, "终端");
         assert_eq!(
-            apps[0].exec,
+            app.exec,
             r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
         );
-        assert!(apps[0].aliases.iter().any(|a| a == "wt"));
-        assert!(apps[0].aliases.iter().any(|a| a == "Windows Terminal"));
+        assert!(app.aliases.iter().any(|a| a == "wt"));
+        assert!(app.aliases.iter().any(|a| a == "Windows Terminal"));
+        assert!(build_uwp_scanned_app("卸载终端", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", None).is_none());
+        assert!(build_uwp_scanned_app("普通应用", "NoBangAppId", None).is_none());
     }
 
     #[test]
