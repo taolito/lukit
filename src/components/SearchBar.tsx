@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef } from "react";
-import { Clipboard, Ellipsis, X } from "lucide-react";
+import { Ellipsis, X } from "lucide-react";
 import { FluentIcon, type FluentIconKind } from "./FluentIcons";
 
 export interface DockedPluginInfo {
@@ -62,16 +62,25 @@ export const SearchBar: React.FC<SearchBarProps> = ({
 
   const clipboardPreview = useMemo(() => {
     if (!clipboardAttachment) return null;
-    const singleLine = clipboardAttachment.replace(/\s+/g, " ").trim();
-    const charCount = Array.from(clipboardAttachment).length;
-    const lineCount = clipboardAttachment.split(/\r?\n/).length;
-    const meta =
-      lineCount > 1
-        ? `${lineCount}行`
-        : charCount > 24
-        ? `${charCount}字`
-        : null;
-    return { text: singleLine || "(空白文本)", meta };
+    const trimmed = clipboardAttachment.trim();
+    const singleLine = trimmed.replace(/\s+/g, " ");
+    const isJsonLike =
+      (trimmed.startsWith("{") && (trimmed.endsWith("}") || trimmed.includes(":"))) ||
+      (trimmed.startsWith("[") && (trimmed.endsWith("]") || trimmed.includes('"')));
+    const isColorLike =
+      /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed) ||
+      /^(?:rgba?|hsla?)\(\s*[\d.]+/i.test(trimmed);
+    const isCodeLike =
+      isJsonLike ||
+      isColorLike ||
+      /(?:=>|::|<\/[a-zA-Z]|\b(?:const|let|var|function|import|export|class|return|SELECT|INSERT|UPDATE|DELETE)\b)/i.test(
+        trimmed
+      ) ||
+      /^(?:https?:\/\/|file:\/\/|[A-Za-z]:\\|\/[\w.-]+\/)/.test(trimmed);
+    return {
+      text: singleLine || "(空白文本)",
+      isMono: isCodeLike,
+    };
   }, [clipboardAttachment]);
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -124,15 +133,13 @@ export const SearchBar: React.FC<SearchBarProps> = ({
             className="clipboard-attachment-body"
             onClick={() => onSplitClipboardAttachment?.()}
           >
-            <Clipboard size={13} className="clipboard-attachment-icon" />
-            <span className="clipboard-attachment-text">
+            <span
+              className={`clipboard-attachment-text${
+                clipboardPreview.isMono ? " is-mono" : ""
+              }`}
+            >
               {clipboardPreview.text}
             </span>
-            {clipboardPreview.meta && (
-              <span className="clipboard-attachment-meta">
-                {clipboardPreview.meta}
-              </span>
-            )}
           </button>
           <button
             type="button"
@@ -166,7 +173,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           dockedPlugin
             ? dockedPlugin.placeholder
             : clipboardAttachment !== null
-            ? "追加关键词搜索插件或应用..."
+            ? "追加关键词筛选插件，或直接回车..."
             : "搜索应用、插件或命令..."
         }
         autoFocus
@@ -174,7 +181,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         autoComplete="off"
       />
 
-      {(value.length > 0 || (!dockedPlugin && clipboardAttachment !== null)) && (
+      {value.length > 0 && (
         <button
           type="button"
           className="search-clear-btn"
