@@ -350,12 +350,17 @@ pub fn run() {
                                                         .first()
                                                         .map(|f| f.code.as_str())
                                                 })
-                                                .unwrap_or("default");
-                                            let _ = window::emit_open_plugin(
-                                                app,
-                                                plugin_id,
-                                                effective_feature,
-                                            );
+                                                .unwrap_or("default")
+                                                .to_string();
+                                            let pid_owned = plugin_id.to_string();
+                                            let app_for_main = app.clone();
+                                            let _ = app.run_on_main_thread(move || {
+                                                let _ = window::emit_open_plugin(
+                                                    &app_for_main,
+                                                    &pid_owned,
+                                                    &effective_feature,
+                                                );
+                                            });
                                         }
                                     }
                                     return;
@@ -365,11 +370,17 @@ pub fn run() {
 
                         if let Ok((main_sc, _)) = hotkey::parse_hotkey(&main_hotkey) {
                             if main_sc == *shortcut {
-                                let _ = window::toggle_launcher(app);
+                                let app_for_main = app.clone();
+                                let _ = app.run_on_main_thread(move || {
+                                    let _ = window::toggle_launcher(&app_for_main);
+                                });
                                 return;
                             }
                         }
-                        let _ = window::toggle_launcher(app);
+                        let app_for_main = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            let _ = window::toggle_launcher(&app_for_main);
+                        });
                     })
                     .build(),
             )
