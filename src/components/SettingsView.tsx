@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import appIconUrl from "../../src-tauri/icons/128x128@2x.png";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
@@ -2217,9 +2218,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <div className="win-about-hero">
               <div className="win-about-brand">
-                <div className="win-about-logo" aria-hidden="true">
-                  L
-                </div>
+                <img
+                  src={appIconUrl}
+                  alt={appInfo?.name ?? "Lukit"}
+                  className="win-about-logo"
+                  draggable={false}
+                />
                 <div className="win-about-meta">
                   <div className="win-about-name-row">
                     <span className="win-about-name">
