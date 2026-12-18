@@ -212,7 +212,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [pluginHotkeyFeedback, setPluginHotkeyFeedback] = useState<string | null>(null);
   const [newShortcutPluginId, setNewShortcutPluginId] = useState("");
   const [newShortcutFeature, setNewShortcutFeature] = useState("");
-  const [newShortcutOpenMode, setNewShortcutOpenMode] = useState<"" | "window" | "main">("");
+
   const [showAddPluginShortcut, setShowAddPluginShortcut] = useState(false);
 
   // 云同步与加密：按协议独立状态，互不干扰
@@ -284,6 +284,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       .then(setEncStatus)
       .catch(() => {});
   }, []);
+
+  // 临时操作提示在显示数秒后自动消失（录制中或同步进行中保持显示）
+  useEffect(() => {
+    if (!pluginHotkeyFeedback || recordingPluginTarget) return;
+    const timer = window.setTimeout(() => setPluginHotkeyFeedback(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [pluginHotkeyFeedback, recordingPluginTarget]);
+
+  useEffect(() => {
+    if (!hotkeyFeedback || recordingHotkey) return;
+    const timer = window.setTimeout(() => setHotkeyFeedback(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [hotkeyFeedback, recordingHotkey]);
+
+  useEffect(() => {
+    if (!syncNotice || syncBusy) return;
+    const timer = window.setTimeout(() => setSyncNotice(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [syncNotice, syncBusy]);
+
+  useEffect(() => {
+    if (!cryptoNotice) return;
+    const timer = window.setTimeout(() => setCryptoNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [cryptoNotice]);
+
+  useEffect(() => {
+    if (!autostartNotice) return;
+    const timer = window.setTimeout(() => setAutostartNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [autostartNotice]);
 
   // 顶部搜索框关键词自动跳转对应设置分区
   useEffect(() => {
@@ -471,6 +502,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onUpdateConfig({
       ...config,
       search: { ...config.search, regexMatch },
+    });
+  };
+
+  const handleClipboardAutoFillChange = (clipboardAutoFillSeconds: number) => {
+    onUpdateConfig({
+      ...config,
+      search: { ...config.search, clipboardAutoFillSeconds },
     });
   };
 
@@ -972,6 +1010,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   checked={config.search.regexMatch ?? true}
                   onChange={handleRegexMatchChange}
                   ariaLabel="插件正则自动识别"
+                />
+              }
+            />
+
+            <SettingsCard
+              icon={<Clock size={16} />}
+              title="剪贴板自动填充时效"
+              description="唤起 Lukit 时仅自动填入该时间段内最新复制的文本，超时自动忽略"
+              action={
+                <SegmentedControl<number>
+                  value={config.search.clipboardAutoFillSeconds ?? 180}
+                  onChange={handleClipboardAutoFillChange}
+                  options={[
+                    { value: 0, label: "关闭" },
+                    { value: 60, label: "1 分钟" },
+                    { value: 180, label: "3 分钟" },
+                    { value: 300, label: "5 分钟" },
+                    { value: 600, label: "10 分钟" },
+                  ]}
                 />
               }
             />
@@ -1513,7 +1570,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       插件快捷键管理（{boundPluginShortcuts.length}）
                     </div>
                     <div className="win-plugin-shortcuts-desc">
-                      集中管理所有插件绑定的全局热键，支持点击键帽重新录制、解绑或指定打开独立窗口 / 主页面
+                      集中管理所有插件绑定的全局热键，支持点击键帽重新录制、新增或解绑（窗口打开方式由插件声明决定）
                     </div>
                   </div>
                 </div>
@@ -1559,9 +1616,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           <span className="win-plugin-shortcut-name">
                             {displayLabel}
                           </span>
-                          <span className="win-kbd-pill">
-                            {formatOpenModeBadge(item.openMode)}
-                          </span>
+                          {(item.openMode === "window" ||
+                            (!item.openMode &&
+                              Boolean(feat?.windowMode || plugin?.windowMode))) && (
+                            <span className="win-kbd-pill">
+                              {formatOpenModeBadge("window")}
+                            </span>
+                          )}
                           {!plugin && (
                             <span className="win-kbd-pill">未安装</span>
                           )}
@@ -1656,20 +1717,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </select>
                     )}
 
-                  <select
-                    className="win-select"
-                    value={newShortcutOpenMode}
-                    onChange={(e) =>
-                      setNewShortcutOpenMode(
-                        e.target.value as "" | "window" | "main"
-                      )
-                    }
-                  >
-                    <option value="">默认打开方式</option>
-                    <option value="window">打开独立窗口</option>
-                    <option value="main">打开主页面</option>
-                  </select>
-
                   <button
                     type="button"
                     className="win-btn-primary"
@@ -1677,20 +1724,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onClick={() => {
                       if (!selectedAddPlugin) return;
                       const fc = newShortcutFeature || null;
-                      const om = newShortcutOpenMode || null;
                       const feat = fc
                         ? selectedAddPlugin.features?.find((f) => f.code === fc)
                         : null;
-                      const modeTag = om ? ` (${formatOpenModeBadge(om)})` : "";
                       const label = fc
-                        ? `${selectedAddPlugin.name} · ${feat?.explain || fc}${modeTag}`
-                        : `${selectedAddPlugin.name}${modeTag}`;
+                        ? `${selectedAddPlugin.name} · ${feat?.explain || fc}`
+                        : selectedAddPlugin.name;
                       setRecordingHotkey(false);
                       setPluginHotkeyFeedback("请按下要绑定的组合键（按 Esc 取消）");
                       setRecordingPluginTarget({
                         pluginId: selectedAddPlugin.id,
                         featureCode: fc,
-                        openMode: om,
+                        openMode: null,
                         label,
                       });
                     }}

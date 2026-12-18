@@ -282,6 +282,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [uninstallingId, setUninstallingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   const [pluginSettings, setPluginSettings] =
     useState<PluginSettingsPayload | null>(null);
   const [settingsDraft, setSettingsDraft] = useState<Record<string, unknown>>(
