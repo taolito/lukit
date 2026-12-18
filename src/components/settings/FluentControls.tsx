@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, Search, X } from "lucide-react";
 import { Check } from "lucide-react";
 import type { ThemeMode } from "../../types/config";
 
@@ -192,5 +193,175 @@ export const ThemeThumbCard: React.FC<ThemeThumbCardProps> = ({
         )}
       </div>
     </button>
+  );
+};
+
+
+export interface SearchableComboOption {
+  value: string;
+  label: string;
+  badge?: string;
+  subtitle?: string;
+}
+
+export interface SearchableComboBoxProps {
+  options: SearchableComboOption[];
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  searchPlaceholder?: string;
+  emptyText?: string;
+}
+
+/**
+ * Windows 11 设置风格带搜索框的下拉选择器（Fluent 2 ComboBox）
+ */
+export const SearchableComboBox: React.FC<SearchableComboBoxProps> = ({
+  options,
+  value,
+  onChange,
+  placeholder = "请选择...",
+  searchPlaceholder = "输入关键词筛选...",
+  emptyText = "未找到匹配项",
+}) => {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  const selected = useMemo(
+    () => options.find((o) => o.value === value) ?? null,
+    [options, value]
+  );
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return options.slice(0, 120);
+    return options
+      .filter(
+        (o) =>
+          o.label.toLowerCase().includes(q) ||
+          (o.subtitle && o.subtitle.toLowerCase().includes(q)) ||
+          (o.badge && o.badge.toLowerCase().includes(q)) ||
+          o.value.toLowerCase().includes(q)
+      )
+      .slice(0, 120);
+  }, [options, query]);
+
+  useEffect(() => {
+    if (!open) return;
+    const timer = window.setTimeout(() => searchRef.current?.focus(), 16);
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div
+      ref={rootRef}
+      className={`win-combobox ${open ? "is-open" : ""}`}
+    >
+      <button
+        type="button"
+        className="win-combobox-trigger"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="win-combobox-value">
+          {selected ? (
+            <>
+              {selected.badge && (
+                <span className="win-tag-pill">{selected.badge}</span>
+              )}
+              <span className="win-combobox-value-text">{selected.label}</span>
+            </>
+          ) : (
+            <span className="win-combobox-placeholder">{placeholder}</span>
+          )}
+        </span>
+        <ChevronDown size={14} className="win-combobox-chevron" />
+      </button>
+
+      {open && (
+        <div className="win-combobox-flyout" role="listbox">
+          <div className="win-combobox-search-wrap">
+            <Search size={13} className="win-combobox-search-icon" />
+            <input
+              ref={searchRef}
+              type="text"
+              className="win-combobox-search-input"
+              placeholder={searchPlaceholder}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {query && (
+              <button
+                type="button"
+                className="win-combobox-search-clear"
+                onClick={() => {
+                  setQuery("");
+                  searchRef.current?.focus();
+                }}
+                aria-label="清空筛选"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+          <div className="win-combobox-list">
+            {filtered.length === 0 ? (
+              <div className="win-combobox-empty">{emptyText}</div>
+            ) : (
+              filtered.map((opt) => {
+                const isSelected = opt.value === value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`win-combobox-option ${isSelected ? "is-selected" : ""}`}
+                    onClick={() => {
+                      onChange(opt.value);
+                      setOpen(false);
+                      setQuery("");
+                    }}
+                  >
+                    <div className="win-combobox-option-main">
+                      {opt.badge && (
+                        <span className="win-tag-pill">{opt.badge}</span>
+                      )}
+                      <span className="win-combobox-option-label">
+                        {opt.label}
+                      </span>
+                    </div>
+                    {opt.subtitle && (
+                      <span className="win-combobox-option-sub">
+                        {opt.subtitle}
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   );
 };

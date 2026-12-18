@@ -14,7 +14,6 @@ import {
   FolderOpen,
   GitBranch,
   HardDrive,
-  History,
   Info,
   Keyboard,
   Languages,
@@ -55,6 +54,7 @@ import {
   type ParsedPluginShortcutTarget,
 } from "../utils/shortcuts";
 import {
+  SearchableComboBox,
   SegmentedControl,
   SettingsCard,
   ThemeThumbCard,
@@ -233,17 +233,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // 本地导入快捷方式/应用 & 自定义匹配正则状态
   const [behaviorNotice, setBehaviorNotice] = useState<string | null>(null);
-  const [showAddAppForm, setShowAddAppForm] = useState(false);
-  const [newAppName, setNewAppName] = useState("");
-  const [newAppExec, setNewAppExec] = useState("");
-  const [newAppWorkingDir, setNewAppWorkingDir] = useState("");
-  const [newAppAliases, setNewAppAliases] = useState("");
-  const [newAppArgs, setNewAppArgs] = useState("");
   const [pickingAppFile, setPickingAppFile] = useState(false);
 
   const [searchableTargets, setSearchableTargets] = useState<SearchableTarget[]>([]);
   const [showAddRegexForm, setShowAddRegexForm] = useState(false);
-  const [regexTargetFilter, setRegexTargetFilter] = useState("");
   const [regexTargetId, setRegexTargetId] = useState("");
   const [regexPattern, setRegexPattern] = useState("");
   const [regexNote, setRegexNote] = useState("");
@@ -556,10 +549,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     });
   };
 
-  const handleMaxRecentChange = (maxRecentItems: number) => {
-    onUpdateConfig({ ...config, maxRecentItems });
-  };
-
   const handlePinyinChange = (pinyin: boolean) => {
     onUpdateConfig({
       ...config,
@@ -571,13 +560,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onUpdateConfig({
       ...config,
       search: { ...config.search, regexMatch },
-    });
-  };
-
-  const handleClipboardAutoFillChange = (clipboardAutoFillSeconds: number) => {
-    onUpdateConfig({
-      ...config,
-      search: { ...config.search, clipboardAutoFillSeconds },
     });
   };
 
@@ -634,66 +616,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     };
   }, [showAddRegexForm, regexPattern, regexSample]);
 
-  const filteredTargets = useMemo(() => {
-    const q = regexTargetFilter.trim().toLowerCase();
-    if (!q) return searchableTargets;
-    return searchableTargets.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        t.subtitle.toLowerCase().includes(q) ||
-        t.id.toLowerCase().includes(q)
-    );
-  }, [searchableTargets, regexTargetFilter]);
+  const targetOptions = useMemo(
+    () =>
+      searchableTargets.map((t) => ({
+        value: t.id,
+        label: t.title,
+        badge: t.category === "plugin" ? "插件" : "应用",
+        subtitle: t.subtitle || undefined,
+      })),
+    [searchableTargets]
+  );
 
   const handlePickLocalApp = async () => {
     setPickingAppFile(true);
     try {
       const picked = await invoke<PickedLocalApp | null>("pick_local_app_file");
       if (!picked) return;
-      setNewAppName(picked.name);
-      setNewAppExec(picked.path);
-      setNewAppWorkingDir(picked.workingDir ?? "");
-      setShowAddAppForm(true);
+      const normalizedPath = picked.path.trim().toLowerCase();
+      const existing = (config.customApps ?? []).find(
+        (a) => a.exec.trim().toLowerCase() === normalizedPath
+      );
+      if (existing) {
+        setBehaviorNotice(`「${existing.name}」已在导入列表中`);
+        return;
+      }
+      const entry: CustomAppEntry = {
+        id: `custom:app:${Date.now().toString(36)}`,
+        name: picked.name.trim() || picked.path,
+        exec: picked.path.trim(),
+        args: [],
+        workingDir: picked.workingDir?.trim() || null,
+        aliases: [],
+        description: "",
+      };
+      const nextApps = [...(config.customApps ?? []), entry];
+      await onUpdateConfig({ ...config, customApps: nextApps });
+      setBehaviorNotice(`已导入「${entry.name}」，现在可在主搜索框直接检索打开`);
     } catch (err) {
       setBehaviorNotice(`选择文件失败：${String(err)}`);
     } finally {
       setPickingAppFile(false);
     }
-  };
-
-  const handleSaveCustomApp = async () => {
-    const name = newAppName.trim();
-    const exec = newAppExec.trim();
-    if (!name || !exec) {
-      setBehaviorNotice("请填写应用名称和本地路径");
-      return;
-    }
-    const aliases = newAppAliases
-      .split(/[,，\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const args = newAppArgs
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    const entry: CustomAppEntry = {
-      id: `custom:app:${Date.now().toString(36)}`,
-      name,
-      exec,
-      args,
-      workingDir: newAppWorkingDir.trim() || null,
-      aliases,
-      description: "",
-    };
-    const nextApps = [...(config.customApps ?? []), entry];
-    await onUpdateConfig({ ...config, customApps: nextApps });
-    setNewAppName("");
-    setNewAppExec("");
-    setNewAppWorkingDir("");
-    setNewAppAliases("");
-    setNewAppArgs("");
-    setShowAddAppForm(false);
-    setBehaviorNotice(`已导入「${name}」，现在可在主搜索框直接检索打开`);
   };
 
   const handleDeleteCustomApp = async (entry: CustomAppEntry) => {
@@ -734,7 +697,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const nextRules = [...(config.customRegexRules ?? []), rule];
     await onUpdateConfig({ ...config, customRegexRules: nextRules });
     setRegexTargetId("");
-    setRegexTargetFilter("");
     setRegexPattern("");
     setRegexNote("");
     setRegexSample("");
@@ -1241,31 +1203,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="win-pane-header-text">
                 <h2 className="win-pane-title">检索与索引</h2>
                 <p className="win-pane-subtitle">
-                  控制最近打开磁贴数量、中文拼音检索、插件正则直达与本地应用索引
+                  控制中文拼音检索、插件正则直达与本地应用索引（最近打开数量随窗口宽度自适应）
                 </p>
               </div>
             </header>
-
-            <SettingsCard
-              icon={<History size={16} />}
-              title="最近打开显示上限"
-              description="空输入状态下 7 列正方形瓷贴展示的最近使用项数量"
-              action={
-                <SegmentedControl<number>
-                  value={
-                    [5, 8, 10].includes(config.maxRecentItems)
-                      ? config.maxRecentItems
-                      : 5
-                  }
-                  onChange={handleMaxRecentChange}
-                  options={[
-                    { value: 5, label: "5 项" },
-                    { value: 8, label: "8 项" },
-                    { value: 10, label: "10 项" },
-                  ]}
-                />
-              }
-            />
 
             <SettingsCard
               icon={<Languages size={16} />}
@@ -1289,25 +1230,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   checked={config.search.regexMatch ?? true}
                   onChange={handleRegexMatchChange}
                   ariaLabel="插件正则自动识别"
-                />
-              }
-            />
-
-            <SettingsCard
-              icon={<Clock size={16} />}
-              title="剪贴板自动填充时效"
-              description="唤起 Lukit 时仅自动填入该时间段内最新复制的文本，超时自动忽略"
-              action={
-                <SegmentedControl<number>
-                  value={config.search.clipboardAutoFillSeconds ?? 10}
-                  onChange={handleClipboardAutoFillChange}
-                  options={[
-                    { value: 0, label: "关闭" },
-                    { value: 5, label: "5 秒" },
-                    { value: 10, label: "10 秒" },
-                    { value: 30, label: "30 秒" },
-                    { value: 60, label: "1 分钟" },
-                  ]}
                 />
               }
             />
@@ -1345,115 +1267,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       导入本地快捷方式与应用
                     </div>
                     <div className="win-plugin-shortcuts-desc">
-                      添加任意目录的 .lnk / .exe / 脚本等快捷方式或便携应用，导入后即可在搜索框直接检索打开
+                      选择任意目录的 .lnk / .exe / 脚本等快捷方式或便携应用，选择后即自动加入搜索索引
                     </div>
                   </div>
                 </div>
-                <div className="win-about-actions">
-                  <button
-                    type="button"
-                    className="win-btn-primary"
-                    disabled={pickingAppFile}
-                    onClick={handlePickLocalApp}
-                  >
-                    <FolderOpen size={13} />
-                    <span>{pickingAppFile ? "选择中..." : "选择文件"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="win-btn-secondary"
-                    onClick={() => setShowAddAppForm((v) => !v)}
-                  >
-                    <Plus size={13} />
-                    <span>{showAddAppForm ? "收起" : "手动添加"}</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className="win-btn-primary"
+                  disabled={pickingAppFile}
+                  onClick={handlePickLocalApp}
+                >
+                  <FolderOpen size={13} />
+                  <span>{pickingAppFile ? "选择中..." : "导入文件"}</span>
+                </button>
               </div>
-
-              {showAddAppForm && (
-                <div className="win-custom-form">
-                  <div className="win-custom-form-grid">
-                    <label className="win-field">
-                      <span className="win-field-label">应用名称</span>
-                      <input
-                        className="win-input"
-                        placeholder="例如：微信便携版 / 部署脚本"
-                        value={newAppName}
-                        onChange={(e) => setNewAppName(e.target.value)}
-                      />
-                    </label>
-                    <label className="win-field">
-                      <span className="win-field-label">别名关键词（可选，逗号分隔）</span>
-                      <input
-                        className="win-input"
-                        placeholder="例如：wx, wechat"
-                        value={newAppAliases}
-                        onChange={(e) => setNewAppAliases(e.target.value)}
-                      />
-                    </label>
-                  </div>
-                  <label className="win-field">
-                    <span className="win-field-label">目标路径（.lnk / .exe / .url / 脚本）</span>
-                    <div className="win-input-row">
-                      <input
-                        className="win-input"
-                        placeholder="例如：D:\Tools\App\app.exe 或桌面快捷方式路径"
-                        value={newAppExec}
-                        onChange={(e) => setNewAppExec(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="win-btn-secondary"
-                        disabled={pickingAppFile}
-                        onClick={handlePickLocalApp}
-                      >
-                        浏览
-                      </button>
-                    </div>
-                  </label>
-                  <div className="win-custom-form-grid">
-                    <label className="win-field">
-                      <span className="win-field-label">启动参数（可选）</span>
-                      <input
-                        className="win-input"
-                        placeholder="例如：--profile work"
-                        value={newAppArgs}
-                        onChange={(e) => setNewAppArgs(e.target.value)}
-                      />
-                    </label>
-                    <label className="win-field">
-                      <span className="win-field-label">工作目录（可选）</span>
-                      <input
-                        className="win-input"
-                        placeholder="默认使用目标所在目录"
-                        value={newAppWorkingDir}
-                        onChange={(e) => setNewAppWorkingDir(e.target.value)}
-                      />
-                    </label>
-                  </div>
-                  <div className="win-custom-form-actions">
-                    <button
-                      type="button"
-                      className="win-btn-secondary"
-                      onClick={() => setShowAddAppForm(false)}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="win-btn-primary"
-                      onClick={handleSaveCustomApp}
-                    >
-                      <Save size={13} />
-                      <span>保存并加入索引</span>
-                    </button>
-                  </div>
-                </div>
-              )}
 
               {(config.customApps ?? []).length === 0 ? (
                 <div className="win-plugin-shortcuts-empty">
-                  暂未导入本地快捷方式或应用，点击右上角「选择文件」即可快速添加。
+                  暂未导入本地快捷方式或应用，点击右上角「导入文件」选择后即可自动添加。
                 </div>
               ) : (
                 <div className="win-plugin-shortcuts-list">
@@ -1511,31 +1342,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               {showAddRegexForm && (
                 <div className="win-custom-form">
-                  <div className="win-custom-form-grid">
-                    <label className="win-field">
-                      <span className="win-field-label">筛选目标应用 / 插件</span>
-                      <input
-                        className="win-input"
-                        placeholder="输入名称筛选..."
-                        value={regexTargetFilter}
-                        onChange={(e) => setRegexTargetFilter(e.target.value)}
-                      />
-                    </label>
-                    <label className="win-field">
-                      <span className="win-field-label">绑定目标</span>
-                      <select
-                        className="win-select"
-                        value={regexTargetId}
-                        onChange={(e) => setRegexTargetId(e.target.value)}
-                      >
-                        <option value="">请选择应用或插件...</option>
-                        {filteredTargets.slice(0, 120).map((t) => (
-                          <option key={t.id} value={t.id}>
-                            [{t.category === "plugin" ? "插件" : "应用"}] {t.title}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                  <div className="win-field">
+                    <span className="win-field-label">绑定目标（应用 / 插件）</span>
+                    <SearchableComboBox
+                      options={targetOptions}
+                      value={regexTargetId}
+                      onChange={setRegexTargetId}
+                      placeholder="请选择要绑定的应用或插件..."
+                      searchPlaceholder="输入名称或路径筛选..."
+                      emptyText="未找到匹配的应用或插件"
+                    />
                   </div>
                   <div className="win-custom-form-grid">
                     <label className="win-field">

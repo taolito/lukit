@@ -93,6 +93,21 @@ export function App() {
 
   const [recentItems, setRecentItems] = useState<SearchResult[]>([]);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [adaptiveRecentCount, setAdaptiveRecentCount] = useState<number>(() => {
+    const w = typeof window !== "undefined" ? window.innerWidth : 760;
+    return Math.max(4, Math.min(14, Math.floor((w - 28 + 8) / (92 + 8))));
+  });
+
+  useEffect(() => {
+    const updateCols = () => {
+      const w = window.innerWidth || 760;
+      setAdaptiveRecentCount(
+        Math.max(4, Math.min(14, Math.floor((w - 28 + 8) / (92 + 8))))
+      );
+    };
+    window.addEventListener("resize", updateCols);
+    return () => window.removeEventListener("resize", updateCols);
+  }, []);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -119,7 +134,7 @@ export function App() {
 
   const isGlobalSearch = mode === "search";
   const hasQuery = query.trim().length > 0 || clipboardAttachment !== null;
-  const displayedItems = hasQuery ? searchResults : recentItems;
+  const displayedItems = hasQuery ? searchResults : recentItems.slice(0, adaptiveRecentCount);
 
   const dockedPlugin = useMemo<DockedPluginInfo | null>(() => {
     if (mode === "settings") {

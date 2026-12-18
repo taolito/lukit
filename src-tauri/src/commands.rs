@@ -258,10 +258,11 @@ pub async fn consume_new_clipboard_text(
 
 #[tauri::command]
 pub fn get_recent_items(state: State<'_, AppState>) -> LukitResult<Vec<SearchResult>> {
-    let (recent_ids, limit) = {
+    let recent_ids = {
         let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
-        (cfg.recent_ids.clone(), cfg.max_recent_items.clamp(1, 20))
+        cfg.recent_ids.clone()
     };
+    let limit = 14usize;
     let engine = state
         .search_engine
         .lock()
@@ -284,7 +285,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> LukitResult<Boot
         let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
         cfg.clone()
     };
-    let limit = config.max_recent_items.clamp(1, 20);
+    let limit = 14usize;
     let (recent_items, index_stats) = {
         let engine = state
             .search_engine
