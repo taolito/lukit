@@ -70,33 +70,80 @@ pub struct PluginSidecarSpec {
     pub timeout_ms: Option<u64>,
 }
 
-/// 插件独立窗口声明（如全屏透明遮罩截图取色、底部横条剪贴板、独立悬浮工具窗）
+fn default_window_mode() -> String {
+    "custom".to_string()
+}
+
+/// 插件独立窗口声明（支持预设模式以及自定义屏幕占比、像素尺寸与相对锚点定位）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginWindowSpec {
-    /// "fullscreen-overlay" | "bottom-dock" | "floating"
+    /// "fullscreen-overlay" | "bottom-dock" | "floating" | "custom"（省略时默认 "custom"）
+    #[serde(default = "default_window_mode")]
     pub mode: String,
     /// 独立窗口入口 HTML（默认回退到 manifest.entry 或 "index.html"）
     #[serde(default)]
     pub entry: Option<String>,
-    /// 逻辑宽度（floating 默认 720；bottom-dock 默认屏幕工作区宽）
+    /// 逻辑像素宽度（floating/custom 默认 720；bottom-dock 默认工作区宽度）
     #[serde(default)]
     pub width: Option<f64>,
-    /// 逻辑高度（floating 默认 480；bottom-dock 默认 240）
+    /// 逻辑像素高度（floating/custom 默认 480；bottom-dock 默认 240）
     #[serde(default)]
     pub height: Option<f64>,
+    /// 占据屏幕工作区宽度的百分比（5..=100，优先于 width）
+    #[serde(default)]
+    pub width_percent: Option<f64>,
+    /// 占据屏幕工作区高度的百分比（5..=100，优先于 height）
+    #[serde(default)]
+    pub height_percent: Option<f64>,
+    /// 相对屏幕工作区的锚点："center" | "top" | "bottom" | "left" | "right" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
+    #[serde(default)]
+    pub anchor: Option<String>,
+    /// 相对工作区左上角的逻辑像素 X 坐标
+    #[serde(default)]
+    pub x: Option<f64>,
+    /// 相对工作区左上角的逻辑像素 Y 坐标
+    #[serde(default)]
+    pub y: Option<f64>,
+    /// 相对可用水平空间的百分比位置（0 = 贴左，50 = 居中，100 = 贴右）
+    #[serde(default)]
+    pub x_percent: Option<f64>,
+    /// 相对可用垂直空间的百分比位置（0 = 贴顶，50 = 居中，100 = 贴底）
+    #[serde(default)]
+    pub y_percent: Option<f64>,
+    /// 在锚点/百分比计算基础上的水平微调偏移（逻辑像素）
+    #[serde(default)]
+    pub offset_x: Option<f64>,
+    /// 在锚点/百分比计算基础上的垂直微调偏移（逻辑像素）
+    #[serde(default)]
+    pub offset_y: Option<f64>,
+    /// 贴边锚点距离屏幕边缘的内边距（逻辑像素，0..=200）
+    #[serde(default)]
+    pub margin: Option<f64>,
     /// 是否透明背景（fullscreen-overlay 默认 true）
     #[serde(default)]
     pub transparent: Option<bool>,
     /// 是否置顶（fullscreen-overlay / bottom-dock 默认 true）
     #[serde(default)]
     pub always_on_top: Option<bool>,
-    /// 失焦自动关闭（bottom-dock 默认 true；floating 默认 false）
+    /// 失焦自动隐藏或关闭（bottom-dock 默认 true；floating 默认 false）
     #[serde(default)]
     pub hide_on_blur: Option<bool>,
     /// 打开独立窗口前是否隐藏 Lukit 主窗口（默认 true）
     #[serde(default)]
     pub hide_main_window: Option<bool>,
+    /// 是否显示系统标题栏边框（fullscreen-overlay/bottom-dock 默认 false，floating 默认 true，custom 默认 false）
+    #[serde(default)]
+    pub decorations: Option<bool>,
+    /// 是否允许用户拖拽调整窗口大小
+    #[serde(default)]
+    pub resizable: Option<bool>,
+    /// 是否隐藏任务栏图标
+    #[serde(default)]
+    pub skip_taskbar: Option<bool>,
+    /// 失焦或切换时是否隐藏复用而非销毁 WebView 实例（高频工具窗建议 true）
+    #[serde(default)]
+    pub reusable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +172,9 @@ pub struct PluginManifest {
     pub window_mode: Option<PluginWindowSpec>,
     #[serde(default)]
     pub suggested_shortcut: Option<String>,
+    /// 插件自定义设置页面入口 HTML（如 "settings.html"，可在插件详情中点击打开）
+    #[serde(default, alias = "settingsPage", alias = "settingsMain")]
+    pub settings_entry: Option<String>,
 }
 
 /// 插件功能级摘要（供前端展示并单独绑定全局快捷键）
@@ -140,24 +190,61 @@ pub struct InstalledPluginFeatureSummary {
     pub bound_shortcut: Option<String>,
 }
 
-/// 构造插件/功能级快捷键存储键：插件级为 "<plugin_id>"，功能级为 "<plugin_id>:<feature_code>"
-pub fn format_shortcut_target(plugin_id: &str, feature_code: Option<&str>) -> String {
-    match feature_code.map(str::trim).filter(|s| !s.is_empty()) {
+/// 规范化快捷键打开目标模式："window"（独立窗口）| "main"（主页面）| None（按插件默认策略）
+pub fn normalize_shortcut_open_mode(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("window") | Some("standalone") => Some("window"),
+        Some("main") | Some("inline") | Some("launcher") => Some("main"),
+        _ => None,
+    }
+}
+
+/// 构造插件/功能级快捷键存储键："<plugin_id>[:<feature_code>][@window|@main]"
+pub fn format_shortcut_target_with_mode(
+    plugin_id: &str,
+    feature_code: Option<&str>,
+    open_mode: Option<&str>,
+) -> String {
+    let base = match feature_code.map(str::trim).filter(|s| !s.is_empty()) {
         Some(fc) => format!("{plugin_id}:{fc}"),
         None => plugin_id.to_string(),
+    };
+    match normalize_shortcut_open_mode(open_mode) {
+        Some(mode) => format!("{base}@{mode}"),
+        None => base,
     }
+}
+
+/// 构造插件/功能级快捷键存储键：插件级为 "<plugin_id>"，功能级为 "<plugin_id>:<feature_code>"
+pub fn format_shortcut_target(plugin_id: &str, feature_code: Option<&str>) -> String {
+    format_shortcut_target_with_mode(plugin_id, feature_code, None)
+}
+
+/// 解析快捷键存储键 -> (plugin_id, Option<feature_code>, Option<open_mode>)
+pub fn parse_shortcut_target_full(target: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (base, mode_opt) = if let Some((left, right)) = target.rsplit_once('@') {
+        if let Some(norm) = normalize_shortcut_open_mode(Some(right)) {
+            (left, Some(norm))
+        } else {
+            (target, None)
+        }
+    } else {
+        (target, None)
+    };
+    if let Some((pid, fc)) = base.split_once(':') {
+        let fc_trim = fc.trim();
+        if !fc_trim.is_empty() {
+            return (pid, Some(fc_trim), mode_opt);
+        }
+        return (pid, None, mode_opt);
+    }
+    (base, None, mode_opt)
 }
 
 /// 解析快捷键存储键 -> (plugin_id, Option<feature_code>)
 pub fn parse_shortcut_target(target: &str) -> (&str, Option<&str>) {
-    if let Some((pid, fc)) = target.split_once(':') {
-        let fc_trim = fc.trim();
-        if !fc_trim.is_empty() {
-            return (pid, Some(fc_trim));
-        }
-        return (pid, None);
-    }
-    (target, None)
+    let (pid, fc, _) = parse_shortcut_target_full(target);
+    (pid, fc)
 }
 
 /// 辅助函数：将 PluginManifest 转换为 InstalledPluginSummary（统一包含功能级热键绑定）
@@ -223,6 +310,7 @@ pub fn build_installed_summary(
         has_sidecar: m.sidecar.is_some(),
         window_mode: m.window_mode,
         suggested_shortcut: m.suggested_shortcut,
+        settings_entry: m.settings_entry.filter(|s| !s.trim().is_empty()),
         bound_shortcut,
         features,
     }
@@ -246,6 +334,7 @@ pub struct InstalledPluginSummary {
     pub has_sidecar: bool,
     pub window_mode: Option<PluginWindowSpec>,
     pub suggested_shortcut: Option<String>,
+    pub settings_entry: Option<String>,
     pub bound_shortcut: Option<String>,
     pub features: Vec<InstalledPluginFeatureSummary>,
 }

@@ -166,6 +166,7 @@ pub fn run() {
             commands::set_autostart,
             commands::update_hotkey,
             commands::set_plugin_shortcut,
+            commands::open_plugin_settings_page,
             commands::test_webdav_connection,
             commands::webdav_sync_merge,
             commands::webdav_sync_push,
@@ -229,8 +230,8 @@ pub fn run() {
                         for (target_key, raw_key) in plugin_shortcuts {
                             if let Ok((sc, _)) = hotkey::parse_hotkey(&raw_key) {
                                 if sc == *shortcut {
-                                    let (plugin_id, feature_code_opt) =
-                                        crate::plugin::manifest::parse_shortcut_target(&target_key);
+                                    let (plugin_id, feature_code_opt, open_mode_opt) =
+                                        crate::plugin::manifest::parse_shortcut_target_full(&target_key);
                                     if let Ok(manifest) =
                                         crate::plugin::cache::get_enabled_manifest_cached(
                                             &state.paths,
@@ -244,13 +245,47 @@ pub fn run() {
                                             let effective_spec = matched_feature
                                                 .and_then(|f| f.window_mode.as_ref())
                                                 .or(manifest.window_mode.as_ref());
-                                            if let Some(spec) = effective_spec {
+
+                                            let should_open_window = match open_mode_opt {
+                                                Some("main") => false,
+                                                Some("window") => true,
+                                                _ => effective_spec.is_some(),
+                                            };
+
+                                            if should_open_window {
+                                                let fallback_spec = crate::plugin::manifest::PluginWindowSpec {
+                                                    mode: "custom".to_string(),
+                                                    entry: None,
+                                                    width: Some(720.0),
+                                                    height: Some(480.0),
+                                                    width_percent: None,
+                                                    height_percent: None,
+                                                    anchor: Some("center".to_string()),
+                                                    x: None,
+                                                    y: None,
+                                                    x_percent: None,
+                                                    y_percent: None,
+                                                    offset_x: None,
+                                                    offset_y: None,
+                                                    margin: None,
+                                                    transparent: None,
+                                                    always_on_top: None,
+                                                    hide_on_blur: None,
+                                                    hide_main_window: Some(true),
+                                                    decorations: None,
+                                                    resizable: None,
+                                                    skip_taskbar: None,
+                                                    reusable: None,
+                                                };
+                                                let spec_owned = effective_spec
+                                                    .cloned()
+                                                    .unwrap_or(fallback_spec);
                                                 if commands::manifest_allows_standalone_window(
-                                                    &manifest, &spec.mode,
+                                                    &manifest,
+                                                    &spec_owned.mode,
                                                 ) {
                                                     let app_clone = app.clone();
                                                     let manifest_owned = manifest.clone();
-                                                    let spec_owned = spec.clone();
                                                     let fc_owned =
                                                         feature_code_opt.map(str::to_string);
                                                     tauri::async_runtime::spawn(async move {

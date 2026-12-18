@@ -14,6 +14,7 @@ import {
   Palette,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Tag,
   Wrench,
@@ -54,6 +55,7 @@ interface UnifiedPluginModel {
   hasSidecar: boolean;
   windowMode: PluginWindowSpec | null;
   suggestedShortcut: string | null;
+  settingsEntry: string | null;
   boundShortcut: string | null;
   features: InstalledPluginFeatureSummary[];
   remoteEntry: StorePluginView | null;
@@ -68,6 +70,7 @@ interface LocalImportResult {
 interface PluginStoreViewProps {
   filterQuery: string;
   onOpenPlugin: (pluginId: string, featureCode?: string) => void;
+  onOpenPluginSettings?: (pluginId: string) => void;
   onConfigUpdated?: (next: LukitConfig) => void;
 }
 
@@ -255,7 +258,16 @@ function formatWindowModeLabel(spec: PluginWindowSpec | null): string {
   if (!spec) return "主搜索框停靠模式";
   if (spec.mode === "fullscreen-overlay") return "全屏透明遮罩 (fullscreen-overlay)";
   if (spec.mode === "bottom-dock") return "底部横条停靠 (bottom-dock)";
-  return "独立悬浮窗口 (floating)";
+  if (spec.mode === "floating") return "独立悬浮窗口 (floating)";
+  const sizeParts: string[] = [];
+  if (spec.widthPercent) sizeParts.push(`${spec.widthPercent}%宽`);
+  else if (spec.width) sizeParts.push(`${spec.width}px宽`);
+  if (spec.heightPercent) sizeParts.push(`${spec.heightPercent}%高`);
+  else if (spec.height) sizeParts.push(`${spec.height}px高`);
+  const posPart = spec.anchor ? ` · ${spec.anchor}` : "";
+  return sizeParts.length > 0 || posPart
+    ? `自定义独立窗 (${sizeParts.join("×")}${posPart})`
+    : "自定义独立窗口 (custom)";
 }
 
 function formatKeyEventToHotkey(e: KeyboardEvent): string | null {
@@ -323,6 +335,7 @@ function formatKeyEventToHotkey(e: KeyboardEvent): string | null {
 export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   filterQuery,
   onOpenPlugin,
+  onOpenPluginSettings,
   onConfigUpdated,
 }) => {
   const [activeNav, setActiveNav] = useState<StoreNavKey>("all");
@@ -416,6 +429,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         hasSidecar: Boolean(local?.hasSidecar),
         windowMode: local?.windowMode ?? null,
         suggestedShortcut: local?.suggestedShortcut ?? null,
+        settingsEntry: local?.settingsEntry ?? null,
         boundShortcut: local?.boundShortcut ?? null,
         features: local?.features ?? [],
         remoteEntry: p,
@@ -465,6 +479,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         hasSidecar: Boolean(item.hasSidecar),
         windowMode: item.windowMode ?? null,
         suggestedShortcut: item.suggestedShortcut ?? null,
+        settingsEntry: item.settingsEntry ?? null,
         boundShortcut: item.boundShortcut ?? null,
         features: item.features ?? [],
         remoteEntry: remote,
@@ -899,6 +914,22 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                       <ExternalLink size={13} />
                       <span>打开</span>
                     </button>
+                    {selectedPlugin.settingsEntry && onOpenPluginSettings && (
+                      <button
+                        type="button"
+                        className="fluent-btn"
+                        disabled={!selectedPlugin.enabled}
+                        title={
+                          selectedPlugin.enabled
+                            ? "打开该插件提供的独立设置页面"
+                            : "请先启用该插件"
+                        }
+                        onClick={() => onOpenPluginSettings(selectedPlugin.id)}
+                      >
+                        <SlidersHorizontal size={13} />
+                        <span>插件设置</span>
+                      </button>
+                    )}
                     {selectedPlugin.enabled &&
                     confirmDisableId === selectedPlugin.id ? (
                       <div className="uninstall-confirm-group">
