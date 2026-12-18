@@ -1852,7 +1852,20 @@ pub fn dispatch_plugin_action(
 mod tests {
     use super::*;
     use crate::config::ensure_default_files;
-    use crate::plugin::builtin::{ensure_builtin_plugins, BUILTIN_JSON_FORMATTER_ID};
+
+    const TEST_PLUGIN_ID: &str = "demo-plugin";
+
+    fn seed_test_plugin(paths: &LukitPaths) {
+        let dir = paths.plugin_dir(TEST_PLUGIN_ID);
+        fs::create_dir_all(&dir).expect("create test plugin dir");
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"id":"demo-plugin","name":"Demo","version":"0.1.0","entry":"index.html","permissions":["clipboard.read","fs.read","fs.write"],"features":[]}"#,
+        )
+        .expect("write test manifest");
+        crate::config::save_enabled_plugins(paths, &[TEST_PLUGIN_ID.to_string()])
+            .expect("save enabled plugins");
+    }
 
     #[test]
     fn test_permission_gateway_allows_and_denies() {
@@ -1861,14 +1874,12 @@ mod tests {
         let paths = LukitPaths::from_root(tmp.clone());
 
         ensure_default_files(&paths).expect("defaults");
-        ensure_builtin_plugins(&paths).expect("builtin");
+        seed_test_plugin(&paths);
 
-        assert!(
-            verify_plugin_permission(&paths, BUILTIN_JSON_FORMATTER_ID, "clipboard.read").is_ok()
-        );
+        assert!(verify_plugin_permission(&paths, TEST_PLUGIN_ID, "clipboard.read").is_ok());
         let denied = dispatch_plugin_action(
             &paths,
-            BUILTIN_JSON_FORMATTER_ID,
+            TEST_PLUGIN_ID,
             "shell.exec",
             json!({"command": "echo", "args": ["hi"]}),
         );
@@ -1884,11 +1895,11 @@ mod tests {
         let paths = LukitPaths::from_root(tmp.clone());
 
         ensure_default_files(&paths).expect("defaults");
-        ensure_builtin_plugins(&paths).expect("builtin");
+        seed_test_plugin(&paths);
 
         dispatch_plugin_action(
             &paths,
-            BUILTIN_JSON_FORMATTER_ID,
+            TEST_PLUGIN_ID,
             "fs.write",
             json!({ "data": { "indent": 4 } }),
         )
@@ -1896,7 +1907,7 @@ mod tests {
 
         let read_back = dispatch_plugin_action(
             &paths,
-            BUILTIN_JSON_FORMATTER_ID,
+            TEST_PLUGIN_ID,
             "fs.read",
             json!({}),
         )

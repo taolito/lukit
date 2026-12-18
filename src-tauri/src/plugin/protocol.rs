@@ -180,7 +180,6 @@ fn text_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::config::ensure_default_files;
-    use crate::plugin::builtin::{ensure_builtin_plugins, BUILTIN_JSON_FORMATTER_ID};
 
     #[test]
     fn test_plugin_protocol_serves_file_and_blocks_escape() {
@@ -189,21 +188,27 @@ mod tests {
         let paths = LukitPaths::from_root(tmp.clone());
 
         ensure_default_files(&paths).expect("defaults");
-        ensure_builtin_plugins(&paths).expect("builtin");
+        let plugin_id = "demo-plugin";
+        let plugin_dir = paths.plugin_dir(plugin_id);
+        fs::create_dir_all(&plugin_dir).expect("create test plugin dir");
+        fs::write(plugin_dir.join("index.html"), "<!doctype html><h1>Demo Plugin</h1>")
+            .expect("write index.html");
+        crate::config::save_enabled_plugins(&paths, &[plugin_id.to_string()])
+            .expect("save enabled plugins");
 
         for uri in [
-            format!("plugin://{BUILTIN_JSON_FORMATTER_ID}/index.html"),
-            format!("plugin://localhost/{BUILTIN_JSON_FORMATTER_ID}/index.html"),
-            format!("http://plugin.localhost/{BUILTIN_JSON_FORMATTER_ID}/index.html"),
+            format!("plugin://{plugin_id}/index.html"),
+            format!("plugin://localhost/{plugin_id}/index.html"),
+            format!("http://plugin.localhost/{plugin_id}/index.html"),
         ] {
             let ok_resp = handle_plugin_request(&paths, &uri);
             assert_eq!(ok_resp.status(), StatusCode::OK, "failed for {uri}");
-            assert!(String::from_utf8_lossy(ok_resp.body()).contains("JSON 格式化"));
+            assert!(String::from_utf8_lossy(ok_resp.body()).contains("Demo Plugin"));
         }
 
         let escape_resp = handle_plugin_request(
             &paths,
-            &format!("plugin://{BUILTIN_JSON_FORMATTER_ID}/../config.json"),
+            &format!("plugin://{plugin_id}/../config.json"),
         );
         assert_eq!(escape_resp.status(), StatusCode::FORBIDDEN);
 

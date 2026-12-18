@@ -26,7 +26,6 @@ use crate::clipboard_history::{spawn_clipboard_watcher, ClipboardHistoryStore};
 use crate::commands::{spawn_background_app_scan, AppState};
 use crate::config::{ensure_default_files, load_config, load_enabled_plugins};
 use crate::paths::LukitPaths;
-use crate::plugin::builtin::ensure_builtin_plugins;
 use crate::plugin::manifest::build_indexed_plugins;
 use crate::plugin::protocol::handle_plugin_request;
 use crate::search::engine::{builtin_items, IndexedItem, SearchEngine};
@@ -85,21 +84,6 @@ pub fn run() {
 
     if let Err(err) = ensure_default_files(&paths) {
         eprintln!("[lukit] failed to initialize ~/.lukit/ defaults: {err}");
-    }
-    // 若内置插件已存在则延后至后台校验，缩短冷启动阻塞路径
-    let builtin_ready = paths
-        .plugin_dir("json-formatter")
-        .join("manifest.json")
-        .exists();
-    if !builtin_ready {
-        if let Err(err) = ensure_builtin_plugins(&paths) {
-            eprintln!("[lukit] failed to install built-in example plugin: {err}");
-        }
-    } else {
-        let bg_paths = paths.clone();
-        std::thread::spawn(move || {
-            let _ = ensure_builtin_plugins(&bg_paths);
-        });
     }
 
     let initial_config = load_config(&paths);
