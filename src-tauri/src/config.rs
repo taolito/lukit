@@ -64,7 +64,7 @@ fn default_max_plugin_sync_kb() -> usize {
     DEFAULT_MAX_PLUGIN_SYNC_KB
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowConfig {
     pub width: u32,
@@ -86,7 +86,7 @@ impl Default for WindowConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchConfig {
     #[serde(default = "default_true")]

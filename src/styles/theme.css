@@ -2370,6 +2370,21 @@ body,
   gap: 7px;
 }
 
+.win-sync-manual-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.win-sync-manual-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
 .win-sync-key-row {
   display: flex;
   align-items: center;

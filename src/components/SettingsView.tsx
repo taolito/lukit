@@ -51,6 +51,10 @@ interface SyncReport {
   totalBytes: number;
   remoteUrl: string;
   skipped?: boolean;
+  localUpdated?: boolean;
+  remotePushed?: boolean;
+  mergedFields?: number;
+  autoInstalledPlugins?: string[];
   missingPlugins?: string[];
 }
 
@@ -285,12 +289,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     config.webdav?.s3SecretKey ?? ""
   );
 
-  const [syncBusy, setSyncBusy] = useState<"push" | "pull" | null>(null);
+  const [syncBusy, setSyncBusy] = useState<"sync" | "push" | "pull" | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [showAdvancedSync, setShowAdvancedSync] = useState(false);
 
   // 关键操作二次确认状态
   const [confirmPullSync, setConfirmPullSync] = useState(false);
+  const [confirmPushSync, setConfirmPushSync] = useState(false);
   const [confirmClearKey, setConfirmClearKey] = useState(false);
 
   const [encStatus, setEncStatus] = useState<SyncEncryptionStatus | null>(null);
@@ -517,14 +522,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return;
     }
 
+    setSyncBusy("sync");
+    setSyncNotice(null);
+    try {
+      const resp = await invoke<PullSyncResponse>("webdav_sync_merge");
+      onApplyRemoteConfig(resp.config);
+      const r = resp.report;
+      const installed = r.autoInstalledPlugins ?? [];
+      const missing = r.missingPlugins ?? [];
+      const installedTip =
+        installed.length > 0 ? `，已自动补装插件：${installed.join("、")}` : "";
+      const missingTip =
+        missing.length > 0
+          ? `（官方商店未找到：${missing.join("、")}）`
+          : "";
+
+      if (r.skipped && installed.length === 0) {
+        setSyncNotice(`本地与云端配置已是最新，无需变更${missingTip}`);
+      } else if (r.localUpdated && r.remotePushed) {
+        setSyncNotice(
+          `同步完成：已字段级合并 ${r.mergedFields ?? 0} 项变更并推送至云端${installedTip}${missingTip}`
+        );
+      } else if (r.localUpdated) {
+        setSyncNotice(
+          `同步完成：已将云端最新变更合并至本地${installedTip}${missingTip}`
+        );
+      } else if (r.remotePushed) {
+        setSyncNotice(
+          `同步完成：已将本地变更推送至云端（${(r.totalBytes / 1024).toFixed(1)} KB）${installedTip}${missingTip}`
+        );
+      } else {
+        setSyncNotice(`同步完成${installedTip}${missingTip}`);
+      }
+    } catch (err) {
+      setSyncNotice(String(err));
+    } finally {
+      setSyncBusy(null);
+    }
+  };
+
+  const handleConfirmPushSync = async () => {
+    setConfirmPushSync(false);
+    if (activeProtocol !== "webdav" || !davUrl.trim()) {
+      setSyncNotice("强制推送需要已配置的 WebDAV 服务器地址");
+      return;
+    }
     setSyncBusy("push");
     setSyncNotice(null);
     try {
+      await onUpdateConfig({
+        ...config,
+        webdav: buildMergedWebDav({ enabled: true }),
+      });
       const report = await invoke<SyncReport>("webdav_sync_push");
       const refreshed = await invoke<LukitConfig>("get_config");
       onApplyRemoteConfig(refreshed);
       setSyncNotice(
-        `WebDAV 同步成功：已上传配置与 ${report.pluginCount} 个插件数据（${(report.totalBytes / 1024).toFixed(1)} KB）`
+        `强制推送成功：已将本地配置与 ${report.pluginCount} 个插件数据覆盖到云端（${(report.totalBytes / 1024).toFixed(1)} KB）`
       );
     } catch (err) {
       setSyncNotice(String(err));
@@ -548,13 +602,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       const resp = await invoke<PullSyncResponse>("webdav_sync_pull");
       onApplyRemoteConfig(resp.config);
+      const installed = resp.report.autoInstalledPlugins ?? [];
       const missing = resp.report.missingPlugins ?? [];
+      const installedTip =
+        installed.length > 0 ? `，已自动补装插件：${installed.join("、")}` : "";
       const missingTip =
         missing.length > 0
-          ? `（本机尚未安装：${missing.join("、")}，可在插件商店补装）`
+          ? `（官方商店未找到：${missing.join("、")}）`
           : "";
       setSyncNotice(
-        `拉取成功：已备份本地快照并恢复配置及 ${resp.report.pluginCount} 个插件同步数据${missingTip}`
+        `拉取成功：已备份本地快照并恢复配置及 ${resp.report.pluginCount} 个插件同步数据${installedTip}${missingTip}`
       );
     } catch (err) {
       setSyncNotice(String(err));
@@ -959,10 +1016,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       className="win-btn-primary"
                       disabled={syncBusy !== null}
                       onClick={handleSyncOrSave}
+                      title="对比本地与云端配置，执行字段级合并并将变更推送到云端"
                     >
-                      <CloudUpload size={13} />
+                      <RefreshCw size={13} />
                       <span>
-                        {syncBusy === "push" ? "同步中..." : "立即同步"}
+                        {syncBusy === "sync" ? "同步中..." : "立即同步"}
                       </span>
                     </button>
                   </div>
@@ -1057,9 +1115,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="win-sync-schedule-desc">
                       {autoSyncEnabled
                         ? activeProtocol === "webdav"
-                          ? `已开启：每 ${autoSyncIntervalText} 后台静默加密推送至 WebDAV`
+                          ? `已开启：启动时自动检查拉取，每 ${autoSyncIntervalText} 双向合并并补装缺失插件`
                           : `已开启定时配置（每 ${autoSyncIntervalText}），当前协议原生直连接入后自动生效`
-                        : "开启后按设定间隔在后台自动加密推送，无需手动点击"}
+                        : "启用 WebDAV 后启动时会自动检查合并，开启定时后按间隔后台双向同步"}
                     </div>
                   </div>
                   <WinToggleSwitch
@@ -1098,9 +1156,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onClick={() => setShowAdvancedSync((v) => !v)}
                 >
                   {showAdvancedSync
-                    ? "收起凭据与密钥"
+                    ? "收起凭据与拉取/推送"
                     : activeProtocol === "webdav"
-                      ? "账号密码 / 拉取 / 主密钥"
+                      ? "账号密码 / 拉取与推送 / 主密钥"
                       : "访问令牌 / 本机主密钥"}
                 </button>
               </div>
@@ -1108,52 +1166,101 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {showAdvancedSync && (
                 <div className="win-sync-advanced">
                   {activeProtocol === "webdav" && (
-                    <div className="win-sync-cred-grid">
-                      <input
-                        type="text"
-                        className="win-mono-input"
-                        value={davUser}
-                        onChange={(e) => setDavUser(e.target.value)}
-                        placeholder="WebDAV 账号"
-                        spellCheck={false}
-                      />
-                      <input
-                        type="password"
-                        className="win-mono-input"
-                        value={davPass}
-                        onChange={(e) => setDavPass(e.target.value)}
-                        placeholder="WebDAV 应用密码"
-                      />
-                      {confirmPullSync ? (
-                        <div className="win-confirm-inline">
-                          <button
-                            type="button"
-                            className="win-btn-warn"
-                            disabled={syncBusy !== null}
-                            onClick={handleConfirmPullSync}
-                          >
-                            {syncBusy === "pull" ? "恢复中..." : "确认覆盖本地"}
-                          </button>
-                          <button
-                            type="button"
-                            className="win-btn-secondary"
-                            onClick={() => setConfirmPullSync(false)}
-                          >
-                            取消
-                          </button>
+                    <>
+                      <div className="win-sync-two-col">
+                        <input
+                          type="text"
+                          className="win-mono-input"
+                          value={davUser}
+                          onChange={(e) => setDavUser(e.target.value)}
+                          placeholder="WebDAV 账号"
+                          spellCheck={false}
+                        />
+                        <input
+                          type="password"
+                          className="win-mono-input"
+                          value={davPass}
+                          onChange={(e) => setDavPass(e.target.value)}
+                          placeholder="WebDAV 应用密码"
+                        />
+                      </div>
+                      <div className="win-sync-manual-row">
+                        <span className="win-sync-scope-label">
+                          手动覆盖操作
+                        </span>
+                        <div className="win-sync-manual-actions">
+                          {confirmPullSync ? (
+                            <div className="win-confirm-inline">
+                              <button
+                                type="button"
+                                className="win-btn-warn"
+                                disabled={syncBusy !== null}
+                                onClick={handleConfirmPullSync}
+                              >
+                                {syncBusy === "pull"
+                                  ? "拉取中..."
+                                  : "确认覆盖本地"}
+                              </button>
+                              <button
+                                type="button"
+                                className="win-btn-secondary"
+                                onClick={() => setConfirmPullSync(false)}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="win-btn-secondary"
+                              disabled={syncBusy !== null}
+                              onClick={() => {
+                                setConfirmPushSync(false);
+                                setConfirmPullSync(true);
+                              }}
+                            >
+                              <CloudDownload size={13} />
+                              <span>拉取覆盖本地</span>
+                            </button>
+                          )}
+
+                          {confirmPushSync ? (
+                            <div className="win-confirm-inline">
+                              <button
+                                type="button"
+                                className="win-btn-warn"
+                                disabled={syncBusy !== null}
+                                onClick={handleConfirmPushSync}
+                              >
+                                {syncBusy === "push"
+                                  ? "推送中..."
+                                  : "确认覆盖云端"}
+                              </button>
+                              <button
+                                type="button"
+                                className="win-btn-secondary"
+                                onClick={() => setConfirmPushSync(false)}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="win-btn-secondary"
+                              disabled={syncBusy !== null}
+                              onClick={() => {
+                                setConfirmPullSync(false);
+                                setConfirmPushSync(true);
+                              }}
+                            >
+                              <CloudUpload size={13} />
+                              <span>推送覆盖云端</span>
+                            </button>
+                          )}
                         </div>
-                      ) : (
-                        <button
-                          type="button"
-                          className="win-btn-secondary"
-                          disabled={syncBusy !== null}
-                          onClick={() => setConfirmPullSync(true)}
-                        >
-                          <CloudDownload size={13} />
-                          <span>拉取恢复</span>
-                        </button>
-                      )}
-                    </div>
+                      </div>
+                    </>
                   )}
 
                   {activeProtocol === "git" && (

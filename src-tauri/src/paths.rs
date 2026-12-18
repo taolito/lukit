@@ -52,6 +52,11 @@ impl LukitPaths {
         self.root.join("sync-key.json")
     }
 
+    /// 上次同步完成时的基准快照（用于字段级三方合并，仅存本地）
+    pub fn sync_base_path(&self) -> PathBuf {
+        self.root.join("sync-base.json")
+    }
+
     /// 宿主隔离加密托管的插件凭证库（仅存本地，永不上传 WebDAV）
     pub fn secrets_vault_path(&self) -> PathBuf {
         self.root.join("secrets.vault.json")

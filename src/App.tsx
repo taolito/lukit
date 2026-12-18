@@ -439,18 +439,21 @@ export function App() {
       unlistenLaunchErr = fn;
     });
 
-    let unlistenSyncConflict: (() => void) | undefined;
+    let unlistenSyncNotice: (() => void) | undefined;
     listen<LukitConfig>("lukit:auto-sync-completed", (event) => {
       if (event.payload) {
         setConfig(event.payload);
+        loadRecent();
       }
     }).then((fn) => {
       unlistenAutoSync = fn;
     });
-    listen<string>("lukit:auto-sync-conflict", (event) => {
-      flashStatus(event.payload || "检测到云端配置更新，已暂停自动覆盖", 6000);
+    listen<string>("lukit:sync-notice", (event) => {
+      if (event.payload) {
+        flashStatus(event.payload, 5000);
+      }
     }).then((fn) => {
-      unlistenSyncConflict = fn;
+      unlistenSyncNotice = fn;
     });
 
     return () => {
@@ -460,7 +463,7 @@ export function App() {
       unlistenOpenPlugin?.();
       unlistenLaunchErr?.();
       unlistenAutoSync?.();
-      unlistenSyncConflict?.();
+      unlistenSyncNotice?.();
     };
   }, [loadRecent, runSearch, syncWindowHeight, checkNewClipboard, flashStatus]);
 
