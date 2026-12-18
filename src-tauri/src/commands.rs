@@ -27,7 +27,7 @@ use crate::plugin::manifest::{
 use crate::plugin::protocol::build_plugin_entry_url;
 use crate::scanner;
 use crate::secrets::{self, SecretMetadata};
-use crate::search::engine::{SearchEngine, SearchOptions, SearchResult};
+use crate::search::engine::{SearchEngine, SearchOptions, SearchResult, SearchableTarget};
 use crate::store::{
     download_and_install_plugin, fetch_default_store_catalog, StoreCatalogResponse, StorePluginEntry,
 };
@@ -366,12 +366,146 @@ pub fn get_config(state: State<'_, AppState>) -> LukitResult<LukitConfig> {
 #[tauri::command]
 pub fn update_config(
     config: LukitConfig,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
     save_config(&state.paths, &config)?;
-    let mut guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
-    *guard = config.clone();
+    let (custom_apps_changed, regex_rules_changed) = {
+        let mut guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        let apps_changed = guard.custom_apps != config.custom_apps;
+        let rules_changed = guard.custom_regex_rules != config.custom_regex_rules;
+        *guard = config.clone();
+        (apps_changed, rules_changed)
+    };
+    if custom_apps_changed || regex_rules_changed {
+        let app_count = {
+            let mut engine = state
+                .search_engine
+                .lock()
+                .map_err(|_| LukitError::StateLock)?;
+            if custom_apps_changed {
+                engine.merge_custom_apps(&config.custom_apps);
+            }
+            if regex_rules_changed {
+                engine.set_custom_regex_rules(&config.custom_regex_rules);
+            }
+            engine.app_count()
+        };
+        window::emit_index_updated(&app, app_count);
+    }
     Ok(config)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedLocalApp {
+    pub path: String,
+    pub name: String,
+    pub working_dir: Option<String>,
+}
+
+/// 打开系统原生文件选择器，挑选本地快捷方式或可执行应用
+#[tauri::command]
+pub async fn pick_local_app_file() -> LukitResult<Option<PickedLocalApp>> {
+    let picked = tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "windows")]
+        let filters = vec![
+            crate::plugin::gateway::FileDialogFilter {
+                name: "快捷方式与应用".to_string(),
+                extensions: vec![
+                    "lnk".to_string(),
+                    "exe".to_string(),
+                    "url".to_string(),
+                    "bat".to_string(),
+                    "cmd".to_string(),
+                    "ps1".to_string(),
+                    "msc".to_string(),
+                ],
+            },
+            crate::plugin::gateway::FileDialogFilter {
+                name: "所有文件".to_string(),
+                extensions: vec!["*".to_string()],
+            },
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let filters = vec![crate::plugin::gateway::FileDialogFilter {
+            name: "所有文件".to_string(),
+            extensions: vec!["*".to_string()],
+        }];
+        crate::plugin::gateway::pick_open_file(Some("选择本地快捷方式或应用程序"), &filters)
+    })
+    .await
+    .map_err(|e| LukitError::Io(std::io::Error::other(e.to_string())))??;
+
+    Ok(picked.map(|p| {
+        let name = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| p.display().to_string());
+        let working_dir = p.parent().map(|d| d.display().to_string());
+        PickedLocalApp {
+            path: p.display().to_string(),
+            name,
+            working_dir,
+        }
+    }))
+}
+
+/// 列出当前可绑定自定义匹配正则的所有应用与插件
+#[tauri::command]
+pub fn list_searchable_targets(
+    state: State<'_, AppState>,
+) -> LukitResult<Vec<SearchableTarget>> {
+    let engine = state
+        .search_engine
+        .lock()
+        .map_err(|_| LukitError::StateLock)?;
+    Ok(engine.list_searchable_targets())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegexValidationResult {
+    pub valid: bool,
+    pub error: Option<String>,
+    pub matched: Option<bool>,
+}
+
+/// 校验 Rust 正则语法并可选测试示例文本是否命中
+#[tauri::command]
+pub fn validate_regex_pattern(
+    pattern: String,
+    sample: Option<String>,
+) -> RegexValidationResult {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return RegexValidationResult {
+            valid: false,
+            error: Some("正则表达式不能为空".to_string()),
+            matched: None,
+        };
+    }
+    match regex::Regex::new(trimmed) {
+        Ok(re) => {
+            let matched = sample
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| re.is_match(s));
+            RegexValidationResult {
+                valid: true,
+                error: None,
+                matched,
+            }
+        }
+        Err(err) => RegexValidationResult {
+            valid: false,
+            error: Some(format!("正则语法错误：{err}")),
+            matched: None,
+        },
+    }
 }
 
 #[tauri::command]
@@ -961,6 +1095,10 @@ fn apply_synced_runtime_changes(
     next_cfg: &LukitConfig,
 ) {
     let _ = hot_reload_plugins(app, state);
+    if let Ok(mut engine) = state.search_engine.lock() {
+        engine.merge_custom_apps(&next_cfg.custom_apps);
+        engine.set_custom_regex_rules(&next_cfg.custom_regex_rules);
+    }
     #[cfg(desktop)]
     {
         if next_cfg.shortcut != prev_cfg.shortcut

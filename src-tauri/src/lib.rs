@@ -114,7 +114,9 @@ pub fn run() {
         }
     }
 
-    let search_engine = SearchEngine::from_indexed(initial_indexed);
+    let mut search_engine = SearchEngine::from_indexed(initial_indexed);
+    search_engine.merge_custom_apps(&initial_config.custom_apps);
+    search_engine.set_custom_regex_rules(&initial_config.custom_regex_rules);
     let clipboard_history = ClipboardHistoryStore::load_or_init(paths.clone());
     let clipboard_watcher_store = clipboard_history.clone();
     let protocol_paths = paths.clone();
@@ -145,6 +147,9 @@ pub fn run() {
             commands::rescan_apps,
             commands::get_config,
             commands::update_config,
+            commands::pick_local_app_file,
+            commands::list_searchable_targets,
+            commands::validate_regex_pattern,
             commands::get_app_info,
             commands::check_app_update,
             commands::open_external_url,

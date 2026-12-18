@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::{
+use crate::config::{CustomRegexRule, 
     load_enabled_plugins, save_config, save_enabled_plugins, write_json_atomic, LukitConfig,
     SearchConfig, WebDavConfig, WindowConfig,
 };
@@ -56,6 +56,8 @@ pub struct SyncableAppConfig {
     pub color_scheme: String,
     pub window: WindowConfig,
     pub plugin_shortcuts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub custom_regex_rules: Vec<CustomRegexRule>,
 }
 
 impl From<&LukitConfig> for SyncableAppConfig {
@@ -74,6 +76,7 @@ impl From<&LukitConfig> for SyncableAppConfig {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
+            custom_regex_rules: cfg.custom_regex_rules.clone(),
         }
     }
 }
@@ -686,6 +689,13 @@ pub fn merge_sync_bundles(
             prefer_remote,
             &mut merged_fields,
         ),
+        custom_regex_rules: merge_scalar(
+            bc.map(|c| &c.custom_regex_rules),
+            &lc.custom_regex_rules,
+            &rc.custom_regex_rules,
+            prefer_remote,
+            &mut merged_fields,
+        ),
     };
 
     let enabled_plugins = merge_enabled_plugins(
@@ -779,6 +789,7 @@ fn apply_syncable_config(current_cfg: &LukitConfig, syncable: &SyncableAppConfig
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    merged.custom_regex_rules = syncable.custom_regex_rules.clone();
     merged
 }
 
@@ -1371,6 +1382,7 @@ mod tests {
                 color_scheme: "fluent".to_string(),
                 window: WindowConfig::default(),
                 plugin_shortcuts,
+                custom_regex_rules: Vec::new(),
             },
             enabled_plugins: vec!["p-base".to_string(), "p-old".to_string()],
             plugin_sync_data,
