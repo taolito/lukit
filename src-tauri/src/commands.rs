@@ -946,6 +946,24 @@ pub struct PullSyncResponse {
     pub report: SyncReport,
 }
 
+/// 同步落盘后统一刷新插件索引，并在全局快捷键或插件快捷键变更时重新注册
+fn apply_synced_runtime_changes(
+    app: &AppHandle,
+    state: &AppState,
+    prev_cfg: &LukitConfig,
+    next_cfg: &LukitConfig,
+) {
+    let _ = hot_reload_plugins(app, state);
+    #[cfg(desktop)]
+    {
+        if next_cfg.shortcut != prev_cfg.shortcut
+            || next_cfg.plugin_shortcuts != prev_cfg.plugin_shortcuts
+        {
+            let _ = reregister_all_shortcuts(app, next_cfg);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn webdav_sync_merge(
     app: AppHandle,
@@ -964,15 +982,7 @@ pub async fn webdav_sync_merge(
     }
 
     if report.local_updated || !report.auto_installed_plugins.is_empty() {
-        let _ = hot_reload_plugins(&app, &state);
-        #[cfg(desktop)]
-        {
-            if merged.shortcut != current_cfg.shortcut
-                || merged.plugin_shortcuts != current_cfg.plugin_shortcuts
-            {
-                let _ = reregister_all_shortcuts(&app, &merged);
-            }
-        }
+        apply_synced_runtime_changes(&app, &state, &current_cfg, &merged);
     }
 
     Ok(PullSyncResponse {
@@ -998,16 +1008,7 @@ pub async fn webdav_sync_pull(
         *guard = merged.clone();
     }
 
-    // 热重载启用插件索引，并在快捷键变化时动态重新注册
-    let _ = hot_reload_plugins(&app, &state);
-    #[cfg(desktop)]
-    {
-        if merged.shortcut != current_cfg.shortcut
-            || merged.plugin_shortcuts != current_cfg.plugin_shortcuts
-        {
-            let _ = reregister_all_shortcuts(&app, &merged);
-        }
-    }
+    apply_synced_runtime_changes(&app, &state, &current_cfg, &merged);
 
     Ok(PullSyncResponse {
         config: merged,
@@ -1350,15 +1351,7 @@ fn apply_background_smart_sync(
     }
 
     if report.local_updated || !report.auto_installed_plugins.is_empty() {
-        let _ = hot_reload_plugins(app, &state);
-        #[cfg(desktop)]
-        {
-            if merged.shortcut != current_cfg.shortcut
-                || merged.plugin_shortcuts != current_cfg.plugin_shortcuts
-            {
-                let _ = reregister_all_shortcuts(app, &merged);
-            }
-        }
+        apply_synced_runtime_changes(app, &state, current_cfg, &merged);
     }
 
     if !report.skipped {

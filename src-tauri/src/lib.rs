@@ -253,33 +253,11 @@ pub fn run() {
                                             };
 
                                             if should_open_window {
-                                                let fallback_spec = crate::plugin::manifest::PluginWindowSpec {
-                                                    mode: "custom".to_string(),
-                                                    entry: None,
-                                                    width: Some(720.0),
-                                                    height: Some(480.0),
-                                                    width_percent: None,
-                                                    height_percent: None,
-                                                    anchor: Some("center".to_string()),
-                                                    x: None,
-                                                    y: None,
-                                                    x_percent: None,
-                                                    y_percent: None,
-                                                    offset_x: None,
-                                                    offset_y: None,
-                                                    margin: None,
-                                                    transparent: None,
-                                                    always_on_top: None,
-                                                    hide_on_blur: None,
-                                                    hide_main_window: Some(true),
-                                                    decorations: None,
-                                                    resizable: None,
-                                                    skip_taskbar: None,
-                                                    reusable: None,
-                                                };
                                                 let spec_owned = effective_spec
                                                     .cloned()
-                                                    .unwrap_or(fallback_spec);
+                                                    .unwrap_or_else(
+                                                        crate::plugin::manifest::PluginWindowSpec::default_custom,
+                                                    );
                                                 if commands::manifest_allows_standalone_window(
                                                     &manifest,
                                                     &spec_owned.mode,

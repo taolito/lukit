@@ -789,7 +789,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
         SearchItem {
             id: "cmd:plugin-store".into(),
             title: "插件商店".into(),
-            subtitle: "多源发现、SHA-256 校验安装与商店源管理".into(),
+            subtitle: "官方插件发现、SHA-256 校验安装与本地插件管理".into(),
             category: ItemCategory::Command,
             icon: "store".into(),
             aliases: vec!["store".into(), "plugins".into(), "商店".into(), "扩展".into()],

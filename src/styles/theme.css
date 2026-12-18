@@ -2364,12 +2364,6 @@ body,
   border-top: 1px solid var(--stroke-divider);
 }
 
-.win-sync-cred-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr auto;
-  gap: 7px;
-}
-
 .win-sync-manual-row {
   display: flex;
   align-items: center;
