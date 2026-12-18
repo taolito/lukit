@@ -147,11 +147,10 @@ pub fn build_plugin_window_label(plugin_id: &str, suffix: Option<&str>) -> Strin
 pub fn validate_window_mode(mode: &str) -> LukitResult<&'static str> {
     match mode.trim() {
         "fullscreen-overlay" => Ok("fullscreen-overlay"),
-        "bottom-dock" => Ok("bottom-dock"),
         "floating" => Ok("floating"),
         "custom" | "" => Ok("custom"),
         other => Err(LukitError::InvalidPluginAction(format!(
-            "不支持的独立窗口模式：{other}（支持 fullscreen-overlay / bottom-dock / floating / custom）"
+            "不支持的独立窗口模式：{other}（支持 fullscreen-overlay / floating / custom）"
         ))),
     }
 }
@@ -184,6 +183,14 @@ fn find_cursor_monitor_from_app(app: &AppHandle) -> Option<Monitor> {
     app.primary_monitor().ok().flatten()
 }
 
+fn find_cursor_position_from_app(app: &AppHandle) -> Option<(i32, i32)> {
+    let win = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .or_else(|| app.webview_windows().into_values().next())?;
+    let pos = win.cursor_position().ok()?;
+    Some((pos.x.round() as i32, pos.y.round() as i32))
+}
+
 /// 根据独立窗口模式与自定义布局声明（百分比尺寸 / 逻辑像素 / 相对锚点 / 百分比坐标 / 边距偏移）计算物理位置与尺寸
 #[allow(clippy::too_many_arguments)]
 pub fn compute_plugin_window_rect_with_layout(
@@ -198,6 +205,7 @@ pub fn compute_plugin_window_rect_with_layout(
     work_h: u32,
     scale: f64,
     layout: &WindowLayoutSpec,
+    cursor_pos: Option<(i32, i32)>,
 ) -> (i32, i32, u32, u32) {
     let safe_scale = if scale.is_finite() && scale > 0.25 {
         scale
@@ -222,12 +230,10 @@ pub fn compute_plugin_window_rect_with_layout(
 
     let default_w = match mode {
         "fullscreen-overlay" => mon_w.max(320),
-        "bottom-dock" => safe_work_w,
         _ => (720.0 * safe_scale).round() as u32,
     };
     let default_h = match mode {
         "fullscreen-overlay" => mon_h.max(240),
-        "bottom-dock" => (240.0 * safe_scale).round() as u32,
         _ => (480.0 * safe_scale).round() as u32,
     };
 
@@ -255,42 +261,58 @@ pub fn compute_plugin_window_rect_with_layout(
     let margin_px = (layout.margin.unwrap_or(0.0).clamp(0.0, 200.0) * safe_scale).round() as i32;
     let avail_w = (safe_work_w as i32 - w as i32).max(0);
     let avail_h = (safe_work_h as i32 - h as i32).max(0);
+    let dx = (layout.offset_x.unwrap_or(0.0) * safe_scale).round() as i32;
+    let dy = (layout.offset_y.unwrap_or(0.0) * safe_scale).round() as i32;
     let anchor = layout
         .anchor
         .as_deref()
         .map(str::trim)
         .map(str::to_ascii_lowercase);
 
-    let base_x = if let Some(lx) = layout.x.filter(|v| v.is_finite()) {
-        work_x + (lx * safe_scale).round() as i32
+    let min_x = work_x + margin_px.min(avail_w);
+    let max_x = work_x + (avail_w - margin_px).max(0);
+    let min_y = work_y + margin_px.min(avail_h);
+    let max_y = work_y + (avail_h - margin_px).max(0);
+
+    let final_x = if let Some(lx) = layout.x.filter(|v| v.is_finite()) {
+        work_x + (lx * safe_scale).round() as i32 + dx
     } else if let Some(xp) = layout.x_percent.filter(|v| v.is_finite()) {
-        work_x + ((avail_w as f64) * (xp.clamp(0.0, 100.0) / 100.0)).round() as i32
+        work_x + ((avail_w as f64) * (xp.clamp(0.0, 100.0) / 100.0)).round() as i32 + dx
+    } else if anchor.as_deref() == Some("cursor") {
+        if let Some((cx, _)) = cursor_pos {
+            (cx + dx).clamp(min_x, max_x.max(min_x))
+        } else {
+            work_x + avail_w / 2 + dx
+        }
     } else {
-        match anchor.as_deref() {
-            Some("left" | "top-left" | "bottom-left") => work_x + margin_px.min(avail_w),
-            Some("right" | "top-right" | "bottom-right") => work_x + (avail_w - margin_px).max(0),
+        let base_x = match anchor.as_deref() {
+            Some("left" | "top-left" | "bottom-left") => min_x,
+            Some("right" | "top-right" | "bottom-right") => max_x,
             _ => work_x + avail_w / 2,
-        }
+        };
+        base_x + dx
     };
 
-    let base_y = if let Some(ly) = layout.y.filter(|v| v.is_finite()) {
-        work_y + (ly * safe_scale).round() as i32
+    let final_y = if let Some(ly) = layout.y.filter(|v| v.is_finite()) {
+        work_y + (ly * safe_scale).round() as i32 + dy
     } else if let Some(yp) = layout.y_percent.filter(|v| v.is_finite()) {
-        work_y + ((avail_h as f64) * (yp.clamp(0.0, 100.0) / 100.0)).round() as i32
-    } else {
-        match anchor.as_deref() {
-            Some("top" | "top-left" | "top-right") => work_y + margin_px.min(avail_h),
-            Some("bottom" | "bottom-left" | "bottom-right") => work_y + (avail_h - margin_px).max(0),
-            Some("center" | "left" | "right") => work_y + avail_h / 2,
-            _ if mode == "bottom-dock" => work_y + (avail_h - margin_px).max(0),
-            _ => work_y + avail_h / 2,
+        work_y + ((avail_h as f64) * (yp.clamp(0.0, 100.0) / 100.0)).round() as i32 + dy
+    } else if anchor.as_deref() == Some("cursor") {
+        if let Some((_, cy)) = cursor_pos {
+            (cy + dy).clamp(min_y, max_y.max(min_y))
+        } else {
+            work_y + avail_h / 2 + dy
         }
+    } else {
+        let base_y = match anchor.as_deref() {
+            Some("top" | "top-left" | "top-right") => min_y,
+            Some("bottom" | "bottom-left" | "bottom-right") => max_y,
+            _ => work_y + avail_h / 2,
+        };
+        base_y + dy
     };
 
-    let dx = (layout.offset_x.unwrap_or(0.0) * safe_scale).round() as i32;
-    let dy = (layout.offset_y.unwrap_or(0.0) * safe_scale).round() as i32;
-
-    (base_x + dx, base_y + dy, w, h)
+    (final_x, final_y, w, h)
 }
 
 /// 兼容便捷入口：根据基础位置与宽高计算独立窗口物理坐标
@@ -320,7 +342,7 @@ pub fn compute_plugin_window_rect(
         ..WindowLayoutSpec::default()
     };
     compute_plugin_window_rect_with_layout(
-        mode, mon_x, mon_y, mon_w, mon_h, work_x, work_y, work_w, work_h, scale, &layout,
+        mode, mon_x, mon_y, mon_w, mon_h, work_x, work_y, work_w, work_h, scale, &layout, None,
     )
 }
 
@@ -378,7 +400,7 @@ fn snapshot_window_info(win: &WebviewWindow, mode_hint: &str) -> PluginWindowInf
     }
 }
 
-/// 打开或聚焦插件的独立窗口（支持 fullscreen-overlay / bottom-dock / floating）
+/// 打开或聚焦插件的独立窗口（支持 fullscreen-overlay / floating / custom）
 pub fn open_plugin_window(
     app: &AppHandle,
     plugin_id: &str,
@@ -387,9 +409,39 @@ pub fn open_plugin_window(
     validate_plugin_id(plugin_id)?;
     let mode = validate_window_mode(&opts.mode)?;
     let label = build_plugin_window_label(plugin_id, opts.label_suffix.as_deref());
+    let cursor_pos = find_cursor_position_from_app(app);
 
-    // 若同名独立窗口已存在，直接恢复聚焦
+    // 若同名独立窗口已存在，当窗口处于隐藏态或使用 cursor 锚点时重新定位到当前光标处并聚焦
     if let Some(existing) = app.get_webview_window(&label) {
+        let is_cursor_anchor = opts
+            .layout
+            .anchor
+            .as_deref()
+            .map(|a| a.trim().eq_ignore_ascii_case("cursor"))
+            .unwrap_or(false);
+        if is_cursor_anchor || !existing.is_visible().unwrap_or(false) {
+            if let Some(mon) = find_cursor_monitor_from_app(app) {
+                let pos = mon.position();
+                let size = mon.size();
+                let work = mon.work_area();
+                let (x, y, width, height) = compute_plugin_window_rect_with_layout(
+                    mode,
+                    pos.x,
+                    pos.y,
+                    size.width,
+                    size.height,
+                    work.position.x,
+                    work.position.y,
+                    work.size.width,
+                    work.size.height,
+                    mon.scale_factor(),
+                    &opts.layout,
+                    cursor_pos,
+                );
+                let _ = existing.set_size(Size::Physical(PhysicalSize::new(width, height)));
+                let _ = existing.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+            }
+        }
         let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(snapshot_window_info(&existing, mode));
@@ -454,31 +506,26 @@ pub fn open_plugin_window(
         work_h,
         scale,
         &opts.layout,
+        cursor_pos,
     );
 
     let transparent = match mode {
         "fullscreen-overlay" => true,
-        "bottom-dock" => opts.transparent.unwrap_or(true),
         _ => opts.transparent.unwrap_or(false),
     };
     let always_on_top = match mode {
-        "fullscreen-overlay" | "bottom-dock" => opts.always_on_top.unwrap_or(true),
-        "custom" => opts.always_on_top.unwrap_or(true),
+        "fullscreen-overlay" | "custom" => opts.always_on_top.unwrap_or(true),
         _ => opts.always_on_top.unwrap_or(false),
     };
     let decorations = match mode {
-        "fullscreen-overlay" | "bottom-dock" => false,
+        "fullscreen-overlay" => false,
         "custom" => opts.decorations.unwrap_or(false),
         _ => opts.decorations.unwrap_or(true),
     };
     let resizable = opts.resizable.unwrap_or(mode == "floating");
     let skip_taskbar = opts.skip_taskbar.unwrap_or(mode != "floating");
     let shadow = mode != "fullscreen-overlay";
-    let hide_on_blur = match mode {
-        "bottom-dock" => opts.hide_on_blur.unwrap_or(true),
-        "fullscreen-overlay" => opts.hide_on_blur.unwrap_or(false),
-        _ => opts.hide_on_blur.unwrap_or(false),
-    };
+    let hide_on_blur = opts.hide_on_blur.unwrap_or(false);
 
     let title = opts
         .title
@@ -506,7 +553,7 @@ pub fn open_plugin_window(
         let win_clone = win.clone();
         let reuse_on_blur = opts
             .reusable
-            .unwrap_or_else(|| matches!(mode, "bottom-dock" | "fullscreen-overlay" | "custom"));
+            .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
         win.on_window_event(move |event| {
             if let WindowEvent::Focused(false) = event {
                 if reuse_on_blur {
@@ -637,7 +684,7 @@ pub fn toggle_plugin_window_for_manifest(
     let mode = validate_window_mode(&spec.mode)?;
     let reusable = spec
         .reusable
-        .unwrap_or_else(|| matches!(mode, "bottom-dock" | "fullscreen-overlay" | "custom"));
+        .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
     let layout = WindowLayoutSpec::from_spec(spec);
 
     if let Some(existing) = app.get_webview_window(&target_label) {
@@ -654,6 +701,7 @@ pub fn toggle_plugin_window_for_manifest(
         if spec.hide_main_window.unwrap_or(true) {
             let _ = hide_launcher(app);
         }
+        let cursor_pos = find_cursor_position_from_app(app);
         if let Some(mon) = find_cursor_monitor_from_app(app) {
             let pos = mon.position();
             let size = mon.size();
@@ -670,6 +718,7 @@ pub fn toggle_plugin_window_for_manifest(
                 work.size.height,
                 mon.scale_factor(),
                 &layout,
+                cursor_pos,
             );
             let _ = existing.set_size(Size::Physical(PhysicalSize::new(width, height)));
             let _ = existing.set_position(Position::Physical(PhysicalPosition::new(x, y)));
@@ -865,27 +914,6 @@ mod tests {
             (1920, 0, 2560, 1440)
         );
 
-        // bottom-dock 贴底居中（240 逻辑高 * 1.5 = 360 物理高）
-        assert_eq!(
-            compute_plugin_window_rect(
-                "bottom-dock",
-                0,
-                0,
-                1920,
-                1080,
-                0,
-                0,
-                1920,
-                1040,
-                1.5,
-                None,
-                Some(240.0),
-                None,
-                None
-            ),
-            (0, 680, 1920, 360)
-        );
-
         // floating 默认居中
         assert_eq!(
             compute_plugin_window_rect(
@@ -911,10 +939,10 @@ mod tests {
     #[test]
     fn test_validate_window_mode() {
         assert_eq!(validate_window_mode("fullscreen-overlay").unwrap(), "fullscreen-overlay");
-        assert_eq!(validate_window_mode("bottom-dock").unwrap(), "bottom-dock");
         assert_eq!(validate_window_mode("floating").unwrap(), "floating");
         assert_eq!(validate_window_mode("custom").unwrap(), "custom");
         assert_eq!(validate_window_mode("").unwrap(), "custom");
+        assert!(validate_window_mode("bottom-dock").is_err());
         assert!(validate_window_mode("modal").is_err());
     }
 
@@ -930,7 +958,7 @@ mod tests {
         };
         assert_eq!(
             compute_plugin_window_rect_with_layout(
-                "custom", 0, 0, 2000, 1100, 0, 0, 2000, 1000, 1.0, &layout_bottom
+                "custom", 0, 0, 2000, 1100, 0, 0, 2000, 1000, 1.0, &layout_bottom, None
             ),
             (400, 688, 1200, 300)
         );
@@ -945,7 +973,7 @@ mod tests {
         };
         assert_eq!(
             compute_plugin_window_rect_with_layout(
-                "custom", 0, 0, 1920, 1080, 0, 0, 1920, 1040, 1.0, &layout_tr
+                "custom", 0, 0, 1920, 1080, 0, 0, 1920, 1040, 1.0, &layout_tr, None
             ),
             (1504, 16, 400, 300)
         );
@@ -960,9 +988,34 @@ mod tests {
         };
         assert_eq!(
             compute_plugin_window_rect_with_layout(
-                "custom", 0, 0, 2000, 1000, 0, 0, 2000, 1000, 1.0, &layout_pct
+                "custom", 0, 0, 2000, 1000, 0, 0, 2000, 1000, 1.0, &layout_pct, None
             ),
             (1500, 250, 500, 500)
+        );
+
+        // 鼠标位置锚点 cursor：常规位置 + 偏移
+        let layout_cursor = WindowLayoutSpec {
+            width: Some(300.0),
+            height: Some(200.0),
+            anchor: Some("cursor".to_string()),
+            offset_x: Some(12.0),
+            offset_y: Some(12.0),
+            margin: Some(12.0),
+            ..WindowLayoutSpec::default()
+        };
+        assert_eq!(
+            compute_plugin_window_rect_with_layout(
+                "custom", 0, 0, 1920, 1080, 0, 0, 1920, 1040, 1.0, &layout_cursor, Some((600, 400))
+            ),
+            (612, 412, 300, 200)
+        );
+
+        // 鼠标靠近右下角时自动夹紧在工作区内（不溢出屏幕）
+        assert_eq!(
+            compute_plugin_window_rect_with_layout(
+                "custom", 0, 0, 1920, 1080, 0, 0, 1920, 1040, 1.0, &layout_cursor, Some((1880, 1000))
+            ),
+            (1608, 828, 300, 200)
         );
     }
 }

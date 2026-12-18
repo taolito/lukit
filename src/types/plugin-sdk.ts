@@ -127,10 +127,10 @@ export interface SecretRequestInputResult {
   updatedAt?: number;
 }
 
-export type PluginWindowMode = "fullscreen-overlay" | "bottom-dock" | "floating" | "custom";
+export type PluginWindowMode = "fullscreen-overlay" | "floating" | "custom";
 
 export interface OpenPluginWindowOptions {
-  /** 独立窗口模式：fullscreen-overlay（全屏透明遮罩）/ bottom-dock（底部横条）/ floating（悬浮窗） */
+  /** 独立窗口模式：fullscreen-overlay（全屏透明遮罩）/ floating（悬浮窗）/ custom（自定义几何布局，默认） */
   mode?: PluginWindowMode;
   /** 独立窗口入口 HTML（默认使用 manifest.entry 或 index.html） */
   entry?: string;
@@ -151,6 +151,7 @@ export interface OpenPluginWindowOptions {
   heightPercent?: number;
   anchor?:
     | "center"
+    | "cursor"
     | "top"
     | "bottom"
     | "left"

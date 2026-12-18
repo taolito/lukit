@@ -123,7 +123,6 @@ export function formatWindowModeLabel(spec: PluginWindowSpec | null): string {
   if (!spec) return "主搜索框停靠模式";
   if (spec.mode === "fullscreen-overlay")
     return "全屏透明遮罩 (fullscreen-overlay)";
-  if (spec.mode === "bottom-dock") return "底部横条停靠 (bottom-dock)";
   if (spec.mode === "floating") return "独立悬浮窗口 (floating)";
   const sizeParts: string[] = [];
   if (spec.widthPercent) sizeParts.push(`${spec.widthPercent}%宽`);

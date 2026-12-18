@@ -78,16 +78,16 @@ fn default_window_mode() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginWindowSpec {
-    /// "fullscreen-overlay" | "bottom-dock" | "floating" | "custom"（省略时默认 "custom"）
+    /// "fullscreen-overlay" | "floating" | "custom"（省略时默认 "custom"）
     #[serde(default = "default_window_mode")]
     pub mode: String,
     /// 独立窗口入口 HTML（默认回退到 manifest.entry 或 "index.html"）
     #[serde(default)]
     pub entry: Option<String>,
-    /// 逻辑像素宽度（floating/custom 默认 720；bottom-dock 默认工作区宽度）
+    /// 逻辑像素宽度（floating/custom 默认 720）
     #[serde(default)]
     pub width: Option<f64>,
-    /// 逻辑像素高度（floating/custom 默认 480；bottom-dock 默认 240）
+    /// 逻辑像素高度（floating/custom 默认 480）
     #[serde(default)]
     pub height: Option<f64>,
     /// 占据屏幕工作区宽度的百分比（5..=100，优先于 width）
@@ -96,7 +96,7 @@ pub struct PluginWindowSpec {
     /// 占据屏幕工作区高度的百分比（5..=100，优先于 height）
     #[serde(default)]
     pub height_percent: Option<f64>,
-    /// 相对屏幕工作区的锚点："center" | "top" | "bottom" | "left" | "right" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
+    /// 相对屏幕工作区或鼠标位置的锚点："center" | "cursor" | "top" | "bottom" | "left" | "right" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
     #[serde(default)]
     pub anchor: Option<String>,
     /// 相对工作区左上角的逻辑像素 X 坐标
@@ -123,16 +123,16 @@ pub struct PluginWindowSpec {
     /// 是否透明背景（fullscreen-overlay 默认 true）
     #[serde(default)]
     pub transparent: Option<bool>,
-    /// 是否置顶（fullscreen-overlay / bottom-dock 默认 true）
+    /// 是否置顶（fullscreen-overlay / custom 默认 true）
     #[serde(default)]
     pub always_on_top: Option<bool>,
-    /// 失焦自动隐藏或关闭（bottom-dock 默认 true；floating 默认 false）
+    /// 失焦自动隐藏或关闭（默认 false）
     #[serde(default)]
     pub hide_on_blur: Option<bool>,
     /// 打开独立窗口前是否隐藏 Lukit 主窗口（默认 true）
     #[serde(default)]
     pub hide_main_window: Option<bool>,
-    /// 是否显示系统标题栏边框（fullscreen-overlay/bottom-dock 默认 false，floating 默认 true，custom 默认 false）
+    /// 是否显示系统标题栏边框（fullscreen-overlay/custom 默认 false，floating 默认 true）
     #[serde(default)]
     pub decorations: Option<bool>,
     /// 是否允许用户拖拽调整窗口大小
