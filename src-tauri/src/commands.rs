@@ -1241,6 +1241,163 @@ pub fn set_autostart(
     Ok(cfg.clone())
 }
 
+const APP_REPO_URL: &str = "https://github.com/taolito/lukit";
+const APP_RELEASES_URL: &str = "https://github.com/taolito/lukit/releases";
+const APP_ISSUES_URL: &str = "https://github.com/taolito/lukit/issues";
+const APP_LATEST_RELEASE_API: &str = "https://api.github.com/repos/taolito/lukit/releases/latest";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub name: String,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub repo_url: String,
+    pub releases_url: String,
+    pub issues_url: String,
+    pub license: String,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub has_update: bool,
+    pub release_name: Option<String>,
+    pub release_notes: Option<String>,
+    pub release_url: String,
+    pub published_at: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GithubLatestRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .split(['-', '+'])
+        .next()?
+        .trim();
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    match (parse_semver_tuple(current), parse_semver_tuple(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => candidate.trim().trim_start_matches(['v', 'V'])
+            != current.trim().trim_start_matches(['v', 'V']),
+    }
+}
+
+#[tauri::command]
+pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
+    AppInfo {
+        name: "Lukit".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        repo_url: APP_REPO_URL.to_string(),
+        releases_url: APP_RELEASES_URL.to_string(),
+        issues_url: APP_ISSUES_URL.to_string(),
+        license: "MIT".to_string(),
+        data_dir: state.paths.root.display().to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn check_app_update() -> LukitResult<UpdateCheckResult> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent(format!("Lukit/{current}"))
+        .build()
+        .map_err(LukitError::Network)?;
+
+    let resp = client
+        .get(APP_LATEST_RELEASE_API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| LukitError::SyncError(format!("检查更新失败，无法连接 GitHub：{e}")))?;
+
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        return Ok(UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            has_update: false,
+            release_name: None,
+            release_notes: None,
+            release_url: APP_RELEASES_URL.to_string(),
+            published_at: None,
+            message: "仓库暂未发布正式 Release，当前已是最新开发版本".to_string(),
+        });
+    }
+    if !status.is_success() {
+        return Err(LukitError::SyncError(format!(
+            "检查更新失败（GitHub 返回 HTTP {}）",
+            status.as_u16()
+        )));
+    }
+
+    let release: GithubLatestRelease = resp
+        .json()
+        .await
+        .map_err(|e| LukitError::SyncError(format!("解析版本信息失败：{e}")))?;
+    let latest_clean = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let has_update = is_newer_semver(&current, &latest_clean);
+    let release_url = release
+        .html_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| APP_RELEASES_URL.to_string());
+    let message = if has_update {
+        format!("发现新版本 v{latest_clean}（当前 v{current}）")
+    } else {
+        format!("当前已是最新版本（v{current}）")
+    };
+
+    Ok(UpdateCheckResult {
+        current_version: current,
+        latest_version: Some(latest_clean),
+        has_update,
+        release_name: release.name,
+        release_notes: release.body.map(|b| b.chars().take(600).collect()),
+        release_url,
+        published_at: release.published_at,
+        message,
+    })
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> LukitResult<()> {
+    let safe_url = crate::plugin::gateway::validate_external_url(&url)?;
+    crate::plugin::gateway::open_external_url(&safe_url)
+}
+
 #[tauri::command]
 pub fn open_data_dir(state: State<'_, AppState>) -> LukitResult<()> {
     let dir = &state.paths.root;
@@ -1526,5 +1683,15 @@ mod auto_sync_tests {
         assert!(check_shortcut_conflict(&cfg, Some("toolbox:snap"), "Alt+V").is_err());
         // 同一功能覆盖自身允许
         assert!(check_shortcut_conflict(&cfg, Some(&feat_key), "Alt+V").is_ok());
+    }
+
+    #[test]
+    fn test_semver_update_comparison() {
+        assert!(is_newer_semver("0.1.0", "v0.1.1"));
+        assert!(is_newer_semver("0.1.0", "0.2.0"));
+        assert!(is_newer_semver("0.9.9", "1.0.0"));
+        assert!(!is_newer_semver("0.1.0", "v0.1.0"));
+        assert!(!is_newer_semver("0.2.0", "0.1.9"));
+        assert!(is_newer_semver("0.1.0", "0.1.2-beta.1"));
     }
 }

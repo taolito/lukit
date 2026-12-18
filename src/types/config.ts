@@ -64,6 +64,29 @@ export interface SyncEncryptionStatus {
   maxPluginSyncKb: number;
 }
 
+export interface AppInfo {
+  name: string;
+  version: string;
+  os: string;
+  arch: string;
+  repoUrl: string;
+  releasesUrl: string;
+  issuesUrl: string;
+  license: string;
+  dataDir: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  releaseUrl: string;
+  publishedAt: string | null;
+  message: string;
+}
+
 export interface LukitConfig {
   shortcut: string;
   theme: ThemeMode;
