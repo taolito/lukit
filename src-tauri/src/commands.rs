@@ -722,10 +722,15 @@ pub async fn plugin_invoke(
 
 #[tauri::command]
 pub fn hide_window(app: AppHandle, from_blur: Option<bool>) -> LukitResult<()> {
-    if from_blur.unwrap_or(false)
-        && (window::is_main_window_pinned() || window::is_within_show_grace_period())
-    {
-        return Ok(());
+    if from_blur.unwrap_or(false) {
+        if window::is_main_window_pinned() || window::is_within_show_grace_period() {
+            return Ok(());
+        }
+        if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
+            if window::is_window_foreground_or_owned(&main_win) {
+                return Ok(());
+            }
+        }
     }
     window::hide_launcher(&app)
 }
