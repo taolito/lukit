@@ -29,10 +29,19 @@ import {
 import type {
   LukitConfig,
   MaterialMode,
+  PullSyncResponse,
+  SyncEncryptionStatus,
   SyncProtocol,
+  SyncReport,
   ThemeMode,
 } from "../types/config";
 import type { InstalledPluginSummary } from "../types/store";
+import {
+  formatKeyEventToHotkey,
+  formatOpenModeBadge,
+  parsePluginShortcutTarget,
+  type ParsedPluginShortcutTarget,
+} from "../utils/shortcuts";
 import {
   SegmentedControl,
   SettingsCard,
@@ -46,30 +55,6 @@ type SettingsSection =
   | "sync"
   | "config"
   | "shortcuts";
-
-interface SyncReport {
-  syncedAt: number;
-  pluginCount: number;
-  totalBytes: number;
-  remoteUrl: string;
-  skipped?: boolean;
-  localUpdated?: boolean;
-  remotePushed?: boolean;
-  mergedFields?: number;
-  autoInstalledPlugins?: string[];
-  missingPlugins?: string[];
-}
-
-interface PullSyncResponse {
-  config: LukitConfig;
-  report: SyncReport;
-}
-
-interface SyncEncryptionStatus {
-  configured: boolean;
-  keyFile: string;
-  maxPluginSyncKb: number;
-}
 
 interface SettingsViewProps {
   config: LukitConfig;
@@ -187,84 +172,6 @@ const PROTOCOL_META: Record<
     nativeReady: false,
   },
 };
-
-function formatKeyEventToHotkey(e: KeyboardEvent): string | null {
-  if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) {
-    return null;
-  }
-
-  const mods: string[] = [];
-  if (e.ctrlKey) mods.push("Ctrl");
-  if (e.altKey) mods.push("Alt");
-  if (e.shiftKey) mods.push("Shift");
-  if (e.metaKey) mods.push("Super");
-
-  let keyName: string | null = null;
-  if (e.code === "Space" || e.key === " ") {
-    keyName = "Space";
-  } else if (/^Key[A-Z]$/.test(e.code)) {
-    keyName = e.code.slice(3);
-  } else if (/^Digit[0-9]$/.test(e.code)) {
-    keyName = e.code.slice(5);
-  } else if (/^F([1-9]|1[0-2])$/.test(e.code)) {
-    keyName = e.code;
-  } else if (e.code === "Backquote") {
-    keyName = "`";
-  } else if (e.code === "Minus") {
-    keyName = "-";
-  } else if (e.code === "Equal") {
-    keyName = "=";
-  } else if (e.code === "Tab") {
-    keyName = "Tab";
-  }
-
-  if (!keyName) return null;
-  if (mods.length === 0 && !/^F([1-9]|1[0-2])$/.test(keyName)) {
-    return null;
-  }
-
-  return [...mods, keyName].join("+");
-}
-
-interface ParsedPluginShortcutTarget {
-  targetKey: string;
-  pluginId: string;
-  featureCode: string | null;
-  openMode: "window" | "main" | null;
-  hotkey: string;
-}
-
-function parsePluginShortcutTarget(
-  targetKey: string,
-  hotkey: string
-): ParsedPluginShortcutTarget {
-  let base = targetKey;
-  let openMode: "window" | "main" | null = null;
-  const atIdx = targetKey.lastIndexOf("@");
-  if (atIdx > 0) {
-    const suffix = targetKey.slice(atIdx + 1).trim().toLowerCase();
-    if (suffix === "window" || suffix === "standalone") {
-      openMode = "window";
-      base = targetKey.slice(0, atIdx);
-    } else if (suffix === "main" || suffix === "inline" || suffix === "launcher") {
-      openMode = "main";
-      base = targetKey.slice(0, atIdx);
-    }
-  }
-  const colonIdx = base.indexOf(":");
-  if (colonIdx > 0) {
-    const pluginId = base.slice(0, colonIdx);
-    const featureCode = base.slice(colonIdx + 1).trim() || null;
-    return { targetKey, pluginId, featureCode, openMode, hotkey };
-  }
-  return { targetKey, pluginId: base, featureCode: null, openMode, hotkey };
-}
-
-function formatOpenModeBadge(mode: "window" | "main" | null): string {
-  if (mode === "window") return "独立窗口";
-  if (mode === "main") return "主页面";
-  return "默认";
-}
 
 function formatTimestamp(unixSecs: number | null): string {
   if (!unixSecs) return "尚未执行云端同步";

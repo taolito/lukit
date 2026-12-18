@@ -39,6 +39,30 @@ export interface WebDavConfig {
   s3SecretKey: string;
 }
 
+export interface SyncReport {
+  syncedAt: number;
+  pluginCount: number;
+  totalBytes: number;
+  remoteUrl: string;
+  skipped?: boolean;
+  localUpdated?: boolean;
+  remotePushed?: boolean;
+  mergedFields?: number;
+  autoInstalledPlugins?: string[];
+  missingPlugins?: string[];
+}
+
+export interface PullSyncResponse {
+  config: LukitConfig;
+  report: SyncReport;
+}
+
+export interface SyncEncryptionStatus {
+  configured: boolean;
+  keyFile: string;
+  maxPluginSyncKb: number;
+}
+
 export interface LukitConfig {
   shortcut: string;
   theme: ThemeMode;

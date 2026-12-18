@@ -328,6 +328,17 @@
           return invoke("sync.quota");
         },
       },
+      shortcuts: {
+        list: function () {
+          return invoke("shortcuts.list");
+        },
+        bind: function (opts) {
+          return invoke("shortcuts.bind", opts || {});
+        },
+        unbind: function (opts) {
+          return invoke("shortcuts.unbind", opts || {});
+        },
+      },
       crypto: {
         encrypt: function (plaintext) {
           return invoke("crypto.encrypt", { plaintext: plaintext });

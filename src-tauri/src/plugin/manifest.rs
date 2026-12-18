@@ -146,6 +146,36 @@ pub struct PluginWindowSpec {
     pub reusable: Option<bool>,
 }
 
+impl PluginWindowSpec {
+    /// 构造默认居中自定义独立窗口规格（720×480，打开前隐藏主搜索框）
+    pub fn default_custom() -> Self {
+        Self {
+            mode: default_window_mode(),
+            entry: None,
+            width: Some(720.0),
+            height: Some(480.0),
+            width_percent: None,
+            height_percent: None,
+            anchor: Some("center".to_string()),
+            x: None,
+            y: None,
+            x_percent: None,
+            y_percent: None,
+            offset_x: None,
+            offset_y: None,
+            margin: None,
+            transparent: None,
+            always_on_top: None,
+            hide_on_blur: None,
+            hide_main_window: Some(true),
+            decorations: None,
+            resizable: None,
+            skip_taskbar: None,
+            reusable: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {

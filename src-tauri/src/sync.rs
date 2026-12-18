@@ -829,6 +829,18 @@ pub fn resolve_remote_urls(
     Ok((folder_urls, format!("{folder_root}/{file_name}")))
 }
 
+fn apply_basic_auth(
+    req: reqwest::RequestBuilder,
+    cfg: &WebDavConfig,
+) -> reqwest::RequestBuilder {
+    let user = cfg.username.trim();
+    if user.is_empty() {
+        req
+    } else {
+        req.basic_auth(user, Some(cfg.password.as_str()))
+    }
+}
+
 async fn ensure_remote_folders(
     client: &reqwest::Client,
     cfg: &WebDavConfig,
@@ -838,10 +850,7 @@ async fn ensure_remote_folders(
         .map_err(|e| LukitError::SyncError(format!("构造 MKCOL 方法失败: {e}")))?;
 
     for dir_url in folder_urls {
-        let mut req = client.request(mkcol.clone(), dir_url);
-        if !cfg.username.trim().is_empty() {
-            req = req.basic_auth(cfg.username.trim(), Some(cfg.password.as_str()));
-        }
+        let req = apply_basic_auth(client.request(mkcol.clone(), dir_url), cfg);
         let resp = req.send().await?;
         let code = resp.status().as_u16();
         // 201 Created / 200 / 204 / 405 Method Not Allowed（目录已存在）均视为正常
@@ -880,10 +889,7 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> LukitResult<String> {
     let propfind = Method::from_bytes(b"PROPFIND")
         .map_err(|e| LukitError::SyncError(format!("构造 PROPFIND 方法失败: {e}")))?;
 
-    let mut req = client.request(propfind, base).header("Depth", "0");
-    if !cfg.username.trim().is_empty() {
-        req = req.basic_auth(cfg.username.trim(), Some(cfg.password.as_str()));
-    }
+    let req = apply_basic_auth(client.request(propfind, base).header("Depth", "0"), cfg);
 
     let resp = req.send().await?;
     let status = resp.status();
@@ -916,13 +922,13 @@ async fn send_put_request(
     remote_url: &str,
     body: Vec<u8>,
 ) -> LukitResult<reqwest::Response> {
-    let mut req = client
-        .put(remote_url)
-        .header("Content-Type", "application/json; charset=utf-8")
-        .body(body);
-    if !cfg.username.trim().is_empty() {
-        req = req.basic_auth(cfg.username.trim(), Some(cfg.password.as_str()));
-    }
+    let req = apply_basic_auth(
+        client
+            .put(remote_url)
+            .header("Content-Type", "application/json; charset=utf-8")
+            .body(body),
+        cfg,
+    );
     Ok(req.send().await?)
 }
 
@@ -971,13 +977,7 @@ pub async fn smart_sync_bundle(
     let local_hash = compute_bundle_content_hash(&local_bundle)?;
     let client = build_http_client()?;
 
-    let mut get_req = client.get(&remote_url);
-    if !current_cfg.webdav.username.trim().is_empty() {
-        get_req = get_req.basic_auth(
-            current_cfg.webdav.username.trim(),
-            Some(current_cfg.webdav.password.as_str()),
-        );
-    }
+    let mut get_req = apply_basic_auth(client.get(&remote_url), &current_cfg.webdav);
     if let Some(etag) = current_cfg.webdav.last_sync_etag.as_deref() {
         get_req = get_req.header(reqwest::header::IF_NONE_MATCH, etag);
     }
@@ -1276,13 +1276,7 @@ pub async fn pull_sync_bundle(
     let max_bytes = max_plugin_sync_bytes(current_cfg);
 
     let client = build_http_client()?;
-    let mut req = client.get(&remote_url);
-    if !current_cfg.webdav.username.trim().is_empty() {
-        req = req.basic_auth(
-            current_cfg.webdav.username.trim(),
-            Some(current_cfg.webdav.password.as_str()),
-        );
-    }
+    let req = apply_basic_auth(client.get(&remote_url), &current_cfg.webdav);
 
     let resp = req.send().await?;
     let status = resp.status();

@@ -37,7 +37,7 @@ pub struct StorePluginEntry {
     pub regex_cmds: Vec<String>,
     #[serde(default)]
     pub detail_description: Option<String>,
-    /// 可选仓库签名（Ed25519 签名元数据，预留给签名商店源校验）
+    /// 可选仓库签名（Ed25519 签名元数据，预留给官方商店签名校验）
     #[serde(default)]
     pub signature: Option<String>,
     #[serde(default)]
@@ -468,8 +468,8 @@ mod tests {
     }
 
     #[test]
-    fn test_store_plugin_entry_backward_compatibility() {
-        // 旧版 store.json（不包含新增可选字段）必须可正常反序列化
+    fn test_store_plugin_entry_minimal_fields() {
+        // 仅含必填字段的精简 store.json 条目必须可正常反序列化
         let legacy_json = r#"{
             "id": "legacy-tool",
             "name": "Legacy Tool",

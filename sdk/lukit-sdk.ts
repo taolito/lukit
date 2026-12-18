@@ -129,10 +129,25 @@ export interface SecretRequestInputResult {
   updatedAt?: number;
 }
 
-export type PluginWindowMode = "fullscreen-overlay" | "bottom-dock" | "floating";
+export type PluginWindowMode =
+  | "fullscreen-overlay"
+  | "bottom-dock"
+  | "floating"
+  | "custom";
+
+export type PluginWindowAnchor =
+  | "center"
+  | "top"
+  | "bottom"
+  | "left"
+  | "right"
+  | "top-left"
+  | "top-right"
+  | "bottom-left"
+  | "bottom-right";
 
 export interface OpenPluginWindowOptions {
-  /** 独立窗口模式：fullscreen-overlay（全屏透明遮罩）/ bottom-dock（底部横条）/ floating（悬浮窗） */
+  /** 独立窗口模式：fullscreen-overlay / bottom-dock / floating / custom（默认） */
   mode?: PluginWindowMode;
   /** 独立窗口入口 HTML（默认使用 manifest.entry 或 index.html） */
   entry?: string;
@@ -143,14 +158,42 @@ export interface OpenPluginWindowOptions {
   title?: string;
   width?: number;
   height?: number;
+  /** 占据屏幕工作区宽度的百分比（5..=100，优先于 width） */
+  widthPercent?: number;
+  /** 占据屏幕工作区高度的百分比（5..=100，优先于 height） */
+  heightPercent?: number;
+  /** 相对屏幕工作区的九宫格锚点 */
+  anchor?: PluginWindowAnchor;
   x?: number;
   y?: number;
+  /** 相对可用水平空间的百分比位置（0=贴左，50=居中，100=贴右） */
+  xPercent?: number;
+  /** 相对可用垂直空间的百分比位置（0=贴顶，50=居中，100=贴底） */
+  yPercent?: number;
+  /** 水平微调偏移（逻辑像素） */
+  offsetX?: number;
+  /** 垂直微调偏移（逻辑像素） */
+  offsetY?: number;
+  /** 贴边锚点距离屏幕边缘的内边距（逻辑像素，0..=200） */
+  margin?: number;
   transparent?: boolean;
   alwaysOnTop?: boolean;
   hideOnBlur?: boolean;
   hideMainWindow?: boolean;
   decorations?: boolean;
   resizable?: boolean;
+  skipTaskbar?: boolean;
+  reusable?: boolean;
+}
+
+export type ShortcutOpenMode = "window" | "main";
+
+export interface PluginShortcutBinding {
+  target: string;
+  pluginId: string;
+  featureCode?: string | null;
+  openMode?: ShortcutOpenMode | null;
+  shortcut: string;
 }
 
 export interface PluginWindowInfo {
@@ -217,6 +260,32 @@ export interface LukitPluginPermissionMap {
   "window.hideAndPaste": {
     args: { text?: string; base64?: string; dataUrl?: string; delayMs?: number };
     result: { ok: boolean };
+  };
+  "shortcuts.list": {
+    args: Record<string, never>;
+    result: { items: PluginShortcutBinding[] };
+  };
+  "shortcuts.bind": {
+    args: {
+      shortcut: string;
+      featureCode?: string;
+      openMode?: ShortcutOpenMode;
+    };
+    result: {
+      ok: boolean;
+      target: string;
+      shortcut: string;
+      featureCode?: string | null;
+      openMode?: ShortcutOpenMode | null;
+    };
+  };
+  "shortcuts.unbind": {
+    args: {
+      featureCode?: string;
+      openMode?: ShortcutOpenMode;
+      target?: string;
+    };
+    result: { ok: boolean; target: string };
   };
   "clipboardHistory.list": {
     args: { limit?: number; offset?: number; kind?: "text" | "image" };
@@ -656,6 +725,20 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         invoke("sync.write", { data, secretFields }),
       delete: () => invoke("sync.delete"),
       quota: () => invoke("sync.quota"),
+    },
+
+    shortcuts: {
+      list: () => invoke("shortcuts.list"),
+      bind: (opts: {
+        shortcut: string;
+        featureCode?: string;
+        openMode?: ShortcutOpenMode;
+      }) => invoke("shortcuts.bind", opts),
+      unbind: (opts?: {
+        featureCode?: string;
+        openMode?: ShortcutOpenMode;
+        target?: string;
+      }) => invoke("shortcuts.unbind", opts ?? {}),
     },
 
     crypto: {

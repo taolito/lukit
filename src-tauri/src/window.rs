@@ -41,6 +41,25 @@ pub struct WindowLayoutSpec {
     pub margin: Option<f64>,
 }
 
+impl WindowLayoutSpec {
+    pub fn from_spec(spec: &PluginWindowSpec) -> Self {
+        Self {
+            width: spec.width,
+            height: spec.height,
+            width_percent: spec.width_percent,
+            height_percent: spec.height_percent,
+            anchor: spec.anchor.clone(),
+            x: spec.x,
+            y: spec.y,
+            x_percent: spec.x_percent,
+            y_percent: spec.y_percent,
+            offset_x: spec.offset_x,
+            offset_y: spec.offset_y,
+            margin: spec.margin,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PluginWindowOptions {
     pub mode: String,
@@ -619,20 +638,7 @@ pub fn toggle_plugin_window_for_manifest(
     let reusable = spec
         .reusable
         .unwrap_or_else(|| matches!(mode, "bottom-dock" | "fullscreen-overlay" | "custom"));
-    let layout = WindowLayoutSpec {
-        width: spec.width,
-        height: spec.height,
-        width_percent: spec.width_percent,
-        height_percent: spec.height_percent,
-        anchor: spec.anchor.clone(),
-        x: spec.x,
-        y: spec.y,
-        x_percent: spec.x_percent,
-        y_percent: spec.y_percent,
-        offset_x: spec.offset_x,
-        offset_y: spec.offset_y,
-        margin: spec.margin,
-    };
+    let layout = WindowLayoutSpec::from_spec(spec);
 
     if let Some(existing) = app.get_webview_window(&target_label) {
         let visible = existing.is_visible().unwrap_or(false);
