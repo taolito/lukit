@@ -108,4 +108,4 @@ Lukit 同步的核心目标是**多设备无感合并、减少误覆盖、低流
   - `<plugin_id>:<feature_code>`：功能级默认行为
   - `<plugin_id>[:<feature_code>]@window`：强制以独立窗口切换打开
   - `<plugin_id>[:<feature_code>]@main`：强制在 Lukit 主页面中打开
-- **独立窗口复用**：高频工具窗（`bottom-dock`、`fullscreen-overlay`、`custom` 默认开启 `reusable: true`）在失焦或再次按下快捷键时优先隐藏而非销毁 WebView 实例，下次呼出时重新定位到当前光标所在显示器并瞬时呈现。
+- **独立窗口复用**：高频工具窗（`fullscreen-overlay`、`custom` 默认开启 `reusable: true`）在失焦或再次按下快捷键时优先隐藏而非销毁 WebView 实例，下次呼出时重新定位到当前光标所在显示器并瞬时呈现。

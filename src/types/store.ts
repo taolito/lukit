@@ -1,11 +1,11 @@
 export type PluginWindowMode =
   | "fullscreen-overlay"
-  | "bottom-dock"
   | "floating"
   | "custom";
 
 export type PluginWindowAnchor =
   | "center"
+  | "cursor"
   | "top"
   | "bottom"
   | "left"

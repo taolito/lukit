@@ -131,7 +131,7 @@ const PERMISSION_DESCRIPTIONS: Record<
   },
   "window.create": {
     title: "打开独立插件窗口",
-    desc: "创建底部横条（bottom-dock）或悬浮工具窗（floating）等独立窗口（最多 2 个）",
+    desc: "创建自定义工具窗（custom）或悬浮窗（floating）等独立窗口（最多 2 个）",
   },
   "window.overlay": {
     title: "全屏透明覆盖层",

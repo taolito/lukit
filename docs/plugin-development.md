@@ -209,18 +209,17 @@ await lukit.shortcuts.unbind({
 
 ## 5. 自定义独立窗口与屏幕几何布局
 
-独立窗口不仅支持 3 种快捷预设，还支持 **`custom` 自定义几何模式**，允许插件精确声明窗口占据屏幕工作区的比例、相对锚点、百分比坐标与像素微调。
+独立窗口支持 **`custom` 自定义几何模式**（默认）与 2 种高频场景预设（`fullscreen-overlay` / `floating`），允许插件精确声明窗口占据屏幕工作区的比例、九宫格或鼠标位置（`cursor`）锚点、百分比坐标与像素微调。
 
 权限要求：
 - 打开普通/自定义独立窗口：`"window.create"`
-- 透明无边框或置顶遮罩（`fullscreen-overlay` / `bottom-dock` / `transparent: true` / `alwaysOnTop: true`）：同时声明 `"window.overlay"`
+- 透明无边框或置顶遮罩（`fullscreen-overlay` / `transparent: true` / `alwaysOnTop: true`）：同时声明 `"window.overlay"`
 
 ### 5.1 模式一览
 
 | `mode` | 适用场景 | 默认特性 |
 | --- | --- | --- |
-| `custom`（默认） | 任意自定义大小与相对位置的独立工具窗 | 无边框、置顶、隐藏任务栏图标、支持屏幕百分比与九宫格锚点 |
-| `bottom-dock` | 底部横向剪贴板条、快捷工具栏 | 贴底、透明、置顶、失焦自动隐藏并复用实例 |
+| `custom`（默认） | 任意自定义大小与相对位置的独立工具窗（如底部条、侧边栏、鼠标随行小窗） | 无边框、置顶、隐藏任务栏图标、支持屏幕百分比、九宫格与 `cursor` 鼠标锚点 |
 | `fullscreen-overlay` | 全屏截图、屏幕取色、录屏选区 | 覆盖当前鼠标所在显示器全屏、透明、置顶、内置 `Esc` 关闭 |
 | `floating` | 常驻悬浮笔记、实时监控面板 | 带标题栏、可调整大小、失焦不自动隐藏 |
 
@@ -230,7 +229,7 @@ await lukit.shortcuts.unbind({
 | --- | --- | --- |
 | `widthPercent` / `heightPercent` | `number` (`5..=100`) | 占据当前显示器工作区宽/高的百分比，优先级高于 `width` / `height`。 |
 | `width` / `height` | `number` | 逻辑像素宽/高（未指定百分比时生效）。 |
-| `anchor` | `string` | 九宫格相对锚点：`center`、`top`、`bottom`、`left`、`right`、`top-left`、`top-right`、`bottom-left`、`bottom-right`。 |
+| `anchor` | `string` | 相对锚点：九宫格（`center`、`top`、`bottom`、`left`、`right`、`top-left`、`top-right`、`bottom-left`、`bottom-right`）或 `cursor`（鼠标当前位置，自动防溢出夹紧）。 |
 | `xPercent` / `yPercent` | `number` (`0..=100`) | 相对可用水平/垂直空间的百分比位置（`0` 贴左/顶、`50` 居中、`100` 贴右/底），优先级高于 `anchor`。 |
 | `x` / `y` | `number` | 相对工作区左上角的绝对逻辑像素坐标。 |
 | `offsetX` / `offsetY` | `number` | 在锚点或百分比坐标基础上的逻辑像素微调偏移。 |

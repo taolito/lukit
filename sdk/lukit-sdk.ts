@@ -131,12 +131,12 @@ export interface SecretRequestInputResult {
 
 export type PluginWindowMode =
   | "fullscreen-overlay"
-  | "bottom-dock"
   | "floating"
   | "custom";
 
 export type PluginWindowAnchor =
   | "center"
+  | "cursor"
   | "top"
   | "bottom"
   | "left"
@@ -147,7 +147,7 @@ export type PluginWindowAnchor =
   | "bottom-right";
 
 export interface OpenPluginWindowOptions {
-  /** 独立窗口模式：fullscreen-overlay / bottom-dock / floating / custom（默认） */
+  /** 独立窗口模式：fullscreen-overlay / floating / custom（默认） */
   mode?: PluginWindowMode;
   /** 独立窗口入口 HTML（默认使用 manifest.entry 或 index.html） */
   entry?: string;
@@ -162,7 +162,7 @@ export interface OpenPluginWindowOptions {
   widthPercent?: number;
   /** 占据屏幕工作区高度的百分比（5..=100，优先于 height） */
   heightPercent?: number;
-  /** 相对屏幕工作区的九宫格锚点 */
+  /** 相对屏幕工作区的九宫格锚点或鼠标位置（cursor） */
   anchor?: PluginWindowAnchor;
   x?: number;
   y?: number;
