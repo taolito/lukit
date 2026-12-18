@@ -7,7 +7,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
 use crate::cache::{save_app_index, AppIndexCache};
-use crate::clipboard_history::ClipboardHistoryStore;
+use crate::clipboard_history::{ClipboardAttachment, ClipboardHistoryStore};
 use crate::crypto::{
     decrypt_secret, encrypt_secret, has_master_passphrase, set_master_passphrase,
 };
@@ -27,7 +27,7 @@ use crate::plugin::manifest::{
 use crate::plugin::protocol::build_plugin_entry_url;
 use crate::scanner;
 use crate::secrets::{self, SecretMetadata};
-use crate::search::engine::{SearchEngine, SearchOptions, SearchResult, SearchableTarget};
+use crate::search::engine::{SearchEngine, SearchAttachmentContext, SearchOptions, SearchResult, SearchableTarget};
 use crate::store::{
     download_and_install_plugin, fetch_default_store_catalog, StoreCatalogResponse, StorePluginEntry,
 };
@@ -214,9 +214,10 @@ pub fn search_items(
     query: String,
     limit: Option<usize>,
     plugins_first: Option<bool>,
+    attachment: Option<SearchAttachmentContext>,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<SearchResult>> {
-    let force_plugins_first = plugins_first.unwrap_or(false);
+    let force_plugins_first = plugins_first.unwrap_or(false) || attachment.is_some();
     let opts = {
         let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
         SearchOptions {
@@ -235,13 +236,18 @@ pub fn search_items(
         .search_engine
         .lock()
         .map_err(|_| LukitError::StateLock)?;
-    Ok(engine.search_with_options(&query, limit.unwrap_or(24), &opts))
+    Ok(engine.search_with_attachment(
+        &query,
+        limit.unwrap_or(24),
+        &opts,
+        attachment.as_ref(),
+    ))
 }
 
 #[tauri::command]
-pub async fn consume_new_clipboard_text(
+pub async fn consume_new_clipboard_attachment(
     state: State<'_, AppState>,
-) -> LukitResult<Option<String>> {
+) -> LukitResult<Option<ClipboardAttachment>> {
     let max_age_secs = state
         .config
         .lock()
@@ -249,10 +255,21 @@ pub async fn consume_new_clipboard_text(
         .unwrap_or(10);
     let history = state.clipboard_history.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        history.consume_new_clipboard_text(max_age_secs)
+        history.consume_new_clipboard_attachment(max_age_secs)
     })
     .await
     .map_err(|e| LukitError::Clipboard(format!("读取剪贴板线程异常: {e}")))?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn read_clipboard_attachment(
+    state: State<'_, AppState>,
+) -> LukitResult<Option<ClipboardAttachment>> {
+    let history = state.clipboard_history.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || history.read_current_attachment())
+        .await
+        .map_err(|e| LukitError::Clipboard(format!("读取剪贴板线程异常: {e}")))?;
     Ok(res)
 }
 

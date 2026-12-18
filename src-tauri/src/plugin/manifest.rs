@@ -11,6 +11,27 @@ fn default_entry() -> String {
     "main.js".to_string()
 }
 
+/// 插件功能对文件/目录附件的声明式匹配规则（支持扩展名、正则、类型与数量约束）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginFileMatchRule {
+    /// 匹配目标类型："file" | "directory" | "any"（未指定时：若声明了 extensions 则默认 "file"，否则默认 "any"）
+    #[serde(default)]
+    pub file_type: Option<String>,
+    /// 允许的扩展名列表（不区分大小写，带不带前导点均可，如 ["png", "jpg", "pdf"]）
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// 对文件名或完整路径匹配的正则表达式（如 "(?i)\.(png|webp)$"）
+    #[serde(default, alias = "match")]
+    pub regex: Option<String>,
+    /// 最少匹配文件数（默认 1）
+    #[serde(default)]
+    pub min_length: Option<usize>,
+    /// 最多匹配文件数（None 表示不限）
+    #[serde(default)]
+    pub max_length: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginFeature {
@@ -21,6 +42,12 @@ pub struct PluginFeature {
     /// 正则匹配规则：当用户输入匹配任一正则时，自动命中该插件并透传输入内容
     #[serde(default, alias = "matchRegex")]
     pub regex_cmds: Vec<String>,
+    /// 文件/目录匹配规则：当搜索框附带文件且满足任一规则时自动命中该插件并透传文件列表
+    #[serde(default, alias = "matchFiles")]
+    pub file_cmds: Vec<PluginFileMatchRule>,
+    /// 是否支持匹配剪贴板图片附件（如 OCR、图床、图片压缩等插件）
+    #[serde(default, alias = "matchImage")]
+    pub image_cmd: bool,
     /// 功能级独立窗口配置（若设置，则优先于插件级 windowMode）
     #[serde(default)]
     pub window_mode: Option<PluginWindowSpec>,
@@ -453,6 +480,8 @@ pub fn build_indexed_plugins(
                 icon: "braces".to_string(),
                 aliases: vec![manifest.id.clone()],
                 regex_patterns: Vec::new(),
+                file_rules: Vec::new(),
+                accept_image: false,
                 frecency: 40,
                 exec: None,
                 args: Vec::new(),
@@ -483,6 +512,8 @@ pub fn build_indexed_plugins(
                 },
                 aliases,
                 regex_patterns: feature.regex_cmds.clone(),
+                file_rules: feature.file_cmds.clone(),
+                accept_image: feature.image_cmd,
                 frecency: 40,
                 exec: None,
                 args: Vec::new(),

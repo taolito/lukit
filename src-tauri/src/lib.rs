@@ -179,7 +179,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::search_items,
-            commands::consume_new_clipboard_text,
+            commands::consume_new_clipboard_attachment,
+            commands::read_clipboard_attachment,
             commands::get_recent_items,
             commands::execute_item,
             commands::plugin_invoke,

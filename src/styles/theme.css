@@ -245,6 +245,7 @@ body,
 .clipboard-attachment-body {
   display: inline-flex;
   align-items: center;
+  gap: 7px;
   flex: 1;
   height: 100%;
   min-width: 0;
@@ -256,6 +257,34 @@ body,
   font-size: 13px;
   font-weight: 400;
   cursor: pointer;
+}
+
+.clipboard-attachment-body.is-static {
+  cursor: default;
+}
+
+.clipboard-attachment-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.clipboard-attachment-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.clipboard-attachment-meta {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .clipboard-attachment-text {

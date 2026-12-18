@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef } from "react";
-import { Ellipsis, X } from "lucide-react";
+import { Ellipsis, File, Folder, X } from "lucide-react";
 import { FluentIcon, type FluentIconKind } from "./FluentIcons";
+import type { ClipboardAttachment } from "../types/search";
 
 export interface DockedPluginInfo {
   id: string;
@@ -12,12 +13,13 @@ export interface DockedPluginInfo {
 interface SearchBarProps {
   value: string;
   dockedPlugin: DockedPluginInfo | null;
-  clipboardAttachment?: string | null;
+  clipboardAttachment?: ClipboardAttachment | null;
   solo?: boolean;
   menuOpen: boolean;
   inputRef: React.RefObject<HTMLInputElement>;
   onChange: (value: string) => void;
   onCompositionChange?: (composing: boolean, value: string) => void;
+  onPasteAttachment?: () => void;
   onSplitClipboardAttachment?: () => void;
   onClearClipboardAttachment?: () => void;
   onExitPlugin: () => void;
@@ -36,6 +38,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   inputRef,
   onChange,
   onCompositionChange,
+  onPasteAttachment,
   onSplitClipboardAttachment,
   onClearClipboardAttachment,
   onExitPlugin,
@@ -62,24 +65,51 @@ export const SearchBar: React.FC<SearchBarProps> = ({
 
   const clipboardPreview = useMemo(() => {
     if (!clipboardAttachment) return null;
-    const trimmed = clipboardAttachment.trim();
-    const singleLine = trimmed.replace(/\s+/g, " ");
-    const isJsonLike =
-      (trimmed.startsWith("{") && (trimmed.endsWith("}") || trimmed.includes(":"))) ||
-      (trimmed.startsWith("[") && (trimmed.endsWith("]") || trimmed.includes('"')));
-    const isColorLike =
-      /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed) ||
-      /^(?:rgba?|hsla?)\(\s*[\d.]+/i.test(trimmed);
-    const isCodeLike =
-      isJsonLike ||
-      isColorLike ||
-      /(?:=>|::|<\/[a-zA-Z]|\b(?:const|let|var|function|import|export|class|return|SELECT|INSERT|UPDATE|DELETE)\b)/i.test(
-        trimmed
-      ) ||
-      /^(?:https?:\/\/|file:\/\/|[A-Za-z]:\\|\/[\w.-]+\/)/.test(trimmed);
+    if (clipboardAttachment.kind === "text") {
+      const trimmed = clipboardAttachment.text.trim();
+      const singleLine = trimmed.replace(/\s+/g, " ");
+      const isJsonLike =
+        (trimmed.startsWith("{") && (trimmed.endsWith("}") || trimmed.includes(":"))) ||
+        (trimmed.startsWith("[") && (trimmed.endsWith("]") || trimmed.includes('"')));
+      const isColorLike =
+        /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed) ||
+        /^(?:rgba?|hsla?)\(\s*[\d.]+/i.test(trimmed);
+      const isCodeLike =
+        isJsonLike ||
+        isColorLike ||
+        /(?:=>|::|<\/[a-zA-Z]|\b(?:const|let|var|function|import|export|class|return|SELECT|INSERT|UPDATE|DELETE)\b)/i.test(
+          trimmed
+        ) ||
+        /^(?:https?:\/\/|file:\/\/|[A-Za-z]:\\|\/[\w.-]+\/)/.test(trimmed);
+      return {
+        kind: "text" as const,
+        text: singleLine || "(空白文本)",
+        isMono: isCodeLike,
+        tooltip: "点击拆分为普通文本放入搜索框；按 Backspace 或点击右侧 × 整块删除",
+      };
+    }
+    if (clipboardAttachment.kind === "image") {
+      const dim = `${clipboardAttachment.width}×${clipboardAttachment.height}`;
+      return {
+        kind: "image" as const,
+        thumbDataUrl: clipboardAttachment.thumbDataUrl,
+        text: "图片",
+        meta: dim,
+        tooltip: `剪贴板图片（${dim}）；按 Backspace 或点击右侧 × 删除`,
+      };
+    }
+    const files = clipboardAttachment.files;
+    const first = files[0];
+    const isSingleDir = files.length === 1 && Boolean(first?.isDir);
+    const label = first ? first.name : "文件";
+    const meta = files.length > 1 ? `等 ${files.length} 项` : "";
+    const tooltip = files.map((f) => f.path).join("\n");
     return {
-      text: singleLine || "(空白文本)",
-      isMono: isCodeLike,
+      kind: "files" as const,
+      isSingleDir,
+      text: label,
+      meta,
+      tooltip: tooltip || "剪贴板文件；按 Backspace 或点击右侧 × 删除",
     };
   }, [clipboardAttachment]);
 
@@ -100,6 +130,20 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         e.preventDefault();
         onClearClipboardAttachment?.();
       }
+    }
+  };
+
+  const handleInputPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    if (dockedPlugin) return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const hasNonTextMedia =
+      dt.files.length > 0 ||
+      Array.from(dt.items || []).some((it) => it.kind === "file");
+    const plainText = dt.getData("text/plain");
+    if (hasNonTextMedia || plainText.length === 0) {
+      e.preventDefault();
+      onPasteAttachment?.();
     }
   };
 
@@ -126,21 +170,55 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       {!dockedPlugin && clipboardPreview && (
         <div
           className="clipboard-attachment-pill"
-          title="点击拆分为普通文本放入搜索框；按 Backspace 或点击右侧 × 整块删除"
+          title={clipboardPreview.tooltip}
         >
-          <button
-            type="button"
-            className="clipboard-attachment-body"
-            onClick={() => onSplitClipboardAttachment?.()}
-          >
-            <span
-              className={`clipboard-attachment-text${
-                clipboardPreview.isMono ? " is-mono" : ""
-              }`}
+          {clipboardPreview.kind === "text" ? (
+            <button
+              type="button"
+              className="clipboard-attachment-body"
+              onClick={() => onSplitClipboardAttachment?.()}
             >
-              {clipboardPreview.text}
-            </span>
-          </button>
+              <span
+                className={`clipboard-attachment-text${
+                  clipboardPreview.isMono ? " is-mono" : ""
+                }`}
+              >
+                {clipboardPreview.text}
+              </span>
+            </button>
+          ) : clipboardPreview.kind === "image" ? (
+            <div className="clipboard-attachment-body is-static">
+              <img
+                className="clipboard-attachment-thumb"
+                src={clipboardPreview.thumbDataUrl}
+                alt="剪贴板图片"
+              />
+              <span className="clipboard-attachment-text">
+                {clipboardPreview.text}
+              </span>
+              <span className="clipboard-attachment-meta">
+                {clipboardPreview.meta}
+              </span>
+            </div>
+          ) : (
+            <div className="clipboard-attachment-body is-static">
+              <span className="clipboard-attachment-icon" aria-hidden="true">
+                {clipboardPreview.isSingleDir ? (
+                  <Folder size={15} />
+                ) : (
+                  <File size={15} />
+                )}
+              </span>
+              <span className="clipboard-attachment-text">
+                {clipboardPreview.text}
+              </span>
+              {clipboardPreview.meta && (
+                <span className="clipboard-attachment-meta">
+                  {clipboardPreview.meta}
+                </span>
+              )}
+            </div>
+          )}
           <button
             type="button"
             className="clipboard-attachment-close"
@@ -169,6 +247,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           onCompositionChange?.(false, (e.target as HTMLInputElement).value)
         }
         onKeyDown={handleInputKeyDown}
+        onPaste={handleInputPaste}
         placeholder={
           dockedPlugin
             ? dockedPlugin.placeholder
