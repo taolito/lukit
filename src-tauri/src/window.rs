@@ -29,16 +29,24 @@ const WINDOW_LOGICAL_WIDTH: f64 = 760.0;
 
 static LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
+static MAIN_SHOW_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 static MAIN_WINDOW_PINNED: AtomicBool = AtomicBool::new(false);
 
-/// 主窗口刚显示后的焦点稳定保护期（毫秒）：屏蔽 Windows 切窗/释放 Alt/托盘点击/WebView2 焦点交接引发的瞬时假失焦
-pub const SHOW_BLUR_GRACE_MS: u64 = 320;
+/// 主窗口刚显示后的焦点稳定保护期（毫秒）：覆盖 WebView2 唤醒、插件 iframe 焦点交接及热键释放时的瞬时假失焦
+pub const SHOW_BLUR_GRACE_MS: u64 = 500;
+/// 失焦后二次确认延迟（毫秒）：过滤主窗 HWND 与 WebView2/iframe 子窗口之间的瞬时焦点切换
+const BLUR_CONFIRM_DELAY_MS: u64 = 70;
 /// 全局热键/托盘重复触发防抖窗口（毫秒）
-const TOGGLE_DEBOUNCE_MS: u64 = 80;
+const TOGGLE_DEBOUNCE_MS: u64 = 100;
 
 pub fn mark_window_shown() {
+    MAIN_SHOW_GEN.fetch_add(1, Ordering::AcqRel);
     LAST_SHOWN_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+pub fn current_main_show_gen() -> u64 {
+    MAIN_SHOW_GEN.load(Ordering::Acquire)
 }
 
 pub fn is_within_show_grace_period() -> bool {
@@ -47,6 +55,71 @@ pub fn is_within_show_grace_period() -> bool {
         return false;
     }
     now_ms().saturating_sub(last) < SHOW_BLUR_GRACE_MS
+}
+
+/// 判断目标窗口（或其 WebView2 / 跨源 iframe 子窗口与所属弹窗）当前是否仍处于系统前台
+#[cfg(target_os = "windows")]
+pub fn is_window_foreground_or_owned(window: &WebviewWindow) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, IsChild, GA_ROOTOWNER,
+    };
+
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return window.is_focused().unwrap_or(false);
+    };
+    let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        if fg == hwnd || IsChild(hwnd, fg) != 0 {
+            return true;
+        }
+        GetAncestor(fg, GA_ROOTOWNER) == hwnd
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_window_foreground_or_owned(window: &WebviewWindow) -> bool {
+    window.is_focused().unwrap_or(false)
+}
+
+/// 主窗口收到原生失焦事件后做短延迟二次校验：仅当系统前台确实已切出主窗及其子窗口时才隐藏
+pub fn schedule_main_blur_hide(app: &AppHandle) {
+    if is_main_window_pinned() || is_within_show_grace_period() {
+        return;
+    }
+    let expected_gen = current_main_show_gen();
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(BLUR_CONFIRM_DELAY_MS));
+        if current_main_show_gen() != expected_gen
+            || is_main_window_pinned()
+            || is_within_show_grace_period()
+        {
+            return;
+        }
+        let app_for_main = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            if current_main_show_gen() != expected_gen
+                || is_main_window_pinned()
+                || is_within_show_grace_period()
+            {
+                return;
+            }
+            let Some(main_win) = app_for_main.get_webview_window(MAIN_WINDOW_LABEL) else {
+                return;
+            };
+            if !main_win.is_visible().unwrap_or(false) {
+                return;
+            }
+            if is_window_foreground_or_owned(&main_win) {
+                return;
+            }
+            hide_window_and_schedule_trim(&app_for_main, &main_win);
+        });
+    });
 }
 /// 独立插件窗口首次冷创建后的焦点稳定保护期（毫秒）：覆盖 WebView2 子窗口初始化与热键释放时的瞬时假失焦
 pub const PLUGIN_COLD_BLUR_GRACE_MS: u64 = 500;
@@ -126,29 +199,48 @@ pub fn force_activate_window(window: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
-            ShowWindow, SW_SHOW,
+            AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+            GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos, ShowWindow, ASFW_ANY,
+            HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
         };
 
         if let Ok(raw_hwnd) = window.hwnd() {
             let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
             unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
                 ShowWindow(hwnd, SW_SHOW);
-                let fg_hwnd = GetForegroundWindow();
-                let fg_tid = if !fg_hwnd.is_null() {
-                    GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+                if SetForegroundWindow(hwnd) == 0 {
+                    let fg_hwnd = GetForegroundWindow();
+                    let fg_tid = if !fg_hwnd.is_null() {
+                        GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+                    } else {
+                        0
+                    };
+                    let cur_tid = GetCurrentThreadId();
+                    let attached = fg_tid != 0
+                        && fg_tid != cur_tid
+                        && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                    BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetActiveWindow(hwnd);
+                    let _ = SetFocus(hwnd);
+                    if attached {
+                        AttachThreadInput(cur_tid, fg_tid, 0);
+                    }
                 } else {
-                    0
-                };
-                let cur_tid = GetCurrentThreadId();
-                let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
-                BringWindowToTop(hwnd);
-                SetForegroundWindow(hwnd);
-                SetFocus(hwnd);
-                if attached {
-                    AttachThreadInput(cur_tid, fg_tid, 0);
+                    BringWindowToTop(hwnd);
+                    let _ = SetActiveWindow(hwnd);
                 }
             }
         }
@@ -972,18 +1064,49 @@ pub fn open_plugin_window(
                 if is_plugin_window_within_grace(&label_for_event) {
                     return;
                 }
-                let (should_hide, should_reuse) = plugin_blur_map()
+                let shown_stamp = plugin_shown_map()
                     .lock()
                     .ok()
-                    .and_then(|m| m.get(&label_for_event).copied())
-                    .unwrap_or((false, true));
-                if should_hide {
-                    if should_reuse {
-                        let _ = win_clone.hide();
-                    } else {
-                        let _ = win_clone.close();
+                    .and_then(|m| m.get(&label_for_event).map(|(ts, _)| *ts))
+                    .unwrap_or(0);
+                let win_check = win_clone.clone();
+                let lbl_check = label_for_event.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(BLUR_CONFIRM_DELAY_MS));
+                    if is_plugin_window_within_grace(&lbl_check) {
+                        return;
                     }
-                }
+                    let current_stamp = plugin_shown_map()
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&lbl_check).map(|(ts, _)| *ts))
+                        .unwrap_or(0);
+                    if current_stamp != shown_stamp {
+                        return;
+                    }
+                    let (should_hide, should_reuse) = plugin_blur_map()
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&lbl_check).copied())
+                        .unwrap_or((false, true));
+                    if !should_hide {
+                        return;
+                    }
+                    let app_h = win_check.app_handle().clone();
+                    let _ = app_h.run_on_main_thread(move || {
+                        if is_plugin_window_within_grace(&lbl_check)
+                            || !win_check.is_visible().unwrap_or(false)
+                            || is_window_foreground_or_owned(&win_check)
+                        {
+                            return;
+                        }
+                        if should_reuse {
+                            let _ = win_check.hide();
+                        } else {
+                            let _ = win_check.close();
+                        }
+                    });
+                });
             }
             WindowEvent::Destroyed => {
                 clear_plugin_window_tracking(&label_for_event);

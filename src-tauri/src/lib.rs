@@ -249,19 +249,8 @@ pub fn run() {
                         .lock()
                         .map(|c| c.window.hide_on_blur)
                         .unwrap_or(true);
-                    if hide_on_blur
-                        && !window::is_main_window_pinned()
-                        && !window::is_within_show_grace_period()
-                    {
-                        if let Some(main_win) =
-                            win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL)
-                        {
-                            window::hide_window_and_schedule_trim(win.app_handle(), &main_win);
-                        } else {
-                            window::mark_window_hidden();
-                            let _ = win.hide();
-                            memory::on_main_window_hidden(win.app_handle());
-                        }
+                    if hide_on_blur {
+                        window::schedule_main_blur_hide(win.app_handle());
                     }
                 }
                 _ => {}
