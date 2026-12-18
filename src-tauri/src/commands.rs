@@ -213,14 +213,21 @@ async fn run_app_scan_now(app: AppHandle) -> LukitResult<usize> {
 pub fn search_items(
     query: String,
     limit: Option<usize>,
+    plugins_first: Option<bool>,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<SearchResult>> {
+    let force_plugins_first = plugins_first.unwrap_or(false);
     let opts = {
         let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
         SearchOptions {
             pinyin: cfg.search.pinyin,
             frecency: cfg.search.frecency,
-            apps_first: cfg.search.apps_first,
+            apps_first: if force_plugins_first {
+                false
+            } else {
+                cfg.search.apps_first
+            },
+            plugins_first: force_plugins_first,
             regex_match: cfg.search.regex_match,
         }
     };
@@ -229,6 +236,17 @@ pub fn search_items(
         .lock()
         .map_err(|_| LukitError::StateLock)?;
     Ok(engine.search_with_options(&query, limit.unwrap_or(24), &opts))
+}
+
+#[tauri::command]
+pub async fn consume_new_clipboard_text(
+    state: State<'_, AppState>,
+) -> LukitResult<Option<String>> {
+    let history = state.clipboard_history.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || history.consume_new_clipboard_text())
+        .await
+        .map_err(|e| LukitError::Clipboard(format!("读取剪贴板线程异常: {e}")))?;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -366,11 +384,17 @@ pub async fn execute_item(
             .ok_or_else(|| LukitError::ItemNotFound(id.clone()))?
     };
 
-    // 记录至最近打开列表（排除扫描动作本身）
+    // 记录至最近打开列表（排除扫描动作本身），落盘放到后台线程避免阻塞 UI
     if item.id != "cmd:rescan-apps" {
-        if let Ok(mut cfg) = state.config.lock() {
+        let cfg_snapshot = state.config.lock().ok().map(|mut cfg| {
             record_recent_id(&mut cfg, &item.id);
-            let _ = save_config(&state.paths, &cfg);
+            cfg.clone()
+        });
+        if let Some(cfg_to_save) = cfg_snapshot {
+            let paths_clone = state.paths.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = save_config(&paths_clone, &cfg_to_save);
+            });
         }
     }
 
@@ -425,16 +449,35 @@ pub async fn execute_item(
                     .and_then(|f| f.window_mode.as_ref());
                 if let Some(spec) = feature_spec.or(manifest.window_mode.as_ref()) {
                     if manifest_allows_standalone_window(&manifest, &spec.mode) {
-                        let fc_opt = if feature_code == "default" {
+                        let should_hide = spec.hide_main_window.unwrap_or(true);
+                        if should_hide {
+                            let _ = window::hide_launcher(&app);
+                        }
+                        let app_clone = app.clone();
+                        let manifest_owned = manifest.clone();
+                        let spec_owned = spec.clone();
+                        let fc_owned = if feature_code == "default" {
                             None
                         } else {
-                            Some(feature_code)
+                            Some(feature_code.to_string())
                         };
-                        window::toggle_plugin_window_for_manifest(&app, &manifest, fc_opt, spec)?;
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) = window::toggle_plugin_window_for_manifest(
+                                &app_clone,
+                                &manifest_owned,
+                                fc_owned.as_deref(),
+                                &spec_owned,
+                            ) {
+                                eprintln!(
+                                    "[lukit] failed to open standalone plugin window {}: {err}",
+                                    manifest_owned.id
+                                );
+                            }
+                        });
                         return Ok(ExecuteResponse {
                             item_id: item.id,
                             message: format!("已启动独立窗口插件 {}", manifest.name),
-                            should_hide: spec.hide_main_window.unwrap_or(true),
+                            should_hide,
                             open_view: None,
                             plugin_session: None,
                         });
@@ -453,36 +496,40 @@ pub async fn execute_item(
         });
     }
 
+    // 先立即隐藏主窗口再异步拉起目标程序，彻底避免大型应用初始化阻塞 Lukit 退出与 UI 线程
+    let _ = window::hide_launcher(&app);
+
     let elevate = as_admin.unwrap_or(false);
     if let Some(exec) = item.exec.as_deref() {
-        if elevate {
-            let exec_owned = exec.to_string();
-            let args_owned = item.args.clone();
-            let dir_owned = item.working_dir.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                scanner::launch_app_as_admin(&exec_owned, &args_owned, dir_owned.as_deref())
+        let exec_owned = exec.to_string();
+        let args_owned = item.args.clone();
+        let dir_owned = item.working_dir.clone();
+        let title_owned = item.title.clone();
+        let app_for_err = app.clone();
+        std::thread::Builder::new()
+            .name("lukit-app-launch".into())
+            .spawn(move || {
+                let res = if elevate {
+                    scanner::launch_app_as_admin(&exec_owned, &args_owned, dir_owned.as_deref())
+                } else {
+                    scanner::launch_app(&exec_owned, &args_owned, dir_owned.as_deref())
+                };
+                if let Err(err) = res {
+                    eprintln!("[lukit] background launch failed for {title_owned}: {err}");
+                    if let Some(win) = app_for_err.get_webview_window(window::MAIN_WINDOW_LABEL) {
+                        use tauri::Emitter;
+                        let _ = win.emit(
+                            "lukit://launch-error",
+                            format!("启动 {title_owned} 失败：{err}"),
+                        );
+                    }
+                }
             })
-            .await
             .map_err(|e| LukitError::LaunchFailed {
                 exec: exec.to_string(),
-                reason: format!("提权启动线程异常：{e}"),
-            })??;
-        } else {
-            let exec_owned = exec.to_string();
-            let args_owned = item.args.clone();
-            let dir_owned = item.working_dir.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                scanner::launch_app(&exec_owned, &args_owned, dir_owned.as_deref())
-            })
-            .await
-            .map_err(|e| LukitError::LaunchFailed {
-                exec: exec.to_string(),
-                reason: format!("启动线程异常：{e}"),
-            })??;
-        }
+                reason: format!("创建启动线程失败：{e}"),
+            })?;
     }
-
-    window::hide_launcher(&app)?;
 
     Ok(ExecuteResponse {
         item_id: item.id,

@@ -207,6 +207,82 @@ body,
   color: var(--text-primary);
 }
 
+.clipboard-attachment-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  max-width: 280px;
+  padding: 0 5px 0 0;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  flex-shrink: 0;
+  overflow: hidden;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.clipboard-attachment-pill:hover {
+  background: var(--card-bg-hover);
+  border-color: var(--accent);
+}
+
+.clipboard-attachment-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  min-width: 0;
+  padding: 0 6px 0 10px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.clipboard-attachment-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.clipboard-attachment-text {
+  max-width: 185px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clipboard-attachment-meta {
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--control-bg);
+  padding: 1px 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.clipboard-attachment-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.clipboard-attachment-close:hover {
+  background: var(--control-bg-hover);
+  color: var(--text-primary);
+}
+
 .search-input {
   flex: 1;
   min-width: 0;

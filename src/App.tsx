@@ -87,6 +87,7 @@ export function App() {
   const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">("dark");
 
   const [query, setQuery] = useState("");
+  const [clipboardAttachment, setClipboardAttachment] = useState<string | null>(null);
   const [pluginInput, setPluginInput] = useState("");
 
   const [recentItems, setRecentItems] = useState<SearchResult[]>([]);
@@ -99,6 +100,7 @@ export function App() {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const queryRef = useRef(query);
+  const clipboardAttachmentRef = useRef<string | null>(clipboardAttachment);
   const modeRef = useRef<ActiveMode>(mode);
   const configRef = useRef<LukitConfig>(config);
   const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
@@ -110,11 +112,12 @@ export function App() {
   const searchSeqRef = useRef<number>(0);
 
   queryRef.current = query;
+  clipboardAttachmentRef.current = clipboardAttachment;
   modeRef.current = mode;
   configRef.current = config;
 
   const isGlobalSearch = mode === "search";
-  const hasQuery = query.trim().length > 0;
+  const hasQuery = query.trim().length > 0 || clipboardAttachment !== null;
   const displayedItems = hasQuery ? searchResults : recentItems;
 
   const dockedPlugin = useMemo<DockedPluginInfo | null>(() => {
@@ -187,7 +190,7 @@ export function App() {
     }
   }, []);
 
-  const runSearch = useCallback(async (q: string) => {
+  const runSearch = useCallback(async (q: string, pluginsFirst = false) => {
     const seq = ++searchSeqRef.current;
     if (!q.trim()) {
       setSearchResults([]);
@@ -198,6 +201,7 @@ export function App() {
       const list = await invoke<SearchResult[]>("search_items", {
         query: q,
         limit: 30,
+        pluginsFirst,
       });
       if (seq !== searchSeqRef.current) return;
       setSearchResults(list);
@@ -206,6 +210,17 @@ export function App() {
       if (seq === searchSeqRef.current) {
         console.error("[lukit] search_items failed:", err);
       }
+    }
+  }, []);
+
+  const checkNewClipboard = useCallback(async () => {
+    try {
+      const nextText = await invoke<string | null>("consume_new_clipboard_text");
+      if (nextText && modeRef.current === "search") {
+        setClipboardAttachment(nextText);
+      }
+    } catch (err) {
+      console.error("[lukit] consume_new_clipboard_text failed:", err);
     }
   }, []);
 
@@ -240,6 +255,7 @@ export function App() {
         loadRecent();
         refreshStats();
       });
+    checkNewClipboard();
     return () => {
       if (resizeRafRef.current !== null) {
         window.cancelAnimationFrame(resizeRafRef.current);
@@ -250,7 +266,7 @@ export function App() {
         searchTimerRef.current = null;
       }
     };
-  }, [loadRecent, refreshStats]);
+  }, [loadRecent, refreshStats, checkNewClipboard]);
 
   useEffect(() => {
     setResolvedTheme(applyAppearanceToRoot(config));
@@ -307,15 +323,20 @@ export function App() {
       window.clearTimeout(searchTimerRef.current);
       searchTimerRef.current = null;
     }
+    const hasAttachment = clipboardAttachment !== null;
+    const effectiveQuery =
+      hasAttachment && query.trim().length === 0 ? clipboardAttachment : query;
+    const pluginsFirst = hasAttachment;
+
     if (isComposingRef.current && query.trim().length > 0) {
       searchTimerRef.current = window.setTimeout(() => {
         searchTimerRef.current = null;
-        runSearch(query);
+        runSearch(effectiveQuery, pluginsFirst);
       }, 60);
       return;
     }
-    runSearch(query);
-  }, [mode, query, runSearch]);
+    runSearch(effectiveQuery, pluginsFirst);
+  }, [mode, query, clipboardAttachment, runSearch]);
 
   // 确定性一步到位调整窗口高度，避免 ResizeObserver 往返造成缓慢拉长
   useLayoutEffect(() => {
@@ -353,10 +374,12 @@ export function App() {
       setStatusMessage(null);
       setMenuOpen(false);
       setQuery("");
+      setClipboardAttachment(null);
       setPluginInput("");
       setSearchResults([]);
       setSelectedIndex(0);
       loadRecent();
+      checkNewClipboard();
       window.setTimeout(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -397,11 +420,23 @@ export function App() {
     listen<number>("lukit://index-updated", (event) => {
       setAppCount(event.payload);
       loadRecent();
+      const attached = clipboardAttachmentRef.current;
       if (queryRef.current.trim()) {
-        runSearch(queryRef.current);
+        runSearch(queryRef.current, attached !== null);
+      } else if (attached) {
+        runSearch(attached, true);
       }
     }).then((fn) => {
       unlistenIndex = fn;
+    });
+
+    let unlistenLaunchErr: (() => void) | undefined;
+    listen<string>("lukit://launch-error", (event) => {
+      if (event.payload) {
+        flashStatus(event.payload, 4000);
+      }
+    }).then((fn) => {
+      unlistenLaunchErr = fn;
     });
 
     let unlistenSyncConflict: (() => void) | undefined;
@@ -423,10 +458,11 @@ export function App() {
       unlistenIndex?.();
       unlistenOpenView?.();
       unlistenOpenPlugin?.();
+      unlistenLaunchErr?.();
       unlistenAutoSync?.();
       unlistenSyncConflict?.();
     };
-  }, [loadRecent, runSearch, syncWindowHeight]);
+  }, [loadRecent, runSearch, syncWindowHeight, checkNewClipboard, flashStatus]);
 
   const exitPluginMode = useCallback(() => {
     setMode("search");
@@ -434,24 +470,52 @@ export function App() {
     setPluginInput("");
     setSelectedIndex(0);
     loadRecent();
+    const attached = clipboardAttachmentRef.current;
     if (queryRef.current.trim()) {
-      runSearch(queryRef.current);
+      runSearch(queryRef.current, attached !== null);
+    } else if (attached) {
+      runSearch(attached, true);
     }
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [loadRecent, runSearch]);
+
+  const handleSplitClipboardAttachment = useCallback(() => {
+    const attached = clipboardAttachmentRef.current;
+    if (attached === null) return;
+    const flattened = attached.replace(/\r?\n/g, " ");
+    const current = queryRef.current;
+    const combined = current ? `${flattened} ${current}` : flattened;
+    setClipboardAttachment(null);
+    setQuery(combined);
+    window.setTimeout(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(combined.length, combined.length);
+      }
+    }, 0);
+  }, []);
+
+  const handleClearClipboardAttachment = useCallback(() => {
+    setClipboardAttachment(null);
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  }, []);
 
   const executeItem = useCallback(
     async (id: string, matchedByRegex = false, asAdmin = false) => {
       if (id === "cmd:rescan-apps") {
         setStatusMessage("正在扫描本地应用...");
       }
-      const carryInput = matchedByRegex ? queryRef.current : "";
+      const attached = clipboardAttachmentRef.current;
+      const carryInput =
+        attached !== null ? attached : matchedByRegex ? queryRef.current : "";
       try {
         const resp = await invoke<ExecuteResponse>("execute_item", { id, asAdmin });
         if (resp.openView === "store") {
           setMode("store");
           setActivePlugin(null);
           setQuery("");
+          setClipboardAttachment(null);
           setPluginInput("");
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -459,6 +523,7 @@ export function App() {
           setMode("settings");
           setActivePlugin(null);
           setQuery("");
+          setClipboardAttachment(null);
           setPluginInput("");
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -471,11 +536,13 @@ export function App() {
           });
           setMode("plugin");
           setQuery("");
+          setClipboardAttachment(null);
           setPluginInput(carryInput);
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.shouldHide) {
           setQuery("");
+          setClipboardAttachment(null);
           setSearchResults([]);
           setSelectedIndex(0);
           setStatusMessage(null);
@@ -484,7 +551,7 @@ export function App() {
           flashStatus(resp.message);
           loadRecent();
           if (queryRef.current.trim()) {
-            runSearch(queryRef.current);
+            runSearch(queryRef.current, clipboardAttachmentRef.current !== null);
           }
         }
       } catch (err) {
@@ -508,8 +575,9 @@ export function App() {
           setMenuOpen(false);
         } else if (mode !== "search") {
           exitPluginMode();
-        } else if (query.length > 0) {
+        } else if (query.length > 0 || clipboardAttachment !== null) {
           setQuery("");
+          setClipboardAttachment(null);
           setSelectedIndex(0);
         } else {
           await invoke("hide_window");
@@ -556,7 +624,7 @@ export function App() {
 
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [mode, menuOpen, displayedItems, selectedIndex, query, executeItem, exitPluginMode]);
+  }, [mode, menuOpen, displayedItems, selectedIndex, query, clipboardAttachment, executeItem, exitPluginMode]);
 
   const isSoloBar =
     isGlobalSearch && !hasQuery && recentItems.length === 0 && !statusMessage;
@@ -568,6 +636,7 @@ export function App() {
       <SearchBar
         value={isGlobalSearch ? query : pluginInput}
         dockedPlugin={dockedPlugin}
+        clipboardAttachment={isGlobalSearch ? clipboardAttachment : null}
         solo={isSoloBar}
         menuOpen={menuOpen}
         inputRef={inputRef}
@@ -579,9 +648,13 @@ export function App() {
               window.clearTimeout(searchTimerRef.current);
               searchTimerRef.current = null;
             }
-            runSearch(val);
+            const attached = clipboardAttachmentRef.current;
+            const effective = attached !== null && val.trim().length === 0 ? attached : val;
+            runSearch(effective, attached !== null);
           }
         }}
+        onSplitClipboardAttachment={handleSplitClipboardAttachment}
+        onClearClipboardAttachment={handleClearClipboardAttachment}
         onExitPlugin={exitPluginMode}
         onToggleMenu={() => setMenuOpen((prev) => !prev)}
         onCloseMenu={() => setMenuOpen(false)}
@@ -589,6 +662,7 @@ export function App() {
           setMode("settings");
           setActivePlugin(null);
           setQuery("");
+          setClipboardAttachment(null);
           setPluginInput("");
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
@@ -597,6 +671,7 @@ export function App() {
           setMode("store");
           setActivePlugin(null);
           setQuery("");
+          setClipboardAttachment(null);
           setPluginInput("");
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);

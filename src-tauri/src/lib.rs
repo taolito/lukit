@@ -148,6 +148,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::search_items,
+            commands::consume_new_clipboard_text,
             commands::get_recent_items,
             commands::execute_item,
             commands::plugin_invoke,
@@ -246,13 +247,19 @@ pub fn run() {
                                                 if commands::manifest_allows_standalone_window(
                                                     &manifest, &spec.mode,
                                                 ) {
-                                                    let _ =
-                                                        window::toggle_plugin_window_for_manifest(
-                                                            app,
-                                                            &manifest,
-                                                            feature_code_opt,
-                                                            spec,
+                                                    let app_clone = app.clone();
+                                                    let manifest_owned = manifest.clone();
+                                                    let spec_owned = spec.clone();
+                                                    let fc_owned =
+                                                        feature_code_opt.map(str::to_string);
+                                                    tauri::async_runtime::spawn(async move {
+                                                        let _ = window::toggle_plugin_window_for_manifest(
+                                                            &app_clone,
+                                                            &manifest_owned,
+                                                            fc_owned.as_deref(),
+                                                            &spec_owned,
                                                         );
+                                                    });
                                                     return;
                                                 }
                                             }

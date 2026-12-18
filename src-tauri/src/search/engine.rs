@@ -21,6 +21,7 @@ pub struct SearchOptions {
     pub pinyin: bool,
     pub frecency: bool,
     pub apps_first: bool,
+    pub plugins_first: bool,
     pub regex_match: bool,
 }
 
@@ -30,6 +31,7 @@ impl Default for SearchOptions {
             pinyin: true,
             frecency: true,
             apps_first: true,
+            plugins_first: false,
             regex_match: true,
         }
     }
@@ -397,6 +399,27 @@ impl SearchEngine {
                 consider(&mut best_tier, &mut best_score, &mut best_indices, 7, 1200, None);
             }
 
+            // 超长粘贴文本（如大段 JSON/文章）仅执行正则匹配，跳过无意义的标题模糊扫描
+            if q_chars > 120 {
+                if best_tier > 0 && best_score > 0 {
+                    let frecency_bonus = if opts.frecency {
+                        damped_frecency_bonus(idx.item.frecency, best_tier)
+                    } else {
+                        0
+                    };
+                    ranked.push(RankedResult {
+                        tier: best_tier,
+                        res: SearchResult {
+                            item: idx.item.clone(),
+                            score: best_score.saturating_add(frecency_bonus),
+                            matched_indices: best_indices,
+                            matched_by_regex,
+                        },
+                    });
+                }
+                continue;
+            }
+
             // 2. 标题分层匹配（直接复用预计算小写与字符切片，零重复堆分配）
             let title_lower = &idx.runtime.title_lower;
             indices_buf.clear();
@@ -620,13 +643,17 @@ impl SearchEngine {
             }
         }
 
-        // 排序规则：正则精确命中 > 本地应用优先 > 匹配质量分层 (tier) > 综合分（含对数阻尼常用度）> 标题更短者优先
+        // 排序规则：正则精确命中 > 插件优先/本地应用优先 > 匹配质量分层 (tier) > 综合分（含对数阻尼常用度）> 标题更短者优先
         ranked.sort_by(|a, b| {
             b.res
                 .matched_by_regex
                 .cmp(&a.res.matched_by_regex)
                 .then_with(|| {
-                    if opts.apps_first {
+                    if opts.plugins_first {
+                        let a_plugin = a.res.item.category == ItemCategory::Plugin;
+                        let b_plugin = b.res.item.category == ItemCategory::Plugin;
+                        b_plugin.cmp(&a_plugin)
+                    } else if opts.apps_first {
                         let a_app = a.res.item.category == ItemCategory::App;
                         let b_app = b.res.item.category == ItemCategory::App;
                         b_app.cmp(&a_app)
@@ -967,5 +994,63 @@ mod tests {
             idea_after.first().map(|r| r.item.id.as_str()),
             Some("app:idea-ce")
         );
+    }
+
+    #[test]
+    fn test_plugins_first_ranking_for_clipboard_append_search() {
+        let items = vec![
+            SearchItem {
+                id: "app:json-viewer".into(),
+                title: "JSON Viewer".into(),
+                subtitle: "Desktop app".into(),
+                category: ItemCategory::App,
+                icon: "app".into(),
+                aliases: vec!["json".into()],
+                regex_patterns: Vec::new(),
+                frecency: 100,
+                exec: Some("json.exe".into()),
+                args: Vec::new(),
+                working_dir: None,
+            },
+            SearchItem {
+                id: "plugin:json-formatter:default".into(),
+                title: "JSON 格式化".into(),
+                subtitle: "插件".into(),
+                category: ItemCategory::Plugin,
+                icon: "plugin".into(),
+                aliases: vec!["json".into()],
+                regex_patterns: Vec::new(),
+                frecency: 10,
+                exec: None,
+                args: Vec::new(),
+                working_dir: None,
+            },
+        ];
+        let mut engine = SearchEngine::new(items);
+
+        // 普通模式：应用优先
+        let normal = engine.search_with_options(
+            "json",
+            5,
+            &SearchOptions {
+                apps_first: true,
+                plugins_first: false,
+                ..SearchOptions::default()
+            },
+        );
+        assert_eq!(normal[0].item.category, ItemCategory::App);
+
+        // 剪贴板附带追加搜索模式：插件优先于应用
+        let plugins_first = engine.search_with_options(
+            "json",
+            5,
+            &SearchOptions {
+                apps_first: false,
+                plugins_first: true,
+                ..SearchOptions::default()
+            },
+        );
+        assert_eq!(plugins_first[0].item.category, ItemCategory::Plugin);
+        assert_eq!(plugins_first[1].item.category, ItemCategory::App);
     }
 }
