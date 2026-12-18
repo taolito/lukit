@@ -87,6 +87,46 @@ export interface UpdateCheckResult {
   message: string;
 }
 
+export interface CustomAppEntry {
+  id: string;
+  name: string;
+  exec: string;
+  args: string[];
+  workingDir?: string | null;
+  aliases: string[];
+  description: string;
+}
+
+export interface CustomRegexRule {
+  id: string;
+  targetId: string;
+  targetLabel: string;
+  targetCategory: string;
+  pattern: string;
+  note: string;
+  enabled: boolean;
+}
+
+export interface PickedLocalApp {
+  path: string;
+  name: string;
+  workingDir?: string | null;
+}
+
+export interface SearchableTarget {
+  id: string;
+  title: string;
+  subtitle: string;
+  category: "app" | "plugin" | "command";
+  icon: string;
+}
+
+export interface RegexValidationResult {
+  valid: boolean;
+  error?: string | null;
+  matched?: boolean | null;
+}
+
 export interface LukitConfig {
   shortcut: string;
   theme: ThemeMode;
@@ -99,6 +139,8 @@ export interface LukitConfig {
   webdav: WebDavConfig;
   launchAtLogin: boolean;
   pluginShortcuts: Record<string, string>;
+  customApps: CustomAppEntry[];
+  customRegexRules: CustomRegexRule[];
 }
 
 export const DEFAULT_CONFIG: LukitConfig = {
@@ -145,4 +187,6 @@ export const DEFAULT_CONFIG: LukitConfig = {
   },
   launchAtLogin: true,
   pluginShortcuts: {},
+  customApps: [],
+  customRegexRules: [],
 };

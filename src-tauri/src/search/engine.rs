@@ -6,7 +6,20 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::pinyin_util::{preprocess_text, PreprocessedText};
+use crate::config::{CustomAppEntry, CustomRegexRule};
 use crate::scanner::ScannedApp;
+
+pub const CUSTOM_APP_ID_PREFIX: &str = "custom:app:";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchableTarget {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub category: ItemCategory,
+    pub icon: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -142,6 +155,7 @@ impl IndexedItem {
 
 pub struct SearchEngine {
     items: Vec<IndexedItem>,
+    custom_regexes: Vec<(String, Regex)>,
     matcher: Matcher,
     utf32_buf: Vec<char>,
 }
@@ -162,6 +176,7 @@ impl SearchEngine {
         }
         Self {
             items,
+            custom_regexes: Vec::new(),
             matcher: Matcher::new(Config::DEFAULT),
             utf32_buf: Vec::with_capacity(256),
         }
@@ -178,16 +193,19 @@ impl SearchEngine {
             .count()
     }
 
-    /// 导出已预处理的本地应用条目，用于写入二进制缓存
+    /// 导出已预处理的系统扫描应用条目（不含用户手动导入的应用），用于写入二进制缓存
     pub fn export_indexed_apps(&self) -> Vec<IndexedItem> {
         self.items
             .iter()
-            .filter(|i| i.item.category == ItemCategory::App)
+            .filter(|i| {
+                i.item.category == ItemCategory::App
+                    && !i.item.id.starts_with(CUSTOM_APP_ID_PREFIX)
+            })
             .cloned()
             .collect()
     }
 
-    /// 将后台线程预处理好的应用条目合并进搜索引擎，保留已有 Frecency 权重与内置命令/插件
+    /// 将后台线程预处理好的系统应用条目合并进搜索引擎，保留已有 Frecency 权重、手动导入应用与命令/插件
     pub fn merge_indexed_apps(&mut self, mut scanned_indexed: Vec<IndexedItem>) {
         let frecency_map: HashMap<String, u32> = self
             .items
@@ -202,15 +220,133 @@ impl SearchEngine {
             entry.ensure_compiled();
         }
 
-        let non_apps: Vec<IndexedItem> = self
+        let preserved: Vec<IndexedItem> = self
             .items
             .iter()
-            .filter(|i| i.item.category != ItemCategory::App)
+            .filter(|i| {
+                i.item.category != ItemCategory::App
+                    || i.item.id.starts_with(CUSTOM_APP_ID_PREFIX)
+            })
             .cloned()
             .collect();
 
-        self.items = non_apps;
+        self.items = preserved;
         self.items.extend(scanned_indexed);
+    }
+
+    /// 构建用户手动导入的本地应用/快捷方式索引项
+    pub fn build_indexed_custom_apps(entries: &[CustomAppEntry]) -> Vec<IndexedItem> {
+        entries
+            .iter()
+            .filter(|e| !e.name.trim().is_empty() && !e.exec.trim().is_empty())
+            .map(|e| {
+                let id = if e.id.starts_with(CUSTOM_APP_ID_PREFIX) {
+                    e.id.clone()
+                } else {
+                    format!("{CUSTOM_APP_ID_PREFIX}{}", e.id.trim())
+                };
+                let mut aliases: Vec<String> = e
+                    .aliases
+                    .iter()
+                    .map(|a| a.trim().to_string())
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                if let Some(stem) = std::path::Path::new(e.exec.trim())
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                {
+                    if !stem.is_empty()
+                        && !stem.eq_ignore_ascii_case(e.name.trim())
+                        && !aliases.iter().any(|a| a.eq_ignore_ascii_case(stem))
+                    {
+                        aliases.push(stem.to_string());
+                    }
+                }
+                let subtitle = if !e.description.trim().is_empty() {
+                    e.description.trim().to_string()
+                } else {
+                    format!("本地导入 · {}", e.exec.trim())
+                };
+                let item = SearchItem {
+                    id,
+                    title: e.name.trim().to_string(),
+                    subtitle,
+                    category: ItemCategory::App,
+                    icon: e.exec.trim().to_string(),
+                    aliases,
+                    regex_patterns: Vec::new(),
+                    frecency: 12,
+                    exec: Some(e.exec.trim().to_string()),
+                    args: e.args.clone(),
+                    working_dir: e
+                        .working_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                };
+                IndexedItem::from_item(item)
+            })
+            .collect()
+    }
+
+    /// 热更新用户手动导入的本地应用/快捷方式（保留 Frecency 权重）
+    pub fn merge_custom_apps(&mut self, entries: &[CustomAppEntry]) {
+        let frecency_map: HashMap<String, u32> = self
+            .items
+            .iter()
+            .filter(|i| i.item.id.starts_with(CUSTOM_APP_ID_PREFIX))
+            .map(|i| (i.item.id.clone(), i.item.frecency))
+            .collect();
+
+        let mut custom_indexed = Self::build_indexed_custom_apps(entries);
+        for entry in &mut custom_indexed {
+            if let Some(&prev) = frecency_map.get(&entry.item.id) {
+                entry.item.frecency = prev;
+            }
+            entry.ensure_compiled();
+        }
+
+        self.items
+            .retain(|i| !i.item.id.starts_with(CUSTOM_APP_ID_PREFIX));
+        self.items.extend(custom_indexed);
+    }
+
+    /// 热更新用户为应用/插件添加的自定义匹配正则规则
+    pub fn set_custom_regex_rules(&mut self, rules: &[CustomRegexRule]) {
+        self.custom_regexes = rules
+            .iter()
+            .filter(|r| r.enabled && !r.target_id.trim().is_empty() && !r.pattern.trim().is_empty())
+            .filter_map(|r| {
+                Regex::new(r.pattern.trim())
+                    .ok()
+                    .map(|re| (r.target_id.trim().to_string(), re))
+            })
+            .collect();
+    }
+
+    /// 列出所有可绑定自定义正则的应用与插件条目
+    pub fn list_searchable_targets(&self) -> Vec<SearchableTarget> {
+        let mut out: Vec<SearchableTarget> = self
+            .items
+            .iter()
+            .filter(|i| matches!(i.item.category, ItemCategory::App | ItemCategory::Plugin))
+            .map(|i| SearchableTarget {
+                id: i.item.id.clone(),
+                title: i.item.title.clone(),
+                subtitle: i.item.subtitle.clone(),
+                category: i.item.category.clone(),
+                icon: i.item.icon.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let a_is_plugin = a.category == ItemCategory::Plugin;
+            let b_is_plugin = b.category == ItemCategory::Plugin;
+            b_is_plugin
+                .cmp(&a_is_plugin)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        out
     }
 
     /// 热更新已启用插件的触发词与正则索引（安装/卸载/启用/禁用后无需重启）
@@ -368,6 +504,7 @@ impl SearchEngine {
         let mut indices_buf = Vec::new();
         let matcher = &mut self.matcher;
         let utf32_buf = &mut self.utf32_buf;
+        let custom_regexes = &self.custom_regexes;
 
         for idx in &self.items {
             let mut best_tier: u8 = 0;
@@ -393,8 +530,17 @@ impl SearchEngine {
                 }
             };
 
-            // 1. 插件正则规则匹配（如 JSON 字符串、四则运算表达式等）
-            if opts.regex_match && idx.compiled_regexes.iter().any(|re| re.is_match(trimmed)) {
+            // 1. 插件内置正则 & 用户自定义应用/插件正则匹配
+            let matched_custom = custom_regexes.iter().any(|(target_id, re)| {
+                let id_match = idx.item.id == *target_id
+                    || (target_id.starts_with("plugin:")
+                        && idx.item.id.starts_with(target_id.as_str())
+                        && idx.item.id.as_bytes().get(target_id.len()) == Some(&b':'));
+                id_match && re.is_match(trimmed)
+            });
+            if opts.regex_match
+                && (idx.compiled_regexes.iter().any(|re| re.is_match(trimmed)) || matched_custom)
+            {
                 matched_by_regex = true;
                 consider(&mut best_tier, &mut best_score, &mut best_indices, 7, 1200, None);
             }
@@ -1052,5 +1198,94 @@ mod tests {
         );
         assert_eq!(plugins_first[0].item.category, ItemCategory::Plugin);
         assert_eq!(plugins_first[1].item.category, ItemCategory::App);
+    }
+
+    #[test]
+    fn test_custom_apps_preserved_across_rescan_and_searchable() {
+        let mut engine = SearchEngine::new(builtin_items());
+        engine.merge_custom_apps(&[CustomAppEntry {
+            id: "custom:app:portable-tool".into(),
+            name: "绿色工具箱".into(),
+            exec: r"D:\Tools\Portable\toolbox.exe".into(),
+            args: vec!["--tray".into()],
+            working_dir: Some(r"D:\Tools\Portable".into()),
+            aliases: vec!["ptb".into()],
+            description: "便携工具".into(),
+        }]);
+
+        // 模拟重新扫描系统应用，不应覆盖用户手动导入的应用
+        engine.merge_indexed_apps(SearchEngine::build_indexed_apps(vec![ScannedApp {
+            id: "app:notepad".into(),
+            name: "Notepad".into(),
+            exec: "notepad.exe".into(),
+            args: vec![],
+            working_dir: None,
+            icon_path: None,
+            description: "记事本".into(),
+            aliases: vec![],
+        }]));
+
+        let hits = engine.search("ptb", 5);
+        assert_eq!(hits.first().map(|r| r.item.id.as_str()), Some("custom:app:portable-tool"));
+        assert_eq!(engine.export_indexed_apps().len(), 1);
+    }
+
+    #[test]
+    fn test_custom_regex_rules_match_apps_and_plugins() {
+        let mut items = builtin_items();
+        items.push(SearchItem {
+            id: "app:vscode".into(),
+            title: "Visual Studio Code".into(),
+            subtitle: "代码编辑器".into(),
+            category: ItemCategory::App,
+            icon: "app".into(),
+            aliases: vec!["code".into()],
+            regex_patterns: vec![],
+            frecency: 10,
+            exec: Some("code.exe".into()),
+            args: vec![],
+            working_dir: None,
+        });
+        items.push(SearchItem {
+            id: "plugin:jira-helper:open".into(),
+            title: "Jira 助手".into(),
+            subtitle: "打开工单".into(),
+            category: ItemCategory::Plugin,
+            icon: "plugin".into(),
+            aliases: vec!["jira".into()],
+            regex_patterns: vec![],
+            frecency: 10,
+            exec: None,
+            args: vec![],
+            working_dir: None,
+        });
+
+        let mut engine = SearchEngine::new(items);
+        engine.set_custom_regex_rules(&[
+            CustomRegexRule {
+                id: "r1".into(),
+                target_id: "app:vscode".into(),
+                target_label: "Visual Studio Code".into(),
+                target_category: "app".into(),
+                pattern: r"^code://.+".into(),
+                note: "快速打开 VSCode".into(),
+                enabled: true,
+            },
+            CustomRegexRule {
+                id: "r2".into(),
+                target_id: "plugin:jira-helper".into(),
+                target_label: "Jira 助手".into(),
+                target_category: "plugin".into(),
+                pattern: r"^[A-Z]{2,}-\d+$".into(),
+                note: "工单号".into(),
+                enabled: true,
+            },
+        ]);
+
+        let app_hits = engine.search("code://repo", 5);
+        assert_eq!(app_hits.first().map(|r| (r.item.id.as_str(), r.matched_by_regex)), Some(("app:vscode", true)));
+
+        let plugin_hits = engine.search("PROJ-1234", 5);
+        assert_eq!(plugin_hits.first().map(|r| (r.item.id.as_str(), r.matched_by_regex)), Some(("plugin:jira-helper:open", true)));
     }
 }

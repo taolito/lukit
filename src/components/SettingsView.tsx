@@ -33,9 +33,14 @@ import {
 } from "lucide-react";
 import type {
   AppInfo,
+  CustomAppEntry,
+  CustomRegexRule,
   LukitConfig,
   MaterialMode,
+  PickedLocalApp,
   PullSyncResponse,
+  RegexValidationResult,
+  SearchableTarget,
   SyncEncryptionStatus,
   SyncProtocol,
   SyncReport,
@@ -105,6 +110,13 @@ const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[] }> = 
   {
     section: "behavior",
     keywords: [
+      "导入",
+      "快捷方式",
+      "自定义应用",
+      "本地应用",
+      "正则",
+      "regex",
+      "匹配规则",
       "最近",
       "上限",
       "检索",
@@ -218,6 +230,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [rescanning, setRescanning] = useState(false);
+
+  // 本地导入快捷方式/应用 & 自定义匹配正则状态
+  const [behaviorNotice, setBehaviorNotice] = useState<string | null>(null);
+  const [showAddAppForm, setShowAddAppForm] = useState(false);
+  const [newAppName, setNewAppName] = useState("");
+  const [newAppExec, setNewAppExec] = useState("");
+  const [newAppWorkingDir, setNewAppWorkingDir] = useState("");
+  const [newAppAliases, setNewAppAliases] = useState("");
+  const [newAppArgs, setNewAppArgs] = useState("");
+  const [pickingAppFile, setPickingAppFile] = useState(false);
+
+  const [searchableTargets, setSearchableTargets] = useState<SearchableTarget[]>([]);
+  const [showAddRegexForm, setShowAddRegexForm] = useState(false);
+  const [regexTargetFilter, setRegexTargetFilter] = useState("");
+  const [regexTargetId, setRegexTargetId] = useState("");
+  const [regexPattern, setRegexPattern] = useState("");
+  const [regexNote, setRegexNote] = useState("");
+  const [regexSample, setRegexSample] = useState("");
+  const [regexValidation, setRegexValidation] = useState<RegexValidationResult | null>(null);
   const [copied, setCopied] = useState(false);
   const [autostartEnabled, setAutostartEnabled] = useState<boolean>(Boolean(config.launchAtLogin));
   const [togglingAutostart, setTogglingAutostart] = useState(false);
@@ -558,6 +589,171 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     } finally {
       setRescanning(false);
     }
+  };
+
+  useEffect(() => {
+    if (!behaviorNotice) return;
+    const timer = window.setTimeout(() => setBehaviorNotice(null), 3800);
+    return () => window.clearTimeout(timer);
+  }, [behaviorNotice]);
+
+  useEffect(() => {
+    if (section !== "behavior") return;
+    let cancelled = false;
+    invoke<SearchableTarget[]>("list_searchable_targets")
+      .then((list) => {
+        if (!cancelled) setSearchableTargets(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [section, config.customApps, appCount]);
+
+  useEffect(() => {
+    if (!showAddRegexForm) return;
+    const trimmed = regexPattern.trim();
+    if (!trimmed) {
+      setRegexValidation(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      invoke<RegexValidationResult>("validate_regex_pattern", {
+        pattern: trimmed,
+        sample: regexSample.trim() || null,
+      })
+        .then((res) => {
+          if (!cancelled) setRegexValidation(res);
+        })
+        .catch(() => {});
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [showAddRegexForm, regexPattern, regexSample]);
+
+  const filteredTargets = useMemo(() => {
+    const q = regexTargetFilter.trim().toLowerCase();
+    if (!q) return searchableTargets;
+    return searchableTargets.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.subtitle.toLowerCase().includes(q) ||
+        t.id.toLowerCase().includes(q)
+    );
+  }, [searchableTargets, regexTargetFilter]);
+
+  const handlePickLocalApp = async () => {
+    setPickingAppFile(true);
+    try {
+      const picked = await invoke<PickedLocalApp | null>("pick_local_app_file");
+      if (!picked) return;
+      setNewAppName(picked.name);
+      setNewAppExec(picked.path);
+      setNewAppWorkingDir(picked.workingDir ?? "");
+      setShowAddAppForm(true);
+    } catch (err) {
+      setBehaviorNotice(`选择文件失败：${String(err)}`);
+    } finally {
+      setPickingAppFile(false);
+    }
+  };
+
+  const handleSaveCustomApp = async () => {
+    const name = newAppName.trim();
+    const exec = newAppExec.trim();
+    if (!name || !exec) {
+      setBehaviorNotice("请填写应用名称和本地路径");
+      return;
+    }
+    const aliases = newAppAliases
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const args = newAppArgs
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    const entry: CustomAppEntry = {
+      id: `custom:app:${Date.now().toString(36)}`,
+      name,
+      exec,
+      args,
+      workingDir: newAppWorkingDir.trim() || null,
+      aliases,
+      description: "",
+    };
+    const nextApps = [...(config.customApps ?? []), entry];
+    await onUpdateConfig({ ...config, customApps: nextApps });
+    setNewAppName("");
+    setNewAppExec("");
+    setNewAppWorkingDir("");
+    setNewAppAliases("");
+    setNewAppArgs("");
+    setShowAddAppForm(false);
+    setBehaviorNotice(`已导入「${name}」，现在可在主搜索框直接检索打开`);
+  };
+
+  const handleDeleteCustomApp = async (entry: CustomAppEntry) => {
+    const nextApps = (config.customApps ?? []).filter((a) => a.id !== entry.id);
+    await onUpdateConfig({ ...config, customApps: nextApps });
+    setBehaviorNotice(`已移除导入项「${entry.name}」`);
+  };
+
+  const handleSaveRegexRule = async () => {
+    const target = searchableTargets.find((t) => t.id === regexTargetId);
+    const pattern = regexPattern.trim();
+    if (!target) {
+      setBehaviorNotice("请选择要绑定的目标应用或插件");
+      return;
+    }
+    if (!pattern) {
+      setBehaviorNotice("请输入正则表达式");
+      return;
+    }
+    const check = await invoke<RegexValidationResult>("validate_regex_pattern", {
+      pattern,
+      sample: null,
+    });
+    if (!check.valid) {
+      setRegexValidation(check);
+      setBehaviorNotice(check.error ?? "正则表达式语法无效");
+      return;
+    }
+    const rule: CustomRegexRule = {
+      id: `regex:${Date.now().toString(36)}`,
+      targetId: target.id,
+      targetLabel: target.title,
+      targetCategory: target.category,
+      pattern,
+      note: regexNote.trim(),
+      enabled: true,
+    };
+    const nextRules = [...(config.customRegexRules ?? []), rule];
+    await onUpdateConfig({ ...config, customRegexRules: nextRules });
+    setRegexTargetId("");
+    setRegexTargetFilter("");
+    setRegexPattern("");
+    setRegexNote("");
+    setRegexSample("");
+    setRegexValidation(null);
+    setShowAddRegexForm(false);
+    setBehaviorNotice(`已为「${target.title}」添加自定义匹配正则`);
+  };
+
+  const handleToggleRegexRule = async (ruleId: string, enabled: boolean) => {
+    const nextRules = (config.customRegexRules ?? []).map((r) =>
+      r.id === ruleId ? { ...r, enabled } : r
+    );
+    await onUpdateConfig({ ...config, customRegexRules: nextRules });
+  };
+
+  const handleDeleteRegexRule = async (rule: CustomRegexRule) => {
+    const nextRules = (config.customRegexRules ?? []).filter((r) => r.id !== rule.id);
+    await onUpdateConfig({ ...config, customRegexRules: nextRules });
+    setBehaviorNotice(`已删除「${rule.targetLabel || rule.targetId}」的正则规则`);
   };
 
   const handleToggleSyncEnabled = (enabled: boolean) => {
@@ -1119,7 +1315,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <SettingsCard
               icon={<HardDrive size={16} />}
               title="本地应用与 UWP 索引"
-              description={`当前已索引 ${appCount} 个应用（含系统工具与 Microsoft Store 应用）`}
+              description={`当前已索引 ${appCount} 个应用（含系统工具、Store 应用与手动导入项）`}
               action={
                 <button
                   type="button"
@@ -1135,6 +1331,324 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </button>
               }
             />
+
+            {behaviorNotice && (
+              <div className="win-inline-notice">{behaviorNotice}</div>
+            )}
+
+            <div className="win-plugin-shortcuts-card">
+              <div className="win-plugin-shortcuts-header">
+                <div className="win-plugin-shortcuts-title-wrap">
+                  <FolderOpen size={15} />
+                  <div>
+                    <div className="win-plugin-shortcuts-title">
+                      导入本地快捷方式与应用
+                    </div>
+                    <div className="win-plugin-shortcuts-desc">
+                      添加任意目录的 .lnk / .exe / 脚本等快捷方式或便携应用，导入后即可在搜索框直接检索打开
+                    </div>
+                  </div>
+                </div>
+                <div className="win-about-actions">
+                  <button
+                    type="button"
+                    className="win-btn-primary"
+                    disabled={pickingAppFile}
+                    onClick={handlePickLocalApp}
+                  >
+                    <FolderOpen size={13} />
+                    <span>{pickingAppFile ? "选择中..." : "选择文件"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="win-btn-secondary"
+                    onClick={() => setShowAddAppForm((v) => !v)}
+                  >
+                    <Plus size={13} />
+                    <span>{showAddAppForm ? "收起" : "手动添加"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {showAddAppForm && (
+                <div className="win-custom-form">
+                  <div className="win-custom-form-grid">
+                    <label className="win-field">
+                      <span className="win-field-label">应用名称</span>
+                      <input
+                        className="win-input"
+                        placeholder="例如：微信便携版 / 部署脚本"
+                        value={newAppName}
+                        onChange={(e) => setNewAppName(e.target.value)}
+                      />
+                    </label>
+                    <label className="win-field">
+                      <span className="win-field-label">别名关键词（可选，逗号分隔）</span>
+                      <input
+                        className="win-input"
+                        placeholder="例如：wx, wechat"
+                        value={newAppAliases}
+                        onChange={(e) => setNewAppAliases(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <label className="win-field">
+                    <span className="win-field-label">目标路径（.lnk / .exe / .url / 脚本）</span>
+                    <div className="win-input-row">
+                      <input
+                        className="win-input"
+                        placeholder="例如：D:\Tools\App\app.exe 或桌面快捷方式路径"
+                        value={newAppExec}
+                        onChange={(e) => setNewAppExec(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="win-btn-secondary"
+                        disabled={pickingAppFile}
+                        onClick={handlePickLocalApp}
+                      >
+                        浏览
+                      </button>
+                    </div>
+                  </label>
+                  <div className="win-custom-form-grid">
+                    <label className="win-field">
+                      <span className="win-field-label">启动参数（可选）</span>
+                      <input
+                        className="win-input"
+                        placeholder="例如：--profile work"
+                        value={newAppArgs}
+                        onChange={(e) => setNewAppArgs(e.target.value)}
+                      />
+                    </label>
+                    <label className="win-field">
+                      <span className="win-field-label">工作目录（可选）</span>
+                      <input
+                        className="win-input"
+                        placeholder="默认使用目标所在目录"
+                        value={newAppWorkingDir}
+                        onChange={(e) => setNewAppWorkingDir(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="win-custom-form-actions">
+                    <button
+                      type="button"
+                      className="win-btn-secondary"
+                      onClick={() => setShowAddAppForm(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="win-btn-primary"
+                      onClick={handleSaveCustomApp}
+                    >
+                      <Save size={13} />
+                      <span>保存并加入索引</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {(config.customApps ?? []).length === 0 ? (
+                <div className="win-plugin-shortcuts-empty">
+                  暂未导入本地快捷方式或应用，点击右上角「选择文件」即可快速添加。
+                </div>
+              ) : (
+                <div className="win-plugin-shortcuts-list">
+                  {(config.customApps ?? []).map((entry) => (
+                    <div key={entry.id} className="win-custom-row">
+                      <div className="win-custom-row-main">
+                        <div className="win-custom-row-title-line">
+                          <span className="win-custom-row-title">{entry.name}</span>
+                          {entry.aliases.map((al) => (
+                            <span key={al} className="win-tag-pill">
+                              {al}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="win-custom-row-sub" title={entry.exec}>
+                          {entry.exec}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="win-icon-btn-subtle"
+                        title="移除此导入项"
+                        onClick={() => handleDeleteCustomApp(entry)}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="win-plugin-shortcuts-card">
+              <div className="win-plugin-shortcuts-header">
+                <div className="win-plugin-shortcuts-title-wrap">
+                  <Sparkles size={15} />
+                  <div>
+                    <div className="win-plugin-shortcuts-title">
+                      自定义匹配正则
+                    </div>
+                    <div className="win-plugin-shortcuts-desc">
+                      为任意应用或插件添加正则表达式，输入或粘贴命中文本时自动置顶匹配
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="win-btn-primary"
+                  onClick={() => setShowAddRegexForm((v) => !v)}
+                >
+                  <Plus size={13} />
+                  <span>{showAddRegexForm ? "收起" : "新增正则"}</span>
+                </button>
+              </div>
+
+              {showAddRegexForm && (
+                <div className="win-custom-form">
+                  <div className="win-custom-form-grid">
+                    <label className="win-field">
+                      <span className="win-field-label">筛选目标应用 / 插件</span>
+                      <input
+                        className="win-input"
+                        placeholder="输入名称筛选..."
+                        value={regexTargetFilter}
+                        onChange={(e) => setRegexTargetFilter(e.target.value)}
+                      />
+                    </label>
+                    <label className="win-field">
+                      <span className="win-field-label">绑定目标</span>
+                      <select
+                        className="win-select"
+                        value={regexTargetId}
+                        onChange={(e) => setRegexTargetId(e.target.value)}
+                      >
+                        <option value="">请选择应用或插件...</option>
+                        {filteredTargets.slice(0, 120).map((t) => (
+                          <option key={t.id} value={t.id}>
+                            [{t.category === "plugin" ? "插件" : "应用"}] {t.title}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <div className="win-custom-form-grid">
+                    <label className="win-field">
+                      <span className="win-field-label">正则表达式（Rust regex 语法）</span>
+                      <input
+                        className="win-input win-input-mono"
+                        placeholder="例如：^[A-Z]{2,}-\d+$ 或 ^https?://"
+                        value={regexPattern}
+                        onChange={(e) => setRegexPattern(e.target.value)}
+                      />
+                    </label>
+                    <label className="win-field">
+                      <span className="win-field-label">备注说明（可选）</span>
+                      <input
+                        className="win-input"
+                        placeholder="例如：工单号 / 链接 / 色值"
+                        value={regexNote}
+                        onChange={(e) => setRegexNote(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <label className="win-field">
+                    <span className="win-field-label">实时测试文本（可选）</span>
+                    <input
+                      className="win-input"
+                      placeholder="输入一段示例文本验证是否命中..."
+                      value={regexSample}
+                      onChange={(e) => setRegexSample(e.target.value)}
+                    />
+                  </label>
+                  {regexValidation && (
+                    <div
+                      className={`win-regex-test-status ${
+                        !regexValidation.valid
+                          ? "is-error"
+                          : regexValidation.matched === true
+                          ? "is-match"
+                          : "is-neutral"
+                      }`}
+                    >
+                      {!regexValidation.valid
+                        ? regexValidation.error
+                        : regexValidation.matched === true
+                        ? "正则有效 · 示例文本已命中"
+                        : regexValidation.matched === false
+                        ? "正则有效 · 示例文本未命中"
+                        : "正则语法校验通过"}
+                    </div>
+                  )}
+                  <div className="win-custom-form-actions">
+                    <button
+                      type="button"
+                      className="win-btn-secondary"
+                      onClick={() => setShowAddRegexForm(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="win-btn-primary"
+                      onClick={handleSaveRegexRule}
+                    >
+                      <Save size={13} />
+                      <span>保存规则</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {(config.customRegexRules ?? []).length === 0 ? (
+                <div className="win-plugin-shortcuts-empty">
+                  暂未配置自定义匹配正则，点击右上角「新增正则」即可为常用应用或插件绑定快速匹配规则。
+                </div>
+              ) : (
+                <div className="win-plugin-shortcuts-list">
+                  {(config.customRegexRules ?? []).map((rule) => (
+                    <div key={rule.id} className="win-custom-row">
+                      <div className="win-custom-row-main">
+                        <div className="win-custom-row-title-line">
+                          <span className="win-tag-pill">
+                            {rule.targetCategory === "plugin" ? "插件" : "应用"}
+                          </span>
+                          <span className="win-custom-row-title">
+                            {rule.targetLabel || rule.targetId}
+                          </span>
+                          <code className="win-regex-pill">{rule.pattern}</code>
+                        </div>
+                        {rule.note && (
+                          <div className="win-custom-row-sub">{rule.note}</div>
+                        )}
+                      </div>
+                      <div className="win-custom-row-actions">
+                        <WinToggleSwitch
+                          checked={rule.enabled}
+                          onChange={(checked) =>
+                            handleToggleRegexRule(rule.id, checked)
+                          }
+                          ariaLabel={`启用 ${rule.targetLabel} 正则规则`}
+                        />
+                        <button
+                          type="button"
+                          className="win-icon-btn-subtle"
+                          title="删除此正则规则"
+                          onClick={() => handleDeleteRegexRule(rule)}
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </>
         )}
 

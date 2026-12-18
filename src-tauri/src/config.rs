@@ -198,6 +198,40 @@ impl Default for WebDavConfig {
     }
 }
 
+/// 用户手动导入的本地快捷方式或应用条目
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAppEntry {
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// 用户为应用或插件配置的自定义匹配正则规则
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomRegexRule {
+    pub id: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub target_label: String,
+    #[serde(default)]
+    pub target_category: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LukitConfig {
@@ -225,6 +259,12 @@ pub struct LukitConfig {
     /// 插件专属全局快捷键映射：plugin_id -> 规范化快捷键（如 "Ctrl+Shift+V"）
     #[serde(default)]
     pub plugin_shortcuts: HashMap<String, String>,
+    /// 用户手动导入的本地快捷方式与应用
+    #[serde(default)]
+    pub custom_apps: Vec<CustomAppEntry>,
+    /// 用户为应用或插件添加的自定义匹配正则规则
+    #[serde(default)]
+    pub custom_regex_rules: Vec<CustomRegexRule>,
 }
 
 impl Default for LukitConfig {
@@ -241,6 +281,8 @@ impl Default for LukitConfig {
             webdav: WebDavConfig::default(),
             launch_at_login: true,
             plugin_shortcuts: HashMap::new(),
+            custom_apps: Vec::new(),
+            custom_regex_rules: Vec::new(),
         }
     }
 }
