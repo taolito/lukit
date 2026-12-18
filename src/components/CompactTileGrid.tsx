@@ -13,14 +13,45 @@ interface CompactTileGridProps {
   onExecute: (id: string, matchedByRegex?: boolean, asAdmin?: boolean) => void;
 }
 
+const MAX_FRONTEND_ICON_CACHE = 48;
 const iconCache = new Map<string, string | null>();
 const iconInflight = new Set<string>();
+
+function setLruIcon(key: string, val: string | null): void {
+  if (iconCache.has(key)) {
+    iconCache.delete(key);
+  }
+  iconCache.set(key, val);
+  while (iconCache.size > MAX_FRONTEND_ICON_CACHE) {
+    const oldest = iconCache.keys().next().value;
+    if (oldest === undefined) break;
+    iconCache.delete(oldest);
+  }
+}
 
 export function seedIconCache(entries: Record<string, string | null> | undefined): void {
   if (!entries) return;
   for (const [key, val] of Object.entries(entries)) {
-    iconCache.set(key, val ?? null);
+    setLruIcon(key, val ?? null);
     iconInflight.delete(key);
+  }
+}
+
+/** 窗口隐藏时裁剪前端 Base64 图标缓存，仅保留常用项以释放 JS 堆与图像解码内存 */
+export function trimIconCache(keepKeys?: Iterable<string>): void {
+  if (!keepKeys) {
+    while (iconCache.size > 14) {
+      const oldest = iconCache.keys().next().value;
+      if (oldest === undefined) break;
+      iconCache.delete(oldest);
+    }
+    return;
+  }
+  const keep = new Set(keepKeys);
+  for (const key of Array.from(iconCache.keys())) {
+    if (!keep.has(key)) {
+      iconCache.delete(key);
+    }
   }
 }
 
@@ -98,7 +129,7 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
     })
       .then((res) => {
         for (const target of missing) {
-          iconCache.set(target, res[target] ?? null);
+          setLruIcon(target, res[target] ?? null);
           iconInflight.delete(target);
         }
         if (!cancelled) {
@@ -107,7 +138,7 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
       })
       .catch(() => {
         for (const target of missing) {
-          iconCache.set(target, null);
+          setLruIcon(target, null);
           iconInflight.delete(target);
         }
       });

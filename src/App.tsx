@@ -11,7 +11,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
-import { CompactTileGrid, seedIconCache } from "./components/CompactTileGrid";
+import { CompactTileGrid, seedIconCache, trimIconCache } from "./components/CompactTileGrid";
 import { PluginHostView } from "./components/PluginHostView";
 
 const SettingsView = lazy(() =>
@@ -368,6 +368,7 @@ export function App() {
 
   useEffect(() => {
     let unlistenShown: (() => void) | undefined;
+    let unlistenHidden: (() => void) | undefined;
     let unlistenIndex: (() => void) | undefined;
     let unlistenOpenView: (() => void) | undefined;
     let unlistenOpenPlugin: (() => void) | undefined;
@@ -402,6 +403,16 @@ export function App() {
       }, 0);
     }).then((fn) => {
       unlistenShown = fn;
+    });
+
+    listen("lukit://window-hidden", () => {
+      setMenuOpen(false);
+      if (modeRef.current === "search") {
+        setSearchResults([]);
+      }
+      trimIconCache();
+    }).then((fn) => {
+      unlistenHidden = fn;
     });
 
     listen<string>("lukit://open-view", (event) => {
@@ -482,6 +493,7 @@ export function App() {
 
     return () => {
       unlistenShown?.();
+      unlistenHidden?.();
       unlistenIndex?.();
       unlistenOpenView?.();
       unlistenOpenPlugin?.();

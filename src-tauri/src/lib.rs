@@ -6,6 +6,7 @@ mod config;
 mod crypto;
 mod error;
 mod hotkey;
+mod memory;
 mod paths;
 mod plugin;
 mod scanner;
@@ -192,8 +193,13 @@ pub fn run() {
                     .map(|c| c.window.hide_on_blur)
                     .unwrap_or(true);
                 if hide_on_blur {
-                    window::mark_window_hidden();
-                    let _ = win.hide();
+                    if let Some(main_win) = win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL) {
+                        window::hide_window_and_schedule_trim(win.app_handle(), &main_win);
+                    } else {
+                        window::mark_window_hidden();
+                        let _ = win.hide();
+                        memory::on_main_window_hidden(win.app_handle());
+                    }
                 }
             }
         });
@@ -301,7 +307,9 @@ pub fn run() {
             )
             .setup(move |app| {
                 let silent_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
-                if !silent_autostart {
+                if silent_autostart {
+                    memory::on_main_window_hidden(app.handle());
+                } else {
                     if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                         window::position_on_cursor_monitor(&main_win);
                         let _ = main_win.show();
@@ -401,7 +409,7 @@ pub fn run() {
                             .search_engine
                             .lock()
                             .map(|eng| {
-                                eng.get_recent_items(&recent_ids, 10)
+                                eng.get_recent_items(&recent_ids, 7)
                                     .into_iter()
                                     .filter_map(|r| {
                                         if r.item.category == search::engine::ItemCategory::App {

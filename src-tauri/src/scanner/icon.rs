@@ -8,11 +8,130 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
+const MAX_ICON_MEM_ENTRIES: usize = 64;
+const MAX_ICON_PIXEL_DIM: u32 = 64;
+
 static ICON_MEM_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
 static ICON_INIT_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
 
 fn icon_mem_cache() -> &'static RwLock<HashMap<String, Option<String>>> {
     ICON_MEM_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 后台闲置休眠时清空 Rust 侧图标内存缓存（保留磁盘 PNG 缓存，唤起时按需秒级回读）
+pub fn clear_icon_mem_cache() {
+    if let Ok(mut guard) = icon_mem_cache().write() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
+/// 将超大 UWP/Store PNG 图标（如 256px/310px）等比缩放到 64x64 以内，大幅降低 Base64 内存与传输开销
+pub(crate) fn downscale_png_if_needed(bytes: Vec<u8>, max_dim: u32) -> Vec<u8> {
+    if bytes.is_empty() || max_dim == 0 {
+        return bytes;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let Ok(mut reader) = decoder.read_info() else {
+        return bytes;
+    };
+    let info = reader.info();
+    let src_w = info.width;
+    let src_h = info.height;
+    if src_w == 0 || src_h == 0 || (src_w <= max_dim && src_h <= max_dim) {
+        return bytes;
+    }
+    let Some(buf_size) = reader.output_buffer_size() else {
+        return bytes;
+    };
+    let mut raw = vec![0u8; buf_size];
+    let Ok(frame) = reader.next_frame(&mut raw) else {
+        return bytes;
+    };
+    let pixels = &raw[..frame.buffer_size()];
+    let rgba: Vec<u8> = match frame.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((src_w * src_h * 4) as usize);
+            for chunk in pixels.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((src_w * src_h * 4) as usize);
+            for chunk in pixels.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((src_w * src_h * 4) as usize);
+            for &g in pixels {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => return bytes,
+    };
+
+    let scale = (max_dim as f64 / src_w as f64).min(max_dim as f64 / src_h as f64);
+    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_dim);
+    let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_dim);
+    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
+
+    for dy in 0..dst_h {
+        let y0 = (dy as f64 * src_h as f64 / dst_h as f64).floor() as u32;
+        let y1 = (((dy + 1) as f64 * src_h as f64 / dst_h as f64).ceil() as u32).clamp(y0 + 1, src_h);
+        for dx in 0..dst_w {
+            let x0 = (dx as f64 * src_w as f64 / dst_w as f64).floor() as u32;
+            let x1 = (((dx + 1) as f64 * src_w as f64 / dst_w as f64).ceil() as u32).clamp(x0 + 1, src_w);
+            let mut r_sum = 0u64;
+            let mut g_sum = 0u64;
+            let mut b_sum = 0u64;
+            let mut a_sum = 0u64;
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                let row = (sy * src_w) as usize;
+                for sx in x0..x1 {
+                    let idx = (row + sx as usize) * 4;
+                    if idx + 3 < rgba.len() {
+                        r_sum += rgba[idx] as u64;
+                        g_sum += rgba[idx + 1] as u64;
+                        b_sum += rgba[idx + 2] as u64;
+                        a_sum += rgba[idx + 3] as u64;
+                        count += 1;
+                    }
+                }
+            }
+            let out_idx = ((dy * dst_w + dx) * 4) as usize;
+            if count > 0 {
+                dst[out_idx] = (r_sum / count) as u8;
+                dst[out_idx + 1] = (g_sum / count) as u8;
+                dst[out_idx + 2] = (b_sum / count) as u8;
+                dst[out_idx + 3] = (a_sum / count) as u8;
+            }
+        }
+    }
+
+    let mut out_png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out_png, dst_w, dst_h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let Ok(mut writer) = encoder.write_header() else {
+            return bytes;
+        };
+        if writer.write_image_data(&dst).is_err() {
+            return bytes;
+        }
+    }
+    if !out_png.is_empty() {
+        out_png
+    } else {
+        bytes
+    }
 }
 
 fn ensure_cache_dir_once(cache_dir: &Path) {
@@ -49,7 +168,7 @@ fn read_cached_icon_only(trimmed: &str, cache_dir: &Path) -> Option<Option<Strin
             None
         };
         if let Ok(mut guard) = icon_mem_cache().write() {
-            if guard.len() > 512 {
+            if guard.len() >= MAX_ICON_MEM_ENTRIES {
                 guard.clear();
             }
             guard.insert(trimmed.to_string(), uri.clone());
@@ -72,7 +191,8 @@ pub fn extract_app_icon_data_uri(exec: &str, cache_dir: &Path) -> Option<String>
 
     ensure_cache_dir_once(cache_dir);
     let cache_file = icon_cache_file(trimmed, cache_dir);
-    let result = if let Some(png_bytes) = extract_platform_icon_png(trimmed) {
+    let result = if let Some(raw_png_bytes) = extract_platform_icon_png(trimmed) {
+        let png_bytes = downscale_png_if_needed(raw_png_bytes, MAX_ICON_PIXEL_DIM);
         let _ = fs::write(&cache_file, &png_bytes);
         Some(format!(
             "data:image/png;base64,{}",
@@ -83,7 +203,7 @@ pub fn extract_app_icon_data_uri(exec: &str, cache_dir: &Path) -> Option<String>
     };
 
     if let Ok(mut guard) = icon_mem_cache().write() {
-        if guard.len() > 512 {
+        if guard.len() >= MAX_ICON_MEM_ENTRIES {
             guard.clear();
         }
         guard.insert(trimmed.to_string(), result.clone());
@@ -422,4 +542,31 @@ fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
         writer.write_image_data(rgba).ok()?;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod icon_mem_tests {
+    use super::*;
+
+    #[test]
+    fn test_downscale_large_png_reduces_dimensions() {
+        let mut big = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut big, 128, 128);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let mut data = vec![0u8; 128 * 128 * 4];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((i * 37) % 251) as u8;
+            }
+            w.write_image_data(&data).unwrap();
+        }
+        let small = downscale_png_if_needed(big.clone(), 64);
+        assert!(small.len() < big.len());
+        let dec = png::Decoder::new(std::io::Cursor::new(&small));
+        let reader = dec.read_info().unwrap();
+        assert_eq!(reader.info().width, 64);
+        assert_eq!(reader.info().height, 64);
+    }
 }

@@ -12,7 +12,7 @@
 
   /* 深色模式：深色柔雾（高不透明 Mica 表面，彻底消除底层窗口文字透出） */
   --window-bg: rgba(32, 33, 37, 0.985);
-  --window-blur: blur(0px);
+  --window-blur: none;
   --layer-sub: rgba(255, 255, 255, 0.025);
   --surface-sub: var(--layer-sub);
   --card-bg: rgba(255, 255, 255, 0.045);
@@ -53,13 +53,13 @@
 
 :root[data-resolved-theme="dark"][data-material="acrylic"] {
   --window-bg: rgba(34, 35, 39, 0.925);
-  --window-blur: blur(64px) saturate(135%);
+  --window-blur: blur(32px) saturate(130%);
 }
 
 :root[data-resolved-theme="light"] {
   /* 浅色模式：浅色冰霜 */
   --window-bg: rgba(244, 245, 247, 0.985);
-  --window-blur: blur(0px);
+  --window-blur: none;
   --layer-sub: rgba(255, 255, 255, 0.52);
   --surface-sub: var(--layer-sub);
   --card-bg: rgba(255, 255, 255, 0.84);
@@ -97,7 +97,7 @@
 
 :root[data-resolved-theme="light"][data-material="acrylic"] {
   --window-bg: rgba(244, 245, 248, 0.925);
-  --window-blur: blur(64px) saturate(135%);
+  --window-blur: blur(32px) saturate(130%);
 }
 
 * {
