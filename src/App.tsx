@@ -303,7 +303,7 @@ export function App() {
       window.setTimeout(() => {
         if (document.activeElement?.tagName === "IFRAME") return;
         if (!document.hasFocus()) {
-          invoke("hide_window").catch(() => {});
+          invoke("hide_window", { fromBlur: true }).catch(() => {});
         }
       }, 0);
     };
@@ -438,12 +438,34 @@ export function App() {
       unlistenOpenView = fn;
     });
 
-    listen<{ pluginId: string; featureCode?: string }>(
+    listen<{
+      pluginId: string;
+      featureCode?: string;
+      route?: string | null;
+      params?: unknown;
+    }>(
       "lukit://open-plugin",
       (event) => {
         if (!event.payload?.pluginId) return;
-        const feature = event.payload.featureCode || "default";
-        executeItemRef.current(`plugin:${event.payload.pluginId}:${feature}`);
+        const { pluginId, featureCode, route, params } = event.payload;
+        const feature = featureCode || "default";
+        executeItemRef.current(`plugin:${pluginId}:${feature}`).then(() => {
+          if (route || params !== undefined) {
+            const seq = Date.now();
+            setActivePlugin((prev) =>
+              prev && prev.pluginId === pluginId
+                ? { ...prev, route: route ?? null, routeParams: params, routeSeq: seq }
+                : prev
+            );
+            setMountedPlugins((prev) =>
+              prev.map((p) =>
+                p.pluginId === pluginId
+                  ? { ...p, route: route ?? null, routeParams: params, routeSeq: seq }
+                  : p
+              )
+            );
+          }
+        });
       }
     ).then((fn) => {
       unlistenOpenPlugin = fn;

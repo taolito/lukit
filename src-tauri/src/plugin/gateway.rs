@@ -863,6 +863,44 @@ pub async fn dispatch_plugin_action_async(
                 skip_taskbar: payload.get("skipTaskbar").and_then(|v| v.as_bool()),
                 reusable: payload.get("reusable").and_then(|v| v.as_bool()),
             };
+            // 若调用方未显式传入尺寸/锚点，自动合并该插件保存的运行时布局覆盖（window.setLayout）
+            let mut opts = opts;
+            let has_explicit_geom = opts.layout.anchor.is_some()
+                || opts.layout.width.is_some()
+                || opts.layout.width_percent.is_some()
+                || opts.layout.height.is_some()
+                || opts.layout.height_percent.is_some()
+                || opts.layout.x.is_some()
+                || opts.layout.y.is_some();
+            if !has_explicit_geom {
+                if let Some(state) = app.try_state::<crate::commands::AppState>() {
+                    if let Ok(cfg) = state.config.lock() {
+                        let fc_key = crate::config::plugin_window_override_key(
+                            plugin_id,
+                            opts.feature_code.as_deref(),
+                        );
+                        if let Some(ov) = cfg
+                            .plugin_window_overrides
+                            .get(&fc_key)
+                            .or_else(|| cfg.plugin_window_overrides.get(plugin_id))
+                        {
+                            opts.layout = window::WindowLayoutSpec::from_spec(ov);
+                            if opts.hide_on_blur.is_none() {
+                                opts.hide_on_blur = ov.hide_on_blur;
+                            }
+                            if opts.always_on_top.is_none() {
+                                opts.always_on_top = ov.always_on_top;
+                            }
+                            if opts.transparent.is_none() {
+                                opts.transparent = ov.transparent;
+                            }
+                            if opts.reusable.is_none() {
+                                opts.reusable = ov.reusable;
+                            }
+                        }
+                    }
+                }
+            }
             let info = window::open_plugin_window(app, plugin_id, opts)?;
             Ok(serde_json::to_value(info)?)
         }
@@ -1005,8 +1043,160 @@ pub async fn dispatch_plugin_action_async(
             window::hide_launcher(app)?;
             Ok(json!({ "ok": true }))
         }
+        "window.setPinned" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let pinned = payload
+                .get("pinned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let target = payload
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| if label.is_some() { "plugin" } else { "main" });
+            if target == "plugin" {
+                window::set_plugin_window_pinned(app, plugin_id, label, pinned)?;
+            } else {
+                window::set_main_window_pinned(pinned);
+            }
+            Ok(json!({ "ok": true, "target": target, "pinned": pinned }))
+        }
+        "window.getPinned" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let target = payload
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| if label.is_some() { "plugin" } else { "main" });
+            let pinned = if target == "plugin" {
+                window::get_plugin_window_pinned(plugin_id, label)
+            } else {
+                window::is_main_window_pinned()
+            };
+            Ok(json!({ "target": target, "pinned": pinned }))
+        }
+        "window.setLayout" => {
+            let manifest = verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let feature_code = payload
+                .get("featureCode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mode_str = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("custom");
+            let valid_mode = window::validate_window_mode(mode_str)?;
+            if valid_mode == "fullscreen-overlay" {
+                verify_plugin_permission(paths, plugin_id, "window.overlay")?;
+            }
+            let ov = crate::plugin::manifest::PluginWindowSpec {
+                mode: valid_mode.to_string(),
+                entry: payload.get("entry").and_then(|v| v.as_str()).map(str::to_string),
+                width: payload.get("width").and_then(|v| v.as_f64()),
+                height: payload.get("height").and_then(|v| v.as_f64()),
+                width_percent: payload.get("widthPercent").and_then(|v| v.as_f64()),
+                height_percent: payload.get("heightPercent").and_then(|v| v.as_f64()),
+                anchor: payload.get("anchor").and_then(|v| v.as_str()).map(str::to_string),
+                x: payload.get("x").and_then(|v| v.as_f64()),
+                y: payload.get("y").and_then(|v| v.as_f64()),
+                x_percent: payload.get("xPercent").and_then(|v| v.as_f64()),
+                y_percent: payload.get("yPercent").and_then(|v| v.as_f64()),
+                offset_x: payload.get("offsetX").and_then(|v| v.as_f64()),
+                offset_y: payload.get("offsetY").and_then(|v| v.as_f64()),
+                margin: payload.get("margin").and_then(|v| v.as_f64()),
+                transparent: payload.get("transparent").and_then(|v| v.as_bool()),
+                always_on_top: payload.get("alwaysOnTop").and_then(|v| v.as_bool()),
+                hide_on_blur: payload.get("hideOnBlur").and_then(|v| v.as_bool()),
+                hide_main_window: payload.get("hideMainWindow").and_then(|v| v.as_bool()),
+                decorations: payload.get("decorations").and_then(|v| v.as_bool()),
+                resizable: payload.get("resizable").and_then(|v| v.as_bool()),
+                skip_taskbar: payload.get("skipTaskbar").and_then(|v| v.as_bool()),
+                reusable: payload.get("reusable").and_then(|v| v.as_bool()),
+            };
+            let key = crate::config::plugin_window_override_key(plugin_id, feature_code);
+            let base_spec = feature_code
+                .and_then(|fc| manifest.features.iter().find(|f| f.code == fc))
+                .and_then(|f| f.window_mode.as_ref())
+                .or(manifest.window_mode.as_ref())
+                .cloned()
+                .unwrap_or_else(crate::plugin::manifest::PluginWindowSpec::default_custom);
+            let merged = window::merge_plugin_window_spec(&base_spec, &ov);
+
+            let state = app.state::<crate::commands::AppState>();
+            {
+                let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+                cfg.plugin_window_overrides.insert(key.clone(), ov);
+                crate::config::save_config(paths, &cfg)?;
+            }
+            let label = payload.get("label").and_then(|v| v.as_str()).or(feature_code);
+            let applied = window::apply_plugin_window_layout(app, plugin_id, label, &merged)?;
+            Ok(json!({ "ok": true, "key": key, "applied": applied }))
+        }
+        "window.getLayout" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let feature_code = payload
+                .get("featureCode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let key = crate::config::plugin_window_override_key(plugin_id, feature_code);
+            let state = app.state::<crate::commands::AppState>();
+            let layout = state
+                .config
+                .lock()
+                .map_err(|_| LukitError::StateLock)?
+                .plugin_window_overrides
+                .get(&key)
+                .cloned();
+            Ok(json!({ "key": key, "layout": layout }))
+        }
+        "window.openMain" => {
+            let manifest = load_enabled_manifest(paths, plugin_id)?;
+            let feature_code = payload
+                .get("featureCode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| manifest.features.first().map(|f| f.code.as_str()))
+                .unwrap_or("default");
+            let route = payload
+                .get("route")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let params = payload.get("params").cloned();
+            let close_self = payload
+                .get("closeSelf")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if close_self {
+                let label = payload.get("label").and_then(|v| v.as_str());
+                let _ = window::close_plugin_windows(app, plugin_id, label);
+            }
+            window::emit_open_plugin_with_route(app, plugin_id, feature_code, route, params)?;
+            Ok(json!({ "ok": true }))
+        }
+        "theme.get" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let state = app.state::<crate::commands::AppState>();
+            let (theme, material) = {
+                let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+                (cfg.theme.clone(), cfg.material.clone())
+            };
+            Ok(json!({
+                "theme": theme,
+                "material": material,
+            }))
+        }
         "window.hideAndPaste" => {
             verify_plugin_permission(paths, plugin_id, "window.hideAndPaste")?;
+            let keep_open = payload
+                .get("keepOpen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if let Some(text) = payload.get("text").and_then(|v| v.as_str()) {
                 let mut clipboard = arboard::Clipboard::new()
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
@@ -1029,16 +1219,18 @@ pub async fn dispatch_plugin_action_async(
                     })
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             }
-            let _ = window::close_plugin_windows(app, plugin_id, None);
-            let _ = window::hide_launcher(app);
-            let delay_ms = payload
-                .get("delayMs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(120)
-                .clamp(40, 500);
-            std::thread::sleep(Duration::from_millis(delay_ms));
-            simulate_paste()?;
-            Ok(json!({ "ok": true }))
+            if !keep_open {
+                let _ = window::close_plugin_windows(app, plugin_id, None);
+                let _ = window::hide_launcher(app);
+                let delay_ms = payload
+                    .get("delayMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(120)
+                    .clamp(40, 500);
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                simulate_paste()?;
+            }
+            Ok(json!({ "ok": true, "keepOpen": keep_open }))
         }
         "clipboardHistory.list" => {
             verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
@@ -1105,9 +1297,8 @@ pub async fn dispatch_plugin_action_async(
             let removed = history.clear(include_pinned)?;
             Ok(json!({ "removed": removed }))
         }
-        "clipboardHistory.paste" => {
+        "clipboardHistory.copy" => {
             verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
-            verify_plugin_permission(paths, plugin_id, "window.hideAndPaste")?;
             let id = payload
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -1132,11 +1323,46 @@ pub async fn dispatch_plugin_action_async(
                     .set_text(text)
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             }
-            let _ = window::close_plugin_windows(app, plugin_id, None);
-            let _ = window::hide_launcher(app);
-            std::thread::sleep(Duration::from_millis(120));
-            simulate_paste()?;
             Ok(json!({ "ok": true }))
+        }
+        "clipboardHistory.paste" => {
+            verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
+            verify_plugin_permission(paths, plugin_id, "window.hideAndPaste")?;
+            let keep_open = payload
+                .get("keepOpen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
+            let item = history
+                .get_item(id)?
+                .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
+            let mut clipboard =
+                arboard::Clipboard::new().map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            if item.kind == "image" {
+                let (_, _, png_bytes) = history.get_image_bytes(id, false)?;
+                let (w, h, rgba) = decode_png_bytes_to_rgba(&png_bytes)?;
+                clipboard
+                    .set_image(arboard::ImageData {
+                        width: w as usize,
+                        height: h as usize,
+                        bytes: Cow::Owned(rgba),
+                    })
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            } else if let Some(text) = item.text {
+                clipboard
+                    .set_text(text)
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            }
+            if !keep_open {
+                let _ = window::close_plugin_windows(app, plugin_id, None);
+                let _ = window::hide_launcher(app);
+                std::thread::sleep(Duration::from_millis(120));
+                simulate_paste()?;
+            }
+            Ok(json!({ "ok": true, "keepOpen": keep_open }))
         }
         "screen.capture" => {
             verify_plugin_permission(paths, plugin_id, "screen.capture")?;

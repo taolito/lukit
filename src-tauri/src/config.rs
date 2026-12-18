@@ -265,6 +265,16 @@ pub struct LukitConfig {
     /// 用户为应用或插件添加的自定义匹配正则规则
     #[serde(default)]
     pub custom_regex_rules: Vec<CustomRegexRule>,
+    /// 插件独立窗口的运行时布局覆盖：key 为 "plugin_id" 或 "plugin_id:feature_code"
+    #[serde(default)]
+    pub plugin_window_overrides: HashMap<String, crate::plugin::manifest::PluginWindowSpec>,
+}
+
+pub fn plugin_window_override_key(plugin_id: &str, feature_code: Option<&str>) -> String {
+    match feature_code.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fc) => format!("{plugin_id}:{fc}"),
+        None => plugin_id.to_string(),
+    }
 }
 
 impl Default for LukitConfig {
@@ -283,6 +293,7 @@ impl Default for LukitConfig {
             plugin_shortcuts: HashMap::new(),
             custom_apps: Vec::new(),
             custom_regex_rules: Vec::new(),
+            plugin_window_overrides: HashMap::new(),
         }
     }
 }

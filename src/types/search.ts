@@ -28,6 +28,9 @@ export interface PluginSession {
   version: string;
   entryUrl: string;
   permissions: string[];
+  route?: string | null;
+  routeParams?: unknown;
+  routeSeq?: number;
 }
 
 export interface ExecuteResponse {
