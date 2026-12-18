@@ -199,7 +199,10 @@ pub fn force_activate_window(window: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            keybd_event, GetAsyncKeyState, SetActiveWindow, SetFocus, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, VK_MENU,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
             GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos, ShowWindow, ASFW_ANY,
@@ -211,17 +214,21 @@ pub fn force_activate_window(window: &WebviewWindow) {
             unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 ShowWindow(hwnd, SW_SHOW);
-                if SetForegroundWindow(hwnd) == 0 {
+                let _ = SetForegroundWindow(hwnd);
+
+                if GetForegroundWindow() != hwnd {
                     let fg_hwnd = GetForegroundWindow();
                     let fg_tid = if !fg_hwnd.is_null() {
                         GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
                     } else {
                         0
                     };
+                    let win_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
                     let cur_tid = GetCurrentThreadId();
+                    let attach_src = if win_tid != 0 { win_tid } else { cur_tid };
                     let attached = fg_tid != 0
-                        && fg_tid != cur_tid
-                        && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                        && fg_tid != attach_src
+                        && AttachThreadInput(attach_src, fg_tid, 1) != 0;
                     let _ = SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
@@ -236,8 +243,21 @@ pub fn force_activate_window(window: &WebviewWindow) {
                     let _ = SetActiveWindow(hwnd);
                     let _ = SetFocus(hwnd);
                     if attached {
-                        AttachThreadInput(cur_tid, fg_tid, 0);
+                        AttachThreadInput(attach_src, fg_tid, 0);
                     }
+                }
+
+                // 若仍被 Windows 前台锁（Foreground Lock）拦截（高频连续热键切换时常见），
+                // 通过一次无害的 Alt 扩展键脉冲解除前台锁并再次置前（PowerToys Run / Flow Launcher 同款方案）
+                if GetForegroundWindow() != hwnd {
+                    let alt_physically_down = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+                    keybd_event(VK_MENU as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+                    if !alt_physically_down {
+                        keybd_event(VK_MENU as u8, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+                    }
+                    BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetActiveWindow(hwnd);
                 } else {
                     BringWindowToTop(hwnd);
                     let _ = SetActiveWindow(hwnd);
@@ -1364,6 +1384,29 @@ pub fn hide_window_and_schedule_trim(app: &AppHandle, window: &WebviewWindow) {
     crate::memory::on_main_window_hidden(app);
 }
 
+/// 显示后 90ms 复检：若主窗可见但仍未获得系统前台焦点（如热键松手或 WebView2 唤醒抖动），补发一次可靠置前
+fn schedule_main_focus_verify(app: &AppHandle, expected_gen: u64) {
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        if current_main_show_gen() != expected_gen {
+            return;
+        }
+        let app_for_main = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            if current_main_show_gen() != expected_gen {
+                return;
+            }
+            let Some(main_win) = app_for_main.get_webview_window(MAIN_WINDOW_LABEL) else {
+                return;
+            };
+            if main_win.is_visible().unwrap_or(false) && !is_window_foreground_or_owned(&main_win) {
+                force_activate_window(&main_win);
+            }
+        });
+    });
+}
+
 pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
     let window = app
         .get_webview_window(MAIN_WINDOW_LABEL)
@@ -1371,9 +1414,11 @@ pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
 
     let elapsed_ms = elapsed_since_hidden_ms();
     mark_window_shown();
+    let expected_gen = current_main_show_gen();
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     force_activate_window(&window);
+    schedule_main_focus_verify(app, expected_gen);
     let _ = window.emit(EVENT_WINDOW_SHOWN, elapsed_ms);
     Ok(())
 }
@@ -1437,7 +1482,7 @@ pub fn toggle_launcher(app: &AppHandle) -> LukitResult<()> {
         .ok_or(LukitError::WindowNotFound)?;
 
     let visible = window.is_visible()?;
-    let focused = window.is_focused().unwrap_or(false);
+    let focused = is_window_foreground_or_owned(&window);
     let minimized = window.is_minimized().unwrap_or(false);
 
     // 仅当主窗口确实可见、未最小化且处于前台聚焦状态时才隐藏；若失焦/被遮挡/最小化，则重新拉起置前

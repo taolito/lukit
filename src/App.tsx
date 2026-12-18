@@ -335,6 +335,16 @@ export function App() {
     return () => mq.removeEventListener("change", onChange);
   }, [config]);
 
+  useEffect(() => {
+    const onWindowFocus = () => {
+      if (modeRef.current === "search" && document.activeElement !== inputRef.current) {
+        inputRef.current?.focus();
+      }
+    };
+    window.addEventListener("focus", onWindowFocus);
+    return () => window.removeEventListener("focus", onWindowFocus);
+  }, []);
+
 
 
   const handleUpdateConfig = useCallback(
@@ -435,10 +445,15 @@ export function App() {
       setSelectedIndex(0);
       loadRecent();
       checkNewClipboard();
-      window.setTimeout(() => {
+      window.requestAnimationFrame(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
-      }, 0);
+      });
+      window.setTimeout(() => {
+        if (modeRef.current === "search" && document.activeElement !== inputRef.current) {
+          inputRef.current?.focus();
+        }
+      }, 90);
     }).then((fn) => {
       unlistenShown = fn;
     });
