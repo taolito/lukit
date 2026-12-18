@@ -237,6 +237,15 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
     postToSandbox({ type: "lukit:theme", ...getThemeInfo() });
   }, [resolvedTheme, material]);
 
+  useEffect(() => {
+    if (!loadedRef.current || !session.routeSeq) return;
+    postToSandbox({
+      type: "lukit:route",
+      route: session.route ?? null,
+      params: session.routeParams ?? null,
+    });
+  }, [session.routeSeq, session.route, session.routeParams]);
+
   return (
     <div className="plugin-host">
       {secretPrompt && (
@@ -300,6 +309,13 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
         onLoad={() => {
           loadedRef.current = true;
           postToSandbox({ type: "lukit:theme", ...getThemeInfo() });
+          if (session.route || session.routeParams !== undefined) {
+            postToSandbox({
+              type: "lukit:route",
+              route: session.route ?? null,
+              params: session.routeParams ?? null,
+            });
+          }
           if (pluginInput) {
             postToSandbox({ type: "lukit:input", value: pluginInput });
           }

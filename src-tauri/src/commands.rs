@@ -371,13 +371,17 @@ pub fn update_config(
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
     save_config(&state.paths, &config)?;
-    let (custom_apps_changed, regex_rules_changed) = {
+    let (custom_apps_changed, regex_rules_changed, appearance_changed) = {
         let mut guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
         let apps_changed = guard.custom_apps != config.custom_apps;
         let rules_changed = guard.custom_regex_rules != config.custom_regex_rules;
+        let appear_changed = guard.theme != config.theme || guard.material != config.material;
         *guard = config.clone();
-        (apps_changed, rules_changed)
+        (apps_changed, rules_changed, appear_changed)
     };
+    if appearance_changed {
+        window::broadcast_theme_changed(&app, &config.theme, &config.material);
+    }
     if custom_apps_changed || regex_rules_changed {
         let app_count = {
             let mut engine = state
@@ -700,7 +704,10 @@ pub async fn plugin_invoke(
 }
 
 #[tauri::command]
-pub fn hide_window(app: AppHandle) -> LukitResult<()> {
+pub fn hide_window(app: AppHandle, from_blur: Option<bool>) -> LukitResult<()> {
+    if from_blur.unwrap_or(false) && window::is_main_window_pinned() {
+        return Ok(());
+    }
     window::hide_launcher(&app)
 }
 

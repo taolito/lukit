@@ -192,7 +192,7 @@ pub fn run() {
                     .lock()
                     .map(|c| c.window.hide_on_blur)
                     .unwrap_or(true);
-                if hide_on_blur {
+                if hide_on_blur && !window::is_main_window_pinned() {
                     if let Some(main_win) = win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL) {
                         window::hide_window_and_schedule_trim(win.app_handle(), &main_win);
                     } else {
@@ -251,11 +251,26 @@ pub fn run() {
                                             };
 
                                             if should_open_window {
-                                                let spec_owned = effective_spec
+                                                let base_spec = effective_spec
                                                     .cloned()
                                                     .unwrap_or_else(
                                                         crate::plugin::manifest::PluginWindowSpec::default_custom,
                                                     );
+                                                let spec_owned = state
+                                                    .config
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|cfg| {
+                                                        let fc_key = crate::config::plugin_window_override_key(
+                                                            plugin_id,
+                                                            feature_code_opt,
+                                                        );
+                                                        cfg.plugin_window_overrides
+                                                            .get(&fc_key)
+                                                            .or_else(|| cfg.plugin_window_overrides.get(plugin_id))
+                                                            .map(|ov| window::merge_plugin_window_spec(&base_spec, ov))
+                                                    })
+                                                    .unwrap_or(base_spec);
                                                 if commands::manifest_allows_standalone_window(
                                                     &manifest,
                                                     &spec_owned.mode,
