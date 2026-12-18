@@ -24,7 +24,8 @@
         "skipTaskbar": true,
         "center": false,
         "visible": false,
-        "shadow": false
+        "shadow": false,
+        "additionalBrowserArgs": "--disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --renderer-process-limit=2"
       }
     ],
     "security": {

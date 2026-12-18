@@ -14,6 +14,7 @@ use crate::plugin::protocol::build_plugin_entry_url;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const EVENT_WINDOW_SHOWN: &str = "lukit://window-shown";
+pub const EVENT_WINDOW_HIDDEN: &str = "lukit://window-hidden";
 pub const EVENT_INDEX_UPDATED: &str = "lukit://index-updated";
 pub const EVENT_OPEN_VIEW: &str = "lukit://open-view";
 pub const EVENT_OPEN_PLUGIN: &str = "lukit://open-plugin";
@@ -534,7 +535,8 @@ pub fn open_plugin_window(
 
     let init_script = build_standalone_init_script(plugin_id, &label, mode, opts.feature_code.as_deref());
 
-    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
         .title(&title)
         .decorations(decorations)
         .transparent(transparent)
@@ -543,8 +545,12 @@ pub fn open_plugin_window(
         .resizable(resizable)
         .shadow(shadow)
         .visible(false)
-        .initialization_script(&init_script)
-        .build()?;
+        .initialization_script(&init_script);
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(crate::memory::LOW_MEM_BROWSER_ARGS);
+    }
+    let win = builder.build()?;
 
     let _ = win.set_size(Size::Physical(PhysicalSize::new(width, height)));
     let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
@@ -797,12 +803,21 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow) {
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
 }
 
+/// 统一隐藏主窗口并通知前端释放瞬时缓存、调度后台 WebView2 低内存休眠
+pub fn hide_window_and_schedule_trim(app: &AppHandle, window: &WebviewWindow) {
+    mark_window_hidden();
+    let _ = window.emit(EVENT_WINDOW_HIDDEN, ());
+    let _ = window.hide();
+    crate::memory::on_main_window_hidden(app);
+}
+
 pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
     let window = app
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
     let elapsed_ms = elapsed_since_hidden_ms();
+    crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     window.show()?;
     window.set_focus()?;
@@ -815,6 +830,7 @@ pub fn show_launcher_view(app: &AppHandle, view: &str) -> LukitResult<()> {
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
+    crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     window.show()?;
     window.set_focus()?;
@@ -828,6 +844,7 @@ pub fn emit_open_plugin(app: &AppHandle, plugin_id: &str, feature_code: &str) ->
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
+    crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     window.show()?;
     window.set_focus()?;
@@ -847,8 +864,7 @@ pub fn toggle_launcher(app: &AppHandle) -> LukitResult<()> {
         .ok_or(LukitError::WindowNotFound)?;
 
     if window.is_visible()? {
-        mark_window_hidden();
-        window.hide()?;
+        hide_window_and_schedule_trim(app, &window);
     } else {
         show_launcher(app)?;
     }
@@ -861,8 +877,7 @@ pub fn hide_launcher(app: &AppHandle) -> LukitResult<()> {
         .ok_or(LukitError::WindowNotFound)?;
 
     if window.is_visible()? {
-        mark_window_hidden();
-        window.hide()?;
+        hide_window_and_schedule_trim(app, &window);
     }
     Ok(())
 }
