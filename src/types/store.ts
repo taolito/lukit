@@ -1,14 +1,43 @@
-export type PluginWindowMode = "fullscreen-overlay" | "bottom-dock" | "floating";
+export type PluginWindowMode =
+  | "fullscreen-overlay"
+  | "bottom-dock"
+  | "floating"
+  | "custom";
+
+export type PluginWindowAnchor =
+  | "center"
+  | "top"
+  | "bottom"
+  | "left"
+  | "right"
+  | "top-left"
+  | "top-right"
+  | "bottom-left"
+  | "bottom-right";
 
 export interface PluginWindowSpec {
-  mode: PluginWindowMode;
+  mode?: PluginWindowMode;
   entry?: string | null;
   width?: number | null;
   height?: number | null;
+  widthPercent?: number | null;
+  heightPercent?: number | null;
+  anchor?: PluginWindowAnchor | string | null;
+  x?: number | null;
+  y?: number | null;
+  xPercent?: number | null;
+  yPercent?: number | null;
+  offsetX?: number | null;
+  offsetY?: number | null;
+  margin?: number | null;
   transparent?: boolean | null;
   alwaysOnTop?: boolean | null;
   hideOnBlur?: boolean | null;
   hideMainWindow?: boolean | null;
+  decorations?: boolean | null;
+  resizable?: boolean | null;
+  skipTaskbar?: boolean | null;
+  reusable?: boolean | null;
 }
 
 export interface PluginSettingOption {
@@ -92,6 +121,7 @@ export interface InstalledPluginSummary {
   hasSidecar?: boolean;
   windowMode?: PluginWindowSpec | null;
   suggestedShortcut?: string | null;
+  settingsEntry?: string | null;
   boundShortcut?: string | null;
   features?: InstalledPluginFeatureSummary[];
 }

@@ -12,7 +12,7 @@ use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::clipboard_history::ClipboardHistoryStore;
 use crate::config::{load_config, write_json_atomic};
@@ -794,7 +794,7 @@ pub async fn dispatch_plugin_action_async(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("floating");
+                .unwrap_or("custom");
             let valid_mode = window::validate_window_mode(mode)?;
             if valid_mode == "fullscreen-overlay" {
                 verify_plugin_permission(paths, plugin_id, "window.overlay")?;
@@ -811,6 +811,26 @@ pub async fn dispatch_plugin_action_async(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or(default_entry);
+
+            let layout = window::WindowLayoutSpec {
+                width: payload.get("width").and_then(|v| v.as_f64()),
+                height: payload.get("height").and_then(|v| v.as_f64()),
+                width_percent: payload.get("widthPercent").and_then(|v| v.as_f64()),
+                height_percent: payload.get("heightPercent").and_then(|v| v.as_f64()),
+                anchor: payload
+                    .get("anchor")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                x: payload.get("x").and_then(|v| v.as_f64()),
+                y: payload.get("y").and_then(|v| v.as_f64()),
+                x_percent: payload.get("xPercent").and_then(|v| v.as_f64()),
+                y_percent: payload.get("yPercent").and_then(|v| v.as_f64()),
+                offset_x: payload.get("offsetX").and_then(|v| v.as_f64()),
+                offset_y: payload.get("offsetY").and_then(|v| v.as_f64()),
+                margin: payload.get("margin").and_then(|v| v.as_f64()),
+            };
 
             let opts = window::PluginWindowOptions {
                 mode: valid_mode.to_string(),
@@ -830,10 +850,7 @@ pub async fn dispatch_plugin_action_async(
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
                     .or_else(|| Some(manifest.name.clone())),
-                width: payload.get("width").and_then(|v| v.as_f64()),
-                height: payload.get("height").and_then(|v| v.as_f64()),
-                x: payload.get("x").and_then(|v| v.as_f64()),
-                y: payload.get("y").and_then(|v| v.as_f64()),
+                layout,
                 transparent: payload.get("transparent").and_then(|v| v.as_bool()),
                 always_on_top: payload.get("alwaysOnTop").and_then(|v| v.as_bool()),
                 hide_on_blur: payload.get("hideOnBlur").and_then(|v| v.as_bool()),
@@ -843,9 +860,124 @@ pub async fn dispatch_plugin_action_async(
                     .unwrap_or(true),
                 decorations: payload.get("decorations").and_then(|v| v.as_bool()),
                 resizable: payload.get("resizable").and_then(|v| v.as_bool()),
+                skip_taskbar: payload.get("skipTaskbar").and_then(|v| v.as_bool()),
+                reusable: payload.get("reusable").and_then(|v| v.as_bool()),
             };
             let info = window::open_plugin_window(app, plugin_id, opts)?;
             Ok(serde_json::to_value(info)?)
+        }
+        "shortcuts.list" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let state = app.state::<crate::commands::AppState>();
+            let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+            let mut items = Vec::new();
+            for (target_key, hotkey) in &cfg.plugin_shortcuts {
+                let (pid, fc, open_mode) =
+                    crate::plugin::manifest::parse_shortcut_target_full(target_key);
+                if pid == plugin_id {
+                    items.push(json!({
+                        "targetKey": target_key,
+                        "featureCode": fc,
+                        "openMode": open_mode,
+                        "hotkey": hotkey,
+                    }));
+                }
+            }
+            items.sort_by(|a, b| {
+                a.get("targetKey")
+                    .and_then(|v| v.as_str())
+                    .cmp(&b.get("targetKey").and_then(|v| v.as_str()))
+            });
+            Ok(json!({ "items": items }))
+        }
+        "shortcuts.bind" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let hotkey = payload
+                .get("hotkey")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("shortcuts.bind 需要提供非空的 hotkey".to_string())
+                })?;
+            let feature_code = payload
+                .get("featureCode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let open_mode = payload
+                .get("openMode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let state = app.state::<crate::commands::AppState>();
+            let (updated, target_key) = crate::commands::bind_plugin_shortcut_internal(
+                app,
+                &state,
+                plugin_id,
+                feature_code,
+                open_mode,
+                Some(hotkey),
+            )?;
+            let canonical = updated
+                .plugin_shortcuts
+                .get(&target_key)
+                .cloned()
+                .unwrap_or_else(|| hotkey.to_string());
+            Ok(json!({
+                "ok": true,
+                "targetKey": target_key,
+                "featureCode": feature_code,
+                "openMode": crate::plugin::manifest::normalize_shortcut_open_mode(open_mode),
+                "hotkey": canonical,
+            }))
+        }
+        "shortcuts.unbind" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let (feature_code, open_mode) = if let Some(raw_target) = payload
+                .get("targetKey")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (pid, fc, mode) =
+                    crate::plugin::manifest::parse_shortcut_target_full(raw_target);
+                if pid != plugin_id {
+                    return Err(LukitError::PermissionDenied {
+                        plugin_id: plugin_id.to_string(),
+                        permission: "shortcuts.unbind(cross-plugin)".to_string(),
+                    });
+                }
+                (fc.map(str::to_string), mode.map(str::to_string))
+            } else {
+                (
+                    payload
+                        .get("featureCode")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    payload
+                        .get("openMode")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                )
+            };
+            let state = app.state::<crate::commands::AppState>();
+            let (_, target_key) = crate::commands::bind_plugin_shortcut_internal(
+                app,
+                &state,
+                plugin_id,
+                feature_code.as_deref(),
+                open_mode.as_deref(),
+                None,
+            )?;
+            Ok(json!({
+                "ok": true,
+                "targetKey": target_key,
+            }))
         }
         "window.close" => {
             load_enabled_manifest(paths, plugin_id)?;

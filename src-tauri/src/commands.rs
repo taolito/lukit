@@ -20,7 +20,7 @@ use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::gateway::dispatch_plugin_action_async;
 use crate::plugin::manifest::{
-    build_indexed_plugins, build_installed_summary, format_shortcut_target,
+    build_indexed_plugins, build_installed_summary,
     list_installed_summaries, parse_shortcut_target, scan_installed_manifests, validate_plugin_id,
     InstalledPluginSummary, PluginManifest,
 };
@@ -786,29 +786,29 @@ pub fn update_hotkey(
     }
 }
 
-#[tauri::command]
-pub fn set_plugin_shortcut(
-    plugin_id: String,
-    feature_code: Option<String>,
-    hotkey: Option<String>,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> LukitResult<LukitConfig> {
-    validate_plugin_id(&plugin_id)?;
-    let clean_feature = feature_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+/// 供前端设置页与插件网关复用的快捷键绑定/解绑核心函数（支持 @window / @main 打开目标）
+pub fn bind_plugin_shortcut_internal(
+    app: &AppHandle,
+    state: &AppState,
+    plugin_id: &str,
+    feature_code: Option<&str>,
+    open_mode: Option<&str>,
+    hotkey: Option<&str>,
+) -> LukitResult<(LukitConfig, String)> {
+    validate_plugin_id(plugin_id)?;
+    let clean_feature = feature_code.map(str::trim).filter(|s| !s.is_empty());
     if let Some(fc) = clean_feature {
         validate_plugin_id(fc)?;
     }
-    let target_key = format_shortcut_target(&plugin_id, clean_feature);
+    let target_key =
+        crate::plugin::manifest::format_shortcut_target_with_mode(plugin_id, clean_feature, open_mode);
 
     #[cfg(desktop)]
     {
+        use tauri::Emitter;
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
-        let normalized = match hotkey.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = match hotkey.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(crate::hotkey::parse_hotkey(raw)?),
             None => None,
         };
@@ -829,21 +829,25 @@ pub fn set_plugin_shortcut(
             // 先试注册目标快捷键确保未被外部应用占用
             let _ = app.global_shortcut().unregister_all();
             if let Err(err) = app.global_shortcut().register(sc) {
-                let _ = reregister_all_shortcuts(&app, &prev_cfg);
+                let _ = reregister_all_shortcuts(app, &prev_cfg);
                 return Err(LukitError::InvalidHotkey(format!(
                     "注册插件快捷键 {canonical} 失败（可能已被其他程序占用）: {err}"
                 )));
             }
-            let _ = reregister_all_shortcuts(&app, &next_cfg);
+            let _ = reregister_all_shortcuts(app, &next_cfg);
         } else {
             next_cfg.plugin_shortcuts.remove(&target_key);
-            let _ = reregister_all_shortcuts(&app, &next_cfg);
+            let _ = reregister_all_shortcuts(app, &next_cfg);
         }
 
-        let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
-        cfg.plugin_shortcuts = next_cfg.plugin_shortcuts;
-        save_config(&state.paths, &cfg)?;
-        Ok(cfg.clone())
+        let updated = {
+            let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+            cfg.plugin_shortcuts = next_cfg.plugin_shortcuts;
+            save_config(&state.paths, &cfg)?;
+            cfg.clone()
+        };
+        let _ = app.emit("lukit:config-updated", &updated);
+        Ok((updated, target_key))
     }
 
     #[cfg(not(desktop))]
@@ -851,6 +855,62 @@ pub fn set_plugin_shortcut(
         let _ = (target_key, hotkey, app, state);
         Err(LukitError::InvalidHotkey("当前平台不支持全局快捷键".to_string()))
     }
+}
+
+#[tauri::command]
+pub fn set_plugin_shortcut(
+    plugin_id: String,
+    feature_code: Option<String>,
+    open_mode: Option<String>,
+    hotkey: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<LukitConfig> {
+    let (updated, _) = bind_plugin_shortcut_internal(
+        &app,
+        &state,
+        &plugin_id,
+        feature_code.as_deref(),
+        open_mode.as_deref(),
+        hotkey.as_deref(),
+    )?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn open_plugin_settings_page(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> LukitResult<PluginSession> {
+    validate_plugin_id(&plugin_id)?;
+    let manifest = crate::plugin::cache::get_enabled_manifest_cached(&state.paths, &plugin_id)?;
+    let settings_entry = manifest
+        .settings_entry
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            LukitError::InvalidPluginAction(format!("插件 {} 未提供自定义设置页面", manifest.name))
+        })?;
+    if settings_entry.contains("..") || settings_entry.starts_with('/') || settings_entry.starts_with('\\') {
+        return Err(LukitError::InvalidPluginAction(
+            "插件设置页面入口路径不合法".to_string(),
+        ));
+    }
+    let entry_path = state.paths.plugin_dir(&plugin_id).join(settings_entry);
+    if !entry_path.is_file() {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "未找到插件设置页面文件：{settings_entry}"
+        )));
+    }
+    Ok(PluginSession {
+        plugin_id: manifest.id.clone(),
+        feature_code: "__settings__".to_string(),
+        name: format!("{} · 设置", manifest.name),
+        version: manifest.version.clone(),
+        entry_url: build_plugin_entry_url(&manifest.id, settings_entry),
+        permissions: manifest.permissions.clone(),
+    })
 }
 
 #[tauri::command]
@@ -1390,6 +1450,26 @@ pub fn spawn_background_auto_sync(app: AppHandle) {
 #[cfg(test)]
 mod auto_sync_tests {
     use super::*;
+    use crate::plugin::manifest::{
+        format_shortcut_target, format_shortcut_target_with_mode, parse_shortcut_target_full,
+    };
+
+    #[test]
+    fn test_shortcut_target_open_mode_roundtrip() {
+        let win_key = format_shortcut_target_with_mode("clip", Some("bar"), Some("window"));
+        assert_eq!(win_key, "clip:bar@window");
+        assert_eq!(
+            parse_shortcut_target_full(&win_key),
+            ("clip", Some("bar"), Some("window"))
+        );
+
+        let main_key = format_shortcut_target_with_mode("clip", None, Some("main"));
+        assert_eq!(main_key, "clip@main");
+        assert_eq!(
+            parse_shortcut_target_full(&main_key),
+            ("clip", None, Some("main"))
+        );
+    }
 
     #[test]
     fn test_auto_sync_due_logic() {

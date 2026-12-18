@@ -24,6 +24,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  X,
 } from "lucide-react";
 import type {
   LukitConfig,
@@ -31,6 +32,7 @@ import type {
   SyncProtocol,
   ThemeMode,
 } from "../types/config";
+import type { InstalledPluginSummary } from "../types/store";
 import {
   SegmentedControl,
   SettingsCard,
@@ -224,6 +226,46 @@ function formatKeyEventToHotkey(e: KeyboardEvent): string | null {
   return [...mods, keyName].join("+");
 }
 
+interface ParsedPluginShortcutTarget {
+  targetKey: string;
+  pluginId: string;
+  featureCode: string | null;
+  openMode: "window" | "main" | null;
+  hotkey: string;
+}
+
+function parsePluginShortcutTarget(
+  targetKey: string,
+  hotkey: string
+): ParsedPluginShortcutTarget {
+  let base = targetKey;
+  let openMode: "window" | "main" | null = null;
+  const atIdx = targetKey.lastIndexOf("@");
+  if (atIdx > 0) {
+    const suffix = targetKey.slice(atIdx + 1).trim().toLowerCase();
+    if (suffix === "window" || suffix === "standalone") {
+      openMode = "window";
+      base = targetKey.slice(0, atIdx);
+    } else if (suffix === "main" || suffix === "inline" || suffix === "launcher") {
+      openMode = "main";
+      base = targetKey.slice(0, atIdx);
+    }
+  }
+  const colonIdx = base.indexOf(":");
+  if (colonIdx > 0) {
+    const pluginId = base.slice(0, colonIdx);
+    const featureCode = base.slice(colonIdx + 1).trim() || null;
+    return { targetKey, pluginId, featureCode, openMode, hotkey };
+  }
+  return { targetKey, pluginId: base, featureCode: null, openMode, hotkey };
+}
+
+function formatOpenModeBadge(mode: "window" | "main" | null): string {
+  if (mode === "window") return "独立窗口";
+  if (mode === "main") return "主页面";
+  return "默认";
+}
+
 function formatTimestamp(unixSecs: number | null): string {
   if (!unixSecs) return "尚未执行云端同步";
   try {
@@ -252,6 +294,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // 快捷键录制
   const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [hotkeyFeedback, setHotkeyFeedback] = useState<string | null>(null);
+  const [installedPlugins, setInstalledPlugins] = useState<InstalledPluginSummary[]>([]);
+  const [recordingPluginTarget, setRecordingPluginTarget] = useState<{
+    pluginId: string;
+    featureCode: string | null;
+    openMode: "window" | "main" | null;
+    label: string;
+  } | null>(null);
+  const [pluginHotkeyFeedback, setPluginHotkeyFeedback] = useState<string | null>(null);
+  const [newShortcutPluginId, setNewShortcutPluginId] = useState("");
+  const [newShortcutFeature, setNewShortcutFeature] = useState("");
+  const [newShortcutOpenMode, setNewShortcutOpenMode] = useState<"" | "window" | "main">("");
 
   // 云同步与加密：按协议独立状态，互不干扰
   const activeProtocol: SyncProtocol =
@@ -335,10 +388,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   }, [filterQuery]);
 
+  useEffect(() => {
+    if (section !== "shortcuts") return;
+    invoke<InstalledPluginSummary[]>("get_installed_plugins")
+      .then((list) => {
+        setInstalledPlugins(list);
+        if (!newShortcutPluginId) {
+          const firstEnabled = list.find((p) => p.enabled) ?? list[0];
+          if (firstEnabled) setNewShortcutPluginId(firstEnabled.id);
+        }
+      })
+      .catch(() => {});
+  }, [section, config.pluginShortcuts]);
+
+  // 插件快捷键录制捕获
+  useEffect(() => {
+    if (!recordingPluginTarget) return;
+    document.body.dataset.recordingHotkey = "true";
+
+    const onKeyDown = async (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === "Escape") {
+        setRecordingPluginTarget(null);
+        setPluginHotkeyFeedback("已取消插件快捷键录制");
+        return;
+      }
+
+      const combo = formatKeyEventToHotkey(e);
+      if (!combo) return;
+
+      const target = recordingPluginTarget;
+      setRecordingPluginTarget(null);
+      try {
+        const updated = await invoke<LukitConfig>("set_plugin_shortcut", {
+          pluginId: target.pluginId,
+          featureCode: target.featureCode,
+          openMode: target.openMode,
+          hotkey: combo,
+        });
+        onApplyRemoteConfig(updated);
+        setPluginHotkeyFeedback(`已绑定「${target.label}」为 ${combo}`);
+      } catch (err) {
+        setPluginHotkeyFeedback(String(err));
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      if (!recordingHotkey) {
+        delete document.body.dataset.recordingHotkey;
+      }
+    };
+  }, [recordingPluginTarget, recordingHotkey, onApplyRemoteConfig]);
+
   // 快捷键录制捕获
   useEffect(() => {
     if (!recordingHotkey) {
-      delete document.body.dataset.recordingHotkey;
+      if (!recordingPluginTarget) {
+        delete document.body.dataset.recordingHotkey;
+      }
       return;
     }
     document.body.dataset.recordingHotkey = "true";
@@ -700,6 +811,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setCopied(false);
     }
   };
+
+  const handleUnbindPluginShortcut = async (item: ParsedPluginShortcutTarget, label: string) => {
+    try {
+      const updated = await invoke<LukitConfig>("set_plugin_shortcut", {
+        pluginId: item.pluginId,
+        featureCode: item.featureCode,
+        openMode: item.openMode,
+        hotkey: null,
+      });
+      onApplyRemoteConfig(updated);
+      setPluginHotkeyFeedback(`已解绑「${label}」的快捷键`);
+    } catch (err) {
+      setPluginHotkeyFeedback(String(err));
+    }
+  };
+
+  const boundPluginShortcuts = useMemo(() => {
+    const map = config.pluginShortcuts ?? {};
+    return Object.entries(map)
+      .map(([k, v]) => parsePluginShortcutTarget(k, v))
+      .sort((a, b) => a.targetKey.localeCompare(b.targetKey));
+  }, [config.pluginShortcuts]);
+
+  const pluginById = useMemo(() => {
+    const m = new Map<string, InstalledPluginSummary>();
+    for (const p of installedPlugins) {
+      m.set(p.id, p);
+    }
+    return m;
+  }, [installedPlugins]);
+
+  const selectedAddPlugin = pluginById.get(newShortcutPluginId) ?? null;
 
   const handleResetHotkey = async () => {
     try {
@@ -1448,6 +1591,192 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </button>
               }
             />
+
+            <div className="win-plugin-shortcuts-card">
+              <div className="win-plugin-shortcuts-head">
+                <div className="win-plugin-shortcuts-title-wrap">
+                  <Sparkles size={15} className="win-muted-icon" />
+                  <div>
+                    <div className="win-plugin-shortcuts-title">
+                      插件快捷键管理（{boundPluginShortcuts.length}）
+                    </div>
+                    <div className="win-plugin-shortcuts-desc">
+                      集中管理所有插件绑定的全局热键，支持点击键帽重新录制、解绑或指定打开独立窗口 / 主页面
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {boundPluginShortcuts.length === 0 ? (
+                <div className="win-plugin-shortcuts-empty">
+                  暂未绑定任何插件快捷键，可在下方选择插件新增，或在插件设置页中通过 API 绑定
+                </div>
+              ) : (
+                <div className="win-plugin-shortcuts-list">
+                  {boundPluginShortcuts.map((item) => {
+                    const plugin = pluginById.get(item.pluginId);
+                    const pluginName = plugin?.name ?? item.pluginId;
+                    const feat = item.featureCode
+                      ? plugin?.features?.find((f) => f.code === item.featureCode)
+                      : null;
+                    const displayLabel = item.featureCode
+                      ? `${pluginName} · ${feat?.explain || item.featureCode}`
+                      : pluginName;
+                    const isRec =
+                      recordingPluginTarget?.pluginId === item.pluginId &&
+                      recordingPluginTarget?.featureCode === item.featureCode &&
+                      recordingPluginTarget?.openMode === item.openMode;
+                    const keys = item.hotkey.split("+").filter(Boolean);
+
+                    return (
+                      <div key={item.targetKey} className="win-plugin-shortcut-row">
+                        <div className="win-plugin-shortcut-meta">
+                          <span className="win-plugin-shortcut-name">
+                            {displayLabel}
+                          </span>
+                          <span className="win-kbd-pill">
+                            {formatOpenModeBadge(item.openMode)}
+                          </span>
+                          {!plugin && (
+                            <span className="win-kbd-pill">未安装</span>
+                          )}
+                        </div>
+                        <div className="win-plugin-shortcut-actions">
+                          <button
+                            type="button"
+                            className={`win-kbd-trigger ${isRec ? "is-recording" : ""}`}
+                            title="点击重新录制该插件快捷键"
+                            onClick={() => {
+                              setRecordingHotkey(false);
+                              setPluginHotkeyFeedback(null);
+                              setRecordingPluginTarget((prev) =>
+                                prev &&
+                                prev.pluginId === item.pluginId &&
+                                prev.featureCode === item.featureCode &&
+                                prev.openMode === item.openMode
+                                  ? null
+                                  : {
+                                      pluginId: item.pluginId,
+                                      featureCode: item.featureCode,
+                                      openMode: item.openMode,
+                                      label: displayLabel,
+                                    }
+                              );
+                            }}
+                          >
+                            {isRec ? (
+                              <kbd className="win-kbd is-accent">等待按键...</kbd>
+                            ) : (
+                              keys.map((k) => (
+                                <kbd key={k} className="win-kbd">
+                                  {k}
+                                </kbd>
+                              ))
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="win-btn-secondary win-btn-icon-sm"
+                            title="解绑此快捷键"
+                            onClick={() =>
+                              handleUnbindPluginShortcut(item, displayLabel)
+                            }
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {installedPlugins.length > 0 && (
+                <div className="win-plugin-shortcut-add">
+                  <select
+                    className="win-select"
+                    value={newShortcutPluginId}
+                    onChange={(e) => {
+                      setNewShortcutPluginId(e.target.value);
+                      setNewShortcutFeature("");
+                    }}
+                  >
+                    {installedPlugins.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                        {p.enabled ? "" : "（已禁用）"}
+                      </option>
+                    ))}
+                  </select>
+
+                  {selectedAddPlugin &&
+                    selectedAddPlugin.features &&
+                    selectedAddPlugin.features.length > 0 && (
+                      <select
+                        className="win-select"
+                        value={newShortcutFeature}
+                        onChange={(e) => setNewShortcutFeature(e.target.value)}
+                      >
+                        <option value="">默认入口</option>
+                        {selectedAddPlugin.features.map((f) => (
+                          <option key={f.code} value={f.code}>
+                            {f.explain || f.code}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                  <select
+                    className="win-select"
+                    value={newShortcutOpenMode}
+                    onChange={(e) =>
+                      setNewShortcutOpenMode(
+                        e.target.value as "" | "window" | "main"
+                      )
+                    }
+                  >
+                    <option value="">默认打开方式</option>
+                    <option value="window">打开独立窗口</option>
+                    <option value="main">打开主页面</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    className="win-btn-primary"
+                    disabled={!selectedAddPlugin || !selectedAddPlugin.enabled}
+                    onClick={() => {
+                      if (!selectedAddPlugin) return;
+                      const fc = newShortcutFeature || null;
+                      const om = newShortcutOpenMode || null;
+                      const feat = fc
+                        ? selectedAddPlugin.features?.find((f) => f.code === fc)
+                        : null;
+                      const modeTag = om ? ` (${formatOpenModeBadge(om)})` : "";
+                      const label = fc
+                        ? `${selectedAddPlugin.name} · ${feat?.explain || fc}${modeTag}`
+                        : `${selectedAddPlugin.name}${modeTag}`;
+                      setRecordingHotkey(false);
+                      setPluginHotkeyFeedback("请按下要绑定的组合键（按 Esc 取消）");
+                      setRecordingPluginTarget({
+                        pluginId: selectedAddPlugin.id,
+                        featureCode: fc,
+                        openMode: om,
+                        label,
+                      });
+                    }}
+                  >
+                    <Keyboard size={13} />
+                    <span>
+                      {recordingPluginTarget ? "等待按键..." : "录制并绑定"}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {pluginHotkeyFeedback && (
+                <div className="win-inline-notice">{pluginHotkeyFeedback}</div>
+              )}
+            </div>
 
             <SettingsCard
               icon={<RotateCcw size={16} />}

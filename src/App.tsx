@@ -82,6 +82,7 @@ function computeWindowHeight(
 export function App() {
   const [mode, setMode] = useState<ActiveMode>("search");
   const [activePlugin, setActivePlugin] = useState<PluginSession | null>(null);
+  const pluginReturnModeRef = useRef<"search" | "store">("search");
   const [mountedPlugins, setMountedPlugins] = useState<PluginSession[]>([]);
   const [config, setConfig] = useState<LukitConfig>(DEFAULT_CONFIG);
   const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">("dark");
@@ -448,12 +449,20 @@ export function App() {
     }).then((fn) => {
       unlistenAutoSync = fn;
     });
+    let unlistenConfigUpdated: (() => void) | undefined;
     listen<string>("lukit:sync-notice", (event) => {
       if (event.payload) {
         flashStatus(event.payload, 5000);
       }
     }).then((fn) => {
       unlistenSyncNotice = fn;
+    });
+    listen<LukitConfig>("lukit:config-updated", (event) => {
+      if (event.payload) {
+        setConfig(event.payload);
+      }
+    }).then((fn) => {
+      unlistenConfigUpdated = fn;
     });
 
     return () => {
@@ -464,15 +473,20 @@ export function App() {
       unlistenLaunchErr?.();
       unlistenAutoSync?.();
       unlistenSyncNotice?.();
+      unlistenConfigUpdated?.();
     };
   }, [loadRecent, runSearch, syncWindowHeight, checkNewClipboard, flashStatus]);
 
   const exitPluginMode = useCallback(() => {
-    setMode("search");
+    const returnTo = pluginReturnModeRef.current;
+    pluginReturnModeRef.current = "search";
+    setMode(returnTo);
     setActivePlugin(null);
     setPluginInput("");
     setSelectedIndex(0);
-    loadRecent();
+    if (returnTo === "search") {
+      loadRecent();
+    }
     const attached = clipboardAttachmentRef.current;
     if (queryRef.current.trim()) {
       runSearch(queryRef.current, attached !== null);
@@ -534,7 +548,10 @@ export function App() {
           const nextSession = resp.pluginSession;
           setActivePlugin(nextSession);
           setMountedPlugins((prev) => {
-            const filtered = prev.filter((p) => p.pluginId !== nextSession.pluginId);
+            const key = `${nextSession.pluginId}::${nextSession.entryUrl}`;
+            const filtered = prev.filter(
+              (p) => `${p.pluginId}::${p.entryUrl}` !== key
+            );
             return [nextSession, ...filtered].slice(0, 3);
           });
           setMode("plugin");
@@ -700,9 +717,32 @@ export function App() {
         <Suspense fallback={<div className="empty-state"><span>正在加载插件商店...</span></div>}>
           <PluginStoreView
             filterQuery={pluginInput}
-            onOpenPlugin={(pluginId, featureCode) =>
-              executeItem(`plugin:${pluginId}:${featureCode || "default"}`)
-            }
+            onOpenPlugin={(pluginId, featureCode) => {
+              pluginReturnModeRef.current = "search";
+              executeItem(`plugin:${pluginId}:${featureCode || "default"}`);
+            }}
+            onOpenPluginSettings={async (pluginId) => {
+              try {
+                const session = await invoke<PluginSession>(
+                  "open_plugin_settings_page",
+                  { pluginId }
+                );
+                pluginReturnModeRef.current = "store";
+                setActivePlugin(session);
+                setMountedPlugins((prev) => {
+                  const key = `${session.pluginId}::${session.entryUrl}`;
+                  const filtered = prev.filter(
+                    (p) => `${p.pluginId}::${p.entryUrl}` !== key
+                  );
+                  return [session, ...filtered].slice(0, 3);
+                });
+                setPluginInput("");
+                setMode("plugin");
+                syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+              } catch (err) {
+                flashStatus(String(err), 4000);
+              }
+            }}
             onConfigUpdated={(nextCfg) => setConfig(nextCfg)}
           />
         </Suspense>
@@ -724,11 +764,14 @@ export function App() {
       )}
       {/* LRU 内嵌插件保活池（最多保留 3 个高频插件实例，切回 0ms 瞬开并保留草稿状态） */}
       {mountedPlugins.map((session) => {
+        const sessionKey = `${session.pluginId}::${session.entryUrl}`;
         const isCurrent =
-          mode === "plugin" && activePlugin?.pluginId === session.pluginId;
+          mode === "plugin" &&
+          activePlugin?.pluginId === session.pluginId &&
+          activePlugin?.entryUrl === session.entryUrl;
         return (
           <div
-            key={session.pluginId}
+            key={sessionKey}
             style={{
               display: isCurrent ? "flex" : "none",
               flex: 1,

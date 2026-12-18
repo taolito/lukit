@@ -127,7 +127,7 @@ export interface SecretRequestInputResult {
   updatedAt?: number;
 }
 
-export type PluginWindowMode = "fullscreen-overlay" | "bottom-dock" | "floating";
+export type PluginWindowMode = "fullscreen-overlay" | "bottom-dock" | "floating" | "custom";
 
 export interface OpenPluginWindowOptions {
   /** 独立窗口模式：fullscreen-overlay（全屏透明遮罩）/ bottom-dock（底部横条）/ floating（悬浮窗） */
@@ -147,8 +147,36 @@ export interface OpenPluginWindowOptions {
   alwaysOnTop?: boolean;
   hideOnBlur?: boolean;
   hideMainWindow?: boolean;
+  widthPercent?: number;
+  heightPercent?: number;
+  anchor?:
+    | "center"
+    | "top"
+    | "bottom"
+    | "left"
+    | "right"
+    | "top-left"
+    | "top-right"
+    | "bottom-left"
+    | "bottom-right";
+  xPercent?: number;
+  yPercent?: number;
+  offsetX?: number;
+  offsetY?: number;
+  margin?: number;
   decorations?: boolean;
   resizable?: boolean;
+  skipTaskbar?: boolean;
+  reusable?: boolean;
+}
+
+export type ShortcutOpenMode = "window" | "main";
+
+export interface PluginShortcutBinding {
+  targetKey: string;
+  featureCode?: string | null;
+  openMode?: ShortcutOpenMode | null;
+  hotkey: string;
 }
 
 export interface PluginWindowInfo {
@@ -211,6 +239,24 @@ export interface LukitPluginPermissionMap {
     result: PluginWindowInfo;
   };
   "window.list": { args: Record<string, never>; result: { items: PluginWindowInfo[] } };
+  "shortcuts.list": {
+    args: Record<string, never>;
+    result: { items: PluginShortcutBinding[] };
+  };
+  "shortcuts.bind": {
+    args: { hotkey: string; featureCode?: string; openMode?: ShortcutOpenMode };
+    result: {
+      ok: boolean;
+      targetKey: string;
+      featureCode?: string | null;
+      openMode?: ShortcutOpenMode | null;
+      hotkey: string;
+    };
+  };
+  "shortcuts.unbind": {
+    args: { featureCode?: string; openMode?: ShortcutOpenMode; targetKey?: string };
+    result: { ok: boolean; targetKey: string };
+  };
   "window.hide": { args: Record<string, never>; result: { ok: boolean } };
   "window.hideAndPaste": {
     args: { text?: string; base64?: string; dataUrl?: string; delayMs?: number };
