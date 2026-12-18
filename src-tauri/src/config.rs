@@ -36,6 +36,10 @@ fn default_view_retention_seconds() -> u64 {
     180
 }
 
+fn default_clipboard_auto_fill_seconds() -> u64 {
+    180
+}
+
 fn default_sync_protocol() -> String {
     "webdav".to_string()
 }
@@ -97,6 +101,9 @@ pub struct SearchConfig {
     pub apps_first: bool,
     #[serde(default = "default_true")]
     pub regex_match: bool,
+    /// 打开 Lukit 时仅自动识别并填充该秒数内最新复制的剪贴板内容（默认 180 秒 = 3 分钟，0 表示关闭）
+    #[serde(default = "default_clipboard_auto_fill_seconds")]
+    pub clipboard_auto_fill_seconds: u64,
 }
 
 impl Default for SearchConfig {
@@ -106,6 +113,7 @@ impl Default for SearchConfig {
             frecency: true,
             apps_first: true,
             regex_match: true,
+            clipboard_auto_fill_seconds: default_clipboard_auto_fill_seconds(),
         }
     }
 }

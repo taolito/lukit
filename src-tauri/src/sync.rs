@@ -634,6 +634,13 @@ pub fn merge_sync_bundles(
                 prefer_remote,
                 &mut merged_fields,
             ),
+            clipboard_auto_fill_seconds: merge_scalar(
+                bc.map(|c| &c.search.clipboard_auto_fill_seconds),
+                &lc.search.clipboard_auto_fill_seconds,
+                &rc.search.clipboard_auto_fill_seconds,
+                prefer_remote,
+                &mut merged_fields,
+            ),
         },
         color_scheme: merge_scalar(
             bc.map(|c| &c.color_scheme),

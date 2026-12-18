@@ -43,32 +43,88 @@ pub struct ClipboardHistoryItem {
 #[derive(Debug, Default)]
 struct AutoFillClipboardState {
     last_seq: u32,
-    last_text_hash: String,
+    consumed_text_hash: String,
+    observed_text_hash: String,
+    /// 观察到当前剪贴板文本的毫秒时间戳；0 表示应用启动前已存在的陈旧内容
+    observed_at_ms: u64,
+    watcher_seeded: bool,
     initialized: bool,
+}
+
+fn note_observed_text(
+    state: &mut AutoFillClipboardState,
+    text_hash: String,
+    observed_at_ms: u64,
+    is_initial_seed: bool,
+) {
+    state.watcher_seeded = true;
+    if is_initial_seed {
+        state.observed_text_hash = text_hash.clone();
+        state.observed_at_ms = 0;
+        if state.consumed_text_hash.is_empty() {
+            state.consumed_text_hash = text_hash;
+        }
+        return;
+    }
+    if text_hash != state.observed_text_hash {
+        state.observed_text_hash = text_hash;
+        state.observed_at_ms = observed_at_ms;
+    }
 }
 
 fn check_and_consume_text(
     state: &mut AutoFillClipboardState,
     seq: u32,
     current_text: Option<String>,
+    now_ms: u64,
+    max_age_secs: u64,
 ) -> Option<String> {
     state.initialized = true;
     state.last_seq = seq;
 
+    if max_age_secs == 0 {
+        return None;
+    }
+
     let Some(text) = current_text else {
-        state.last_text_hash.clear();
+        state.consumed_text_hash.clear();
+        state.observed_text_hash.clear();
+        state.observed_at_ms = 0;
         return None;
     };
     if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
-        state.last_text_hash.clear();
+        state.consumed_text_hash.clear();
         return None;
     }
 
     let hash = sha256_hex(text.as_bytes());
-    if hash == state.last_text_hash {
+    if hash == state.consumed_text_hash {
         return None;
     }
-    state.last_text_hash = hash;
+
+    let max_age_ms = max_age_secs.saturating_mul(1000);
+    if hash == state.observed_text_hash {
+        // 启动前已有内容（observed_at_ms == 0）或超过时间限制，直接标记已消费并忽略
+        if state.observed_at_ms == 0 || now_ms.saturating_sub(state.observed_at_ms) > max_age_ms {
+            state.consumed_text_hash = hash;
+            return None;
+        }
+        state.consumed_text_hash = hash;
+        return Some(text);
+    }
+
+    // 后台监听线程尚未完成首次种子化时，不把启动前的旧剪贴板当成新复制
+    if !state.watcher_seeded {
+        state.observed_text_hash = hash.clone();
+        state.observed_at_ms = 0;
+        state.consumed_text_hash = hash;
+        return None;
+    }
+
+    // 刚刚复制的内容（早于后台 650ms 轮询捕获）：记录时间并立即消费
+    state.observed_text_hash = hash.clone();
+    state.observed_at_ms = now_ms;
+    state.consumed_text_hash = hash;
     Some(text)
 }
 
@@ -427,8 +483,19 @@ impl ClipboardHistoryStore {
         Ok(removed_count)
     }
 
-    /// 检查系统剪贴板是否有新复制的文本；若有则消费并返回（同一份内容不会重复触发）
-    pub fn consume_new_clipboard_text(&self) -> Option<String> {
+    /// 供后台监听线程上报最新观察到的剪贴板文本哈希及时间戳
+    pub(crate) fn note_clipboard_observed(&self, text_hash: String, is_initial_seed: bool) {
+        if let Ok(mut guard) = self.auto_fill.lock() {
+            note_observed_text(&mut guard, text_hash, now_ms(), is_initial_seed);
+        }
+    }
+
+    /// 检查系统剪贴板是否有在 max_age_secs 秒内新复制的文本；若有则消费并返回（同一份内容不会重复触发）
+    pub fn consume_new_clipboard_text(&self, max_age_secs: u64) -> Option<String> {
+        if max_age_secs == 0 {
+            return None;
+        }
+
         #[cfg(target_os = "windows")]
         let seq: u32 = unsafe {
             windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
@@ -450,7 +517,7 @@ impl ClipboardHistoryStore {
             .and_then(|mut cb| cb.get_text().ok());
 
         let mut guard = self.auto_fill.lock().ok()?;
-        check_and_consume_text(&mut guard, seq, current_text)
+        check_and_consume_text(&mut guard, seq, current_text, now_ms(), max_age_secs)
     }
 }
 
@@ -461,6 +528,22 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
         .spawn(move || {
             let mut last_text_hash = String::new();
             let mut last_img_hash = String::new();
+            // 启动时先记录已有剪贴板哈希作为陈旧种子，防止应用启动前很久复制的内容干扰首次搜索
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                if let Ok(text) = clipboard.get_text() {
+                    if !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES {
+                        let h = sha256_hex(text.as_bytes());
+                        last_text_hash = h.clone();
+                        store.note_clipboard_observed(h, true);
+                    } else {
+                        store.note_clipboard_observed(String::new(), true);
+                    }
+                } else {
+                    store.note_clipboard_observed(String::new(), true);
+                }
+            } else {
+                store.note_clipboard_observed(String::new(), true);
+            }
             #[cfg(target_os = "windows")]
             let mut last_seq: u32 = unsafe {
                 windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
@@ -484,7 +567,8 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
                         if !text.is_empty() && text.len() <= MAX_TEXT_BYTES {
                             let h = sha256_hex(text.as_bytes());
                             if h != last_text_hash {
-                                last_text_hash = h;
+                                last_text_hash = h.clone();
+                                store.note_clipboard_observed(h, false);
                                 let _ = store.record_text(&text);
                             }
                         }
@@ -636,34 +720,55 @@ mod tests {
     #[test]
     fn test_auto_fill_clipboard_consume_once_per_copy() {
         let mut state = AutoFillClipboardState::default();
-
-        // 首次复制新文本应返回
+        // 启动前陈旧内容种子化：首次打开不应被陈旧剪贴板干扰
+        let old_hash = sha256_hex(b"stale pre-launch text");
+        note_observed_text(&mut state, old_hash, 1_000, true);
         assert_eq!(
-            check_and_consume_text(&mut state, 10, Some("hello world".to_string())),
+            check_and_consume_text(&mut state, 9, Some("stale pre-launch text".to_string()), 5_000, 180),
+            None
+        );
+
+        // 复制新文本并在 3 分钟内打开应返回
+        let h1 = sha256_hex(b"hello world");
+        note_observed_text(&mut state, h1, 10_000, false);
+        assert_eq!(
+            check_and_consume_text(&mut state, 10, Some("hello world".to_string()), 40_000, 180),
             Some("hello world".to_string())
         );
         // 再次打开未复制新内容，返回 None
         assert_eq!(
-            check_and_consume_text(&mut state, 10, Some("hello world".to_string())),
+            check_and_consume_text(&mut state, 10, Some("hello world".to_string()), 45_000, 180),
             None
         );
+        // 超过时间窗口（>180s）的复制内容直接忽略
+        let h_exp = sha256_hex(b"expired copy");
+        note_observed_text(&mut state, h_exp, 100_000, false);
         assert_eq!(
-            check_and_consume_text(&mut state, 11, Some("hello world".to_string())),
+            check_and_consume_text(&mut state, 11, Some("expired copy".to_string()), 300_000, 180),
             None
         );
-        // 复制新内容后再次返回
+        // 时间窗口为 0（关闭功能）时直接忽略
+        let h_off = sha256_hex(b"disabled copy");
+        note_observed_text(&mut state, h_off, 310_000, false);
         assert_eq!(
-            check_and_consume_text(&mut state, 12, Some(r#"{"a":1}"#.to_string())),
+            check_and_consume_text(&mut state, 12, Some("disabled copy".to_string()), 311_000, 0),
+            None
+        );
+        // 复制新内容后立即打开（早于轮询）也应返回
+        assert_eq!(
+            check_and_consume_text(&mut state, 13, Some(r#"{"a":1}"#.to_string()), 320_000, 180),
             Some(r#"{"a":1}"#.to_string())
         );
-        // 纯空白不触发，但清空上次哈希
+        // 纯空白不触发，但清空上次已消费哈希
         assert_eq!(
-            check_and_consume_text(&mut state, 13, Some("   ".to_string())),
+            check_and_consume_text(&mut state, 14, Some("   ".to_string()), 325_000, 180),
             None
         );
-        // 之后重新复制原内容应再次触发
+        // 之后在有效时间内重新复制原内容应再次触发
+        let h_again = sha256_hex(br#"{"a":1}"#);
+        note_observed_text(&mut state, h_again, 330_000, false);
         assert_eq!(
-            check_and_consume_text(&mut state, 14, Some(r#"{"a":1}"#.to_string())),
+            check_and_consume_text(&mut state, 15, Some(r#"{"a":1}"#.to_string()), 335_000, 180),
             Some(r#"{"a":1}"#.to_string())
         );
     }

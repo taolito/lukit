@@ -242,10 +242,17 @@ pub fn search_items(
 pub async fn consume_new_clipboard_text(
     state: State<'_, AppState>,
 ) -> LukitResult<Option<String>> {
+    let max_age_secs = state
+        .config
+        .lock()
+        .map(|cfg| cfg.search.clipboard_auto_fill_seconds)
+        .unwrap_or(180);
     let history = state.clipboard_history.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || history.consume_new_clipboard_text())
-        .await
-        .map_err(|e| LukitError::Clipboard(format!("读取剪贴板线程异常: {e}")))?;
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        history.consume_new_clipboard_text(max_age_secs)
+    })
+    .await
+    .map_err(|e| LukitError::Clipboard(format!("读取剪贴板线程异常: {e}")))?;
     Ok(res)
 }
 
