@@ -225,6 +225,30 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> LukitResult<()> {
     Ok(())
 }
 
+/// 同步切回主 UI 线程关闭插件窗并隐藏主启动器，杜绝 Tokio 工作线程直接调用 Win32 ShowWindow/hide 与消息循环竞态
+fn hide_windows_on_main_thread_sync(app: &AppHandle, plugin_id: Option<&str>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let app_for_main = app.clone();
+    let pid_owned = plugin_id.map(str::to_string);
+    if app
+        .run_on_main_thread(move || {
+            if let Some(pid) = pid_owned.as_deref() {
+                let _ = window::close_plugin_windows(&app_for_main, pid, None);
+            }
+            let _ = window::hide_launcher(&app_for_main);
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(Duration::from_millis(300));
+    } else {
+        if let Some(pid) = plugin_id {
+            let _ = window::close_plugin_windows(app, pid, None);
+        }
+        let _ = window::hide_launcher(app);
+    }
+}
+
 /// 跨平台模拟系统粘贴按键（Ctrl+V / Cmd+V）
 fn simulate_paste() -> LukitResult<()> {
     #[cfg(target_os = "windows")]
@@ -1220,8 +1244,7 @@ pub async fn dispatch_plugin_action_async(
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             }
             if !keep_open {
-                let _ = window::close_plugin_windows(app, plugin_id, None);
-                let _ = window::hide_launcher(app);
+                hide_windows_on_main_thread_sync(app, Some(plugin_id));
                 let delay_ms = payload
                     .get("delayMs")
                     .and_then(|v| v.as_u64())
@@ -1357,8 +1380,7 @@ pub async fn dispatch_plugin_action_async(
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             }
             if !keep_open {
-                let _ = window::close_plugin_windows(app, plugin_id, None);
-                let _ = window::hide_launcher(app);
+                hide_windows_on_main_thread_sync(app, Some(plugin_id));
                 std::thread::sleep(Duration::from_millis(120));
                 simulate_paste()?;
             }
@@ -1381,12 +1403,15 @@ pub async fn dispatch_plugin_action_async(
             let region = parse_capture_region(&payload);
 
             if hide_window {
-                let _ = window::hide_launcher(app);
+                hide_windows_on_main_thread_sync(app, None);
                 std::thread::sleep(Duration::from_millis(160));
             }
             let result = capture_screen_png(region, interactive);
             if hide_window && restore_window {
-                let _ = window::show_launcher(app);
+                let app_for_main = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let _ = window::show_launcher(&app_for_main);
+                });
             }
             let (width, height, base64) = result?;
             Ok(json!({

@@ -190,15 +190,23 @@ export function App() {
 
   const syncWindowHeight = useCallback((height: number, force = false) => {
     const rounded = Math.ceil(height);
-    if (!force && rounded === lastHeightRef.current) return;
+    const prev = lastHeightRef.current;
+    if (!force && rounded === prev) return;
     lastHeightRef.current = rounded;
     if (resizeRafRef.current !== null) {
       window.cancelAnimationFrame(resizeRafRef.current);
-    }
-    resizeRafRef.current = window.requestAnimationFrame(() => {
       resizeRafRef.current = null;
+    }
+    // 展开时立即放开透明裁剪区域，确保与 DOM 绘制同帧呈现零截断；
+    // 收缩时延迟至下一帧，等 DOM 完成重绘后再收缩命中区，避免先裁后绘
+    if (force || rounded > prev) {
       invoke("resize_window", { height: rounded }).catch(() => {});
-    });
+    } else {
+      resizeRafRef.current = window.requestAnimationFrame(() => {
+        resizeRafRef.current = null;
+        invoke("resize_window", { height: rounded }).catch(() => {});
+      });
+    }
   }, []);
 
   const flashStatus = useCallback((msg: string, ms = 2800) => {

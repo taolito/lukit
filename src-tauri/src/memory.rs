@@ -110,8 +110,8 @@ pub fn on_main_window_hidden(app: &AppHandle) {
         // 1. 释放 Rust 侧图标内存缓存（保留磁盘 PNG 二级缓存，重新唤起时毫秒级回读）
         crate::scanner::icon::clear_icon_mem_cache();
 
-        // 2. Windows WebView2 保持 LOW 内存等级并在 UI 线程二次校验不可见后安全暂停渲染器
-        suspend_webview_low_memory(&win, expected_gen);
+        // 2. 保持 WebView2 LOW 内存等级（不再调用 SetIsVisible(false)/TrySuspend，彻底杜绝跨源插件 iframe 唤醒后假死或不可见）
+        configure_webview_low_memory(&win);
 
         // 3. 裁剪宿主进程与 WebView2 子进程树的物理工作集
         trim_process_tree_working_set(Some(&win));
@@ -166,38 +166,7 @@ fn resume_webview_low_memory(window: &WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 fn resume_webview_low_memory(_window: &WebviewWindow) {}
 
-#[cfg(target_os = "windows")]
-fn suspend_webview_low_memory(window: &WebviewWindow, expected_gen: u64) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-    };
-    use webview2_com::TrySuspendCompletedHandler;
-    use windows_core::Interface;
 
-    let win_check = window.clone();
-    let _ = window.with_webview(move |wv| unsafe {
-        // 在 UI 线程执行前再次校验代数与窗口可见性，杜绝“刚呼出就被延迟休眠任务挂起”的竞态
-        if !is_current_generation(expected_gen) || win_check.is_visible().unwrap_or(true) {
-            return;
-        }
-        let controller = wv.controller();
-        // 按 WebView2 官方规范：调用 TrySuspend 前必须先将控制器设为不可见
-        let _ = controller.SetIsVisible(false);
-        if let Ok(core) = controller.CoreWebView2() {
-            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
-                let _ = wv19
-                    .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-            }
-            if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
-                let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-                let _ = wv3.TrySuspend(&handler);
-            }
-        }
-    });
-}
-
-#[cfg(not(target_os = "windows"))]
-fn suspend_webview_low_memory(_window: &WebviewWindow, _expected_gen: u64) {}
 
 #[cfg(target_os = "windows")]
 pub fn trim_current_process_working_set() {
