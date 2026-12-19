@@ -22,6 +22,7 @@ pub const EVENT_OPEN_VIEW: &str = "lukit://open-view";
 pub const EVENT_OPEN_PLUGIN: &str = "lukit://open-plugin";
 pub const EVENT_EXIT_PLUGIN: &str = "lukit://exit-plugin";
 pub const EVENT_CLIPBOARD_CHANGED: &str = "lukit://clipboard-changed";
+pub const EVENT_PLUGIN_INVALIDATED: &str = "lukit://plugin-invalidated";
 pub const EVENT_THEME_CHANGED: &str = "lukit://theme-changed";
 
 pub const PLUGIN_WIN_PREFIX: &str = "plugin-win-";
@@ -1778,6 +1779,14 @@ pub fn close_plugin_windows(
         closed += 1;
     }
     Ok(closed)
+}
+
+/// 插件安装、覆盖升级、停用或卸载时，销毁该插件已复用的独立窗口并通知主窗口清理 LRU 保活池
+pub fn invalidate_plugin_runtime(app: &AppHandle, plugin_id: &str) {
+    let _ = close_plugin_windows(app, plugin_id, None);
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.emit(EVENT_PLUGIN_INVALIDATED, plugin_id);
+    }
 }
 
 /// 调整指定插件独立窗口的位置与尺寸（逻辑像素）
