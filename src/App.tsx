@@ -95,12 +95,14 @@ export function App() {
   const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">("dark");
 
   const [query, setQuery] = useState("");
+  const [committedQuery, setCommittedQuery] = useState("");
   const [clipboardAttachment, setClipboardAttachment] =
     useState<ClipboardAttachment | null>(null);
   const [pluginInput, setPluginInput] = useState("");
 
   const [recentItems, setRecentItems] = useState<SearchResult[]>([]);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searchActive, setSearchActive] = useState(false);
   const [adaptiveRecentCount, setAdaptiveRecentCount] = useState<number>(() => {
     const w = typeof window !== "undefined" ? window.innerWidth : 760;
     return Math.max(4, Math.min(14, Math.floor((w - 28 + 8) / (92 + 8))));
@@ -144,7 +146,9 @@ export function App() {
   configRef.current = config;
 
   const isGlobalSearch = mode === "search";
-  const hasQuery = query.trim().length > 0 || clipboardAttachment !== null;
+  const hasCommittedQuery =
+    committedQuery.trim().length > 0 || clipboardAttachment !== null;
+  const hasQuery = hasCommittedQuery && searchActive;
   const displayedItems = hasQuery ? searchResults : recentItems.slice(0, adaptiveRecentCount);
 
   const dockedPlugin = useMemo<DockedPluginInfo | null>(() => {
@@ -226,6 +230,7 @@ export function App() {
       const seq = ++searchSeqRef.current;
       const attachmentCtx = toSearchAttachmentContext(attachment);
       if (!q.trim() && attachmentCtx === null) {
+        setSearchActive(false);
         setSearchResults([]);
         setSelectedIndex(0);
         return;
@@ -239,6 +244,7 @@ export function App() {
         });
         if (seq !== searchSeqRef.current) return;
         setSearchResults(list);
+        setSearchActive(true);
         setSelectedIndex(0);
       } catch (err) {
         if (seq === searchSeqRef.current) {
@@ -271,7 +277,11 @@ export function App() {
       if (!nextAttachment) return;
       if (nextAttachment.kind === "text") {
         const flattened = nextAttachment.text.replace(/\r?\n/g, " ");
-        setQuery((prev) => (prev ? `${prev}${flattened}` : flattened));
+        setQuery((prev) => {
+          const next = prev ? `${prev}${flattened}` : flattened;
+          setCommittedQuery(next);
+          return next;
+        });
       } else {
         setClipboardAttachment(nextAttachment);
       }
@@ -381,20 +391,12 @@ export function App() {
     }
     const hasAttachment = clipboardAttachment !== null;
     const effectiveQuery =
-      clipboardAttachment?.kind === "text" && query.trim().length === 0
+      clipboardAttachment?.kind === "text" && committedQuery.trim().length === 0
         ? clipboardAttachment.text
-        : query;
+        : committedQuery;
     const pluginsFirst = hasAttachment;
-
-    if (isComposingRef.current && query.trim().length > 0) {
-      searchTimerRef.current = window.setTimeout(() => {
-        searchTimerRef.current = null;
-        runSearch(effectiveQuery, pluginsFirst, clipboardAttachment);
-      }, 60);
-      return;
-    }
     runSearch(effectiveQuery, pluginsFirst, clipboardAttachment);
-  }, [mode, query, clipboardAttachment, runSearch]);
+  }, [mode, committedQuery, clipboardAttachment, runSearch]);
 
   // 确定性一步到位调整窗口高度，避免首屏数据未就绪时触发无意义 resize 导致 WebView2 SwapChain 重复重建
   useLayoutEffect(() => {
@@ -438,9 +440,12 @@ export function App() {
       setActivePlugin(null);
       setStatusMessage(null);
       setMenuOpen(false);
+      isComposingRef.current = false;
       setQuery("");
+      setCommittedQuery("");
       setClipboardAttachment(null);
       setPluginInput("");
+      setSearchActive(false);
       setSearchResults([]);
       setSelectedIndex(0);
       loadRecent();
@@ -461,6 +466,7 @@ export function App() {
     listen("lukit://window-hidden", () => {
       setMenuOpen(false);
       if (modeRef.current === "search") {
+        setSearchActive(false);
         setSearchResults([]);
       }
       trimIconCache();
@@ -614,6 +620,7 @@ export function App() {
     const combined = current ? `${flattened} ${current}` : flattened;
     setClipboardAttachment(null);
     setQuery(combined);
+    setCommittedQuery(combined);
     window.setTimeout(() => {
       const el = inputRef.current;
       if (el) {
@@ -650,6 +657,8 @@ export function App() {
           setMode("store");
           setActivePlugin(null);
           setQuery("");
+          setCommittedQuery("");
+          setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInput("");
           setStatusMessage(null);
@@ -658,6 +667,8 @@ export function App() {
           setMode("settings");
           setActivePlugin(null);
           setQuery("");
+          setCommittedQuery("");
+          setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInput("");
           setStatusMessage(null);
@@ -680,12 +691,16 @@ export function App() {
           });
           setMode("plugin");
           setQuery("");
+          setCommittedQuery("");
+          setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInput(carryInput);
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.shouldHide) {
           setQuery("");
+          setCommittedQuery("");
+          setSearchActive(false);
           setClipboardAttachment(null);
           setSearchResults([]);
           setSelectedIndex(0);
@@ -717,6 +732,10 @@ export function App() {
       if (document.body.dataset.recordingHotkey === "true") {
         return;
       }
+      // 中文等输入法正在拼写选词时，不拦截方向键、回车或 Esc，交由输入法候选框处理
+      if (isComposingRef.current || e.isComposing || e.keyCode === 229) {
+        return;
+      }
 
       if (e.key === "Escape") {
         e.preventDefault();
@@ -726,6 +745,8 @@ export function App() {
           exitPluginMode();
         } else if (query.length > 0 || clipboardAttachment !== null) {
           setQuery("");
+          setCommittedQuery("");
+          setSearchActive(false);
           setClipboardAttachment(null);
           setSelectedIndex(0);
         } else {
@@ -789,20 +810,26 @@ export function App() {
         solo={isSoloBar}
         menuOpen={menuOpen}
         inputRef={inputRef}
-        onChange={isGlobalSearch ? setQuery : setPluginInput}
+        onChange={(val) => {
+          if (isGlobalSearch) {
+            setQuery(val);
+            if (!isComposingRef.current) {
+              setCommittedQuery(val);
+            }
+          } else {
+            setPluginInput(val);
+          }
+        }}
         onCompositionChange={(composing, val) => {
           isComposingRef.current = composing;
-          if (!composing && isGlobalSearch) {
+          if (composing) {
             if (searchTimerRef.current !== null) {
               window.clearTimeout(searchTimerRef.current);
               searchTimerRef.current = null;
             }
-            const attached = clipboardAttachmentRef.current;
-            const effective =
-              attached?.kind === "text" && val.trim().length === 0
-                ? attached.text
-                : val;
-            runSearch(effective, attached !== null, attached);
+          } else if (isGlobalSearch) {
+            setQuery(val);
+            setCommittedQuery(val);
           }
         }}
         onPasteAttachment={handlePasteClipboardAttachment}
@@ -815,6 +842,8 @@ export function App() {
           setMode("settings");
           setActivePlugin(null);
           setQuery("");
+          setCommittedQuery("");
+          setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInput("");
           setStatusMessage(null);
@@ -824,6 +853,8 @@ export function App() {
           setMode("store");
           setActivePlugin(null);
           setQuery("");
+          setCommittedQuery("");
+          setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInput("");
           setStatusMessage(null);
