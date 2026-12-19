@@ -724,7 +724,7 @@ impl ClipboardHistoryStore {
 }
 
 /// 启动 Rust 宿主级剪贴板后台监听线程（仅在内容哈希变化时写盘，空闲零磁盘 IO；同步跟踪文件/图片/文本哈希供自动填充）
-pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
+pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore, app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("lukit-clipboard-watcher".into())
         .spawn(move || {
@@ -792,7 +792,14 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
                             if h != last_text_hash {
                                 last_text_hash = h.clone();
                                 store.note_clipboard_observed(h, false);
-                                let _ = store.record_text(&text);
+                                if let Ok(Some(item)) = store.record_text(&text) {
+                                    crate::window::broadcast_clipboard_changed(
+                                        &app,
+                                        &item.id,
+                                        &item.kind,
+                                        item.updated_at,
+                                    );
+                                }
                             }
                         }
                     } else if let Ok(img) = clipboard.get_image() {
@@ -805,12 +812,19 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore) {
                                 img.height as u32,
                                 &img.bytes,
                             ) {
-                                let _ = store.record_png_image(
+                                if let Ok(Some(item)) = store.record_png_image(
                                     img.width as u32,
                                     img.height as u32,
                                     &png_bytes,
                                     Some(&img.bytes),
-                                );
+                                ) {
+                                    crate::window::broadcast_clipboard_changed(
+                                        &app,
+                                        &item.id,
+                                        &item.kind,
+                                        item.updated_at,
+                                    );
+                                }
                             }
                         }
                     }

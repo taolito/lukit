@@ -721,8 +721,8 @@ pub async fn plugin_invoke(
 }
 
 #[tauri::command]
-pub fn unpin_main_window() {
-    crate::window::set_main_window_pinned(false);
+pub fn unpin_main_window() -> bool {
+    crate::window::take_main_window_pinned()
 }
 
 #[tauri::command]
