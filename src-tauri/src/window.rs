@@ -1518,6 +1518,9 @@ pub fn open_plugin_window(
         builder = builder.additional_browser_args(crate::memory::LOW_MEM_BROWSER_ARGS);
     }
     let win = builder.build()?;
+    if !decorations {
+        strip_windows_nonclient_chrome(&win);
+    }
     crate::memory::configure_webview_low_memory(&win);
 
     let _ = win.set_size(Size::Physical(PhysicalSize::new(width, height)));
@@ -1892,9 +1895,52 @@ pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f6
     }
 }
 
-/// 启动阶段（窗口尚未显示时）一次性将 Windows 主窗口与 WebView2 固定为最大逻辑高度 760×492，
-/// 随后仅用 SetWindowRgn 动态更新可视与可点击区域，避免运行期任何 set_size 触发的 SwapChain 拉伸抽动
+/// 彻底剥离 Windows 无边框窗口残余的 WS_CAPTION / WS_SYSMENU / 边框样式位并转为纯 WS_POPUP，
+/// 防止配合 SetWindowRgn 或切换前台焦点（WM_NCACTIVATE）时系统 DefWindowProc 闪现经典白色控制栏
+#[cfg(target_os = "windows")]
+pub fn strip_windows_nonclient_chrome(window: &WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER, WS_CAPTION,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME,
+    };
+
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let chrome_mask = WS_CAPTION
+                | WS_THICKFRAME
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_SYSMENU
+                | WS_BORDER
+                | WS_DLGFRAME;
+            let next_style = (style & !chrome_mask) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+            if next_style != style {
+                SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn strip_windows_nonclient_chrome(_window: &WebviewWindow) {}
+
+/// 启动阶段（窗口尚未显示时）一次性剥离非客户区标题栏样式并将 Windows 主窗口固定为最大逻辑高度 760×492，
+/// 随后仅用 SetWindowRgn 动态更新可视与可点击区域，避免运行期 set_size 拉伸抽动与失焦闪现系统标题栏
 pub fn init_main_window_fixed_surface(window: &WebviewWindow) {
+    strip_windows_nonclient_chrome(window);
     #[cfg(target_os = "windows")]
     {
         let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
