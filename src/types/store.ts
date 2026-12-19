@@ -77,6 +77,11 @@ export interface StorePluginEntry {
   cmds?: string[];
   regexCmds?: string[];
   detailDescription?: string;
+  iconUrl?: string | null;
+  downloads?: number | null;
+  screenshots?: string[];
+  highlights?: string[];
+  homepage?: string | null;
 }
 
 export interface StorePluginView extends StorePluginEntry {
@@ -110,6 +115,10 @@ export interface InstalledPluginSummary {
   name: string;
   version: string;
   description: string;
+  detailDescription?: string | null;
+  iconUrl?: string | null;
+  screenshots?: string[];
+  highlights?: string[];
   author: string;
   permissions: string[];
   enabled: boolean;

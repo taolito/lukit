@@ -3,7 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Code2,
+  Image as ImageIcon,
+  X,
+  ZoomIn,
   Compass,
   Download,
   ExternalLink,
@@ -43,6 +48,11 @@ interface UnifiedPluginModel {
   version: string;
   description: string;
   detailDescription: string;
+  iconUrl: string | null;
+  downloads: number | null;
+  screenshots: string[];
+  highlights: string[];
+  homepage: string | null;
   author: string;
   category: string;
   size: string;
@@ -258,6 +268,173 @@ function formatShaPreview(sha: string): string {
 }
 
 
+function isSafeImageUrl(raw?: string | null): raw is string {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.startsWith("https://") ||
+    lower.startsWith("http://plugin.localhost/") ||
+    lower.startsWith("plugin://") ||
+    lower.startsWith("data:image/")
+  );
+}
+
+function formatDownloads(count: number): string {
+  if (!Number.isFinite(count) || count < 0) return "0";
+  if (count >= 10000) {
+    return `${(count / 10000).toFixed(1).replace(/\.0$/, "")}万`;
+  }
+  return count.toLocaleString("zh-CN");
+}
+
+function renderInlineRichText(text: string): React.ReactNode[] {
+  const parts: React.ReactNode[] = [];
+  const tokenRe = /\*\*([^*]+)\*\*|`([^`]+)`/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parts.push(text.slice(lastIdx, match.index));
+    }
+    if (match[1] !== undefined) {
+      parts.push(<strong key={`b-${key++}`}>{match[1]}</strong>);
+    } else if (match[2] !== undefined) {
+      parts.push(
+        <code key={`c-${key++}`} className="store-inline-code">
+          {match[2]}
+        </code>
+      );
+    }
+    lastIdx = match.index + match[0].length;
+  }
+  if (lastIdx < text.length) {
+    parts.push(text.slice(lastIdx));
+  }
+  return parts;
+}
+
+function renderRichDescription(raw: string): React.ReactNode {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const blocks: React.ReactNode[] = [];
+  let listType: "ul" | "ol" | null = null;
+  let listItems: React.ReactNode[] = [];
+  let paraLines: string[] = [];
+  let blockKey = 0;
+
+  const flushList = () => {
+    if (!listType || listItems.length === 0) return;
+    if (listType === "ul") {
+      blocks.push(
+        <ul key={`ul-${blockKey++}`} className="store-rich-list">
+          {listItems}
+        </ul>
+      );
+    } else {
+      blocks.push(
+        <ol key={`ol-${blockKey++}`} className="store-rich-list is-ordered">
+          {listItems}
+        </ol>
+      );
+    }
+    listType = null;
+    listItems = [];
+  };
+
+  const flushPara = () => {
+    if (paraLines.length === 0) return;
+    blocks.push(
+      <p key={`p-${blockKey++}`} className="store-detail-body-text">
+        {paraLines.map((ln, idx) => (
+          <React.Fragment key={idx}>
+            {idx > 0 && <br />}
+            {renderInlineRichText(ln)}
+          </React.Fragment>
+        ))}
+      </p>
+    );
+    paraLines = [];
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    const headingMatch = line.match(/^#{1,3}\s+(.+)$/);
+    if (headingMatch) {
+      flushPara();
+      flushList();
+      blocks.push(
+        <div key={`h-${blockKey++}`} className="store-rich-heading">
+          {renderInlineRichText(headingMatch[1])}
+        </div>
+      );
+      continue;
+    }
+    const ulMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      flushPara();
+      if (listType !== "ul") {
+        flushList();
+        listType = "ul";
+      }
+      listItems.push(
+        <li key={`li-${listItems.length}`}>{renderInlineRichText(ulMatch[1])}</li>
+      );
+      continue;
+    }
+    const olMatch = line.match(/^\d+[.)]\s+(.+)$/);
+    if (olMatch) {
+      flushPara();
+      if (listType !== "ol") {
+        flushList();
+        listType = "ol";
+      }
+      listItems.push(
+        <li key={`li-${listItems.length}`}>{renderInlineRichText(olMatch[1])}</li>
+      );
+      continue;
+    }
+    flushList();
+    paraLines.push(line);
+  }
+  flushPara();
+  flushList();
+
+  return <div className="store-rich-desc">{blocks}</div>;
+}
+
+const PluginIconView: React.FC<{
+  iconUrl: string | null;
+  name: string;
+  fallbackKind: ReturnType<typeof resolveFluentIconKind>;
+  size: number;
+}> = ({ iconUrl, name, fallbackKind, size }) => {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [iconUrl]);
+
+  if (isSafeImageUrl(iconUrl) && !failed) {
+    return (
+      <img
+        src={iconUrl}
+        alt={name}
+        className="store-plugin-img-icon"
+        style={{ width: size, height: size }}
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+  return <FluentIcon kind={fallbackKind} size={size} />;
+};
+
 export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   filterQuery,
   onOpenPlugin,
@@ -271,6 +448,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   );
   const [confirmDisableId, setConfirmDisableId] = useState<string | null>(null);
   const [importingLocal, setImportingLocal] = useState(false);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [failedScreenshots, setFailedScreenshots] = useState<Record<string, boolean>>({});
 
   const [catalog, setCatalog] = useState<StoreCatalogResponse>({
     plugins: [],
@@ -344,7 +523,27 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         version: p.version,
         description: p.description || "Lukit 扩展插件",
         detailDescription:
-          p.detailDescription || p.description || "暂无详细介绍",
+          p.detailDescription ||
+          local?.detailDescription ||
+          p.description ||
+          "暂无详细介绍",
+        iconUrl:
+          (isSafeImageUrl(p.iconUrl) ? p.iconUrl : null) ??
+          (isSafeImageUrl(local?.iconUrl) ? local?.iconUrl ?? null : null),
+        downloads:
+          typeof p.downloads === "number" && Number.isFinite(p.downloads)
+            ? p.downloads
+            : null,
+        screenshots: (
+          p.screenshots && p.screenshots.length > 0
+            ? p.screenshots
+            : local?.screenshots ?? []
+        ).filter((u) => isSafeImageUrl(u)),
+        highlights:
+          p.highlights && p.highlights.length > 0
+            ? p.highlights
+            : local?.highlights ?? [],
+        homepage: p.homepage ?? null,
         author: p.author || "community",
         category: inferCategory(p.category, p.id, p.name, p.description, cmds),
         size: p.size || "轻量化包",
@@ -388,7 +587,28 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         version: item.version,
         description: item.description || item.id,
         detailDescription:
-          remote?.detailDescription || item.description || "本地已安装插件",
+          item.detailDescription ||
+          remote?.detailDescription ||
+          item.description ||
+          "本地已安装插件",
+        iconUrl:
+          (isSafeImageUrl(item.iconUrl) ? item.iconUrl : null) ??
+          (isSafeImageUrl(remote?.iconUrl) ? remote?.iconUrl ?? null : null),
+        downloads:
+          typeof remote?.downloads === "number" &&
+          Number.isFinite(remote.downloads)
+            ? remote.downloads
+            : null,
+        screenshots: (
+          item.screenshots && item.screenshots.length > 0
+            ? item.screenshots
+            : remote?.screenshots ?? []
+        ).filter((u) => isSafeImageUrl(u)),
+        highlights:
+          item.highlights && item.highlights.length > 0
+            ? item.highlights
+            : remote?.highlights ?? [],
+        homepage: remote?.homepage ?? null,
         author: item.author || remote?.author || "taolito",
         category: inferCategory(
           remote?.category,
@@ -477,6 +697,42 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       null
     );
   }, [selectedPluginId, discoverModels, installedModels]);
+
+  const validScreenshots = useMemo(() => {
+    if (!selectedPlugin) return [];
+    return selectedPlugin.screenshots.filter((url) => !failedScreenshots[url]);
+  }, [selectedPlugin, failedScreenshots]);
+
+  useEffect(() => {
+    setLightboxIndex(null);
+  }, [selectedPluginId]);
+
+  useEffect(() => {
+    if (lightboxIndex === null || validScreenshots.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setLightboxIndex(null);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        e.stopPropagation();
+        setLightboxIndex((prev) =>
+          prev === null
+            ? null
+            : (prev - 1 + validScreenshots.length) % validScreenshots.length
+        );
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        e.stopPropagation();
+        setLightboxIndex((prev) =>
+          prev === null ? null : (prev + 1) % validScreenshots.length
+        );
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [lightboxIndex, validScreenshots.length]);
 
   useEffect(() => {
     if (
@@ -631,6 +887,11 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           cmds: plugin.remoteEntry.cmds ?? [],
           regexCmds: plugin.remoteEntry.regexCmds ?? [],
           detailDescription: plugin.remoteEntry.detailDescription ?? null,
+          iconUrl: plugin.remoteEntry.iconUrl ?? null,
+          downloads: plugin.remoteEntry.downloads ?? null,
+          screenshots: plugin.remoteEntry.screenshots ?? [],
+          highlights: plugin.remoteEntry.highlights ?? [],
+          homepage: plugin.remoteEntry.homepage ?? null,
         },
       });
       setNotice(`已通过 SHA-256 校验并安装 ${plugin.name}`);
@@ -794,8 +1055,10 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             <div className="fluent-card store-detail-hero">
               <div className="store-detail-hero-left">
                 <div className="store-detail-icon">
-                  <FluentIcon
-                    kind={resolvePluginIcon(selectedPlugin)}
+                  <PluginIconView
+                    iconUrl={selectedPlugin.iconUrl}
+                    name={selectedPlugin.name}
+                    fallbackKind={resolvePluginIcon(selectedPlugin)}
                     size={48}
                   />
                 </div>
@@ -805,7 +1068,18 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                     <span className="store-pill">v{selectedPlugin.version}</span>
                   </div>
                   <div className="store-detail-sub">
-                    @{selectedPlugin.author} · {selectedPlugin.size}
+                    <span>@{selectedPlugin.author}</span>
+                    <span>·</span>
+                    <span>{selectedPlugin.size}</span>
+                    {selectedPlugin.downloads !== null && (
+                      <>
+                        <span>·</span>
+                        <span className="store-downloads-inline">
+                          <Download size={11} />
+                          <span>{formatDownloads(selectedPlugin.downloads)} 次下载</span>
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -937,13 +1211,61 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
               </div>
             </div>
 
+            {validScreenshots.length > 0 && (
+              <div className="fluent-card store-detail-card store-preview-card">
+                <div className="store-preview-head">
+                  <div className="store-detail-card-title" style={{ marginBottom: 0 }}>
+                    <ImageIcon size={13} />
+                    <span>功能预览</span>
+                  </div>
+                  <span className="store-preview-count">
+                    {validScreenshots.length} 张 · 点击放大
+                  </span>
+                </div>
+                <div className="store-screenshot-strip">
+                  {validScreenshots.map((url, idx) => (
+                    <button
+                      key={`${url}-${idx}`}
+                      type="button"
+                      className="store-screenshot-thumb"
+                      onClick={() => setLightboxIndex(idx)}
+                      title={`点击查看大图 (${idx + 1}/${validScreenshots.length})`}
+                    >
+                      <img
+                        src={url}
+                        alt={`${selectedPlugin.name} 预览图 ${idx + 1}`}
+                        loading="lazy"
+                        onError={() =>
+                          setFailedScreenshots((prev) => ({ ...prev, [url]: true }))
+                        }
+                      />
+                      <span className="store-screenshot-zoom">
+                        <ZoomIn size={13} />
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="store-detail-columns">
-              {/* 左栏：简介 + 触发指令 */}
+              {/* 左栏：核心亮点 + 功能介绍 + 触发指令 */}
               <div className="fluent-card store-detail-card">
-                <div className="store-detail-card-title">插件简介</div>
-                <p className="store-detail-body-text">
-                  {selectedPlugin.detailDescription}
-                </p>
+                {selectedPlugin.highlights.length > 0 && (
+                  <div className="store-highlights-block">
+                    <div className="store-detail-card-title">核心亮点</div>
+                    <ul className="store-highlights-list">
+                      {selectedPlugin.highlights.map((hl, idx) => (
+                        <li key={idx}>
+                          <Check size={12} className="store-highlight-check" />
+                          <span>{renderInlineRichText(hl)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                <div className="store-detail-card-title">功能介绍</div>
+                {renderRichDescription(selectedPlugin.detailDescription)}
 
                 <div
                   className="store-detail-card-title"
@@ -1485,8 +1807,10 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
               >
                 <div className="store-featured-left">
                   <div className="store-featured-icon">
-                    <FluentIcon
-                      kind={resolvePluginIcon(featuredPlugin)}
+                    <PluginIconView
+                      iconUrl={featuredPlugin.iconUrl}
+                      name={featuredPlugin.name}
+                      fallbackKind={resolvePluginIcon(featuredPlugin)}
                       size={36}
                     />
                   </div>
@@ -1500,6 +1824,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                       <span className="store-pill">
                         v{featuredPlugin.version}
                       </span>
+                      {featuredPlugin.downloads !== null && (
+                        <span className="store-pill store-downloads-pill">
+                          <Download size={10} />
+                          <span>{formatDownloads(featuredPlugin.downloads)}</span>
+                        </span>
+                      )}
                     </div>
                     <div className="store-featured-desc">
                       {featuredPlugin.description}
@@ -1552,7 +1882,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                   >
                     <div className="store-grid-card-top">
                       <div className="store-grid-icon">
-                        <FluentIcon kind={resolvePluginIcon(p)} size={36} />
+                        <PluginIconView
+                          iconUrl={p.iconUrl}
+                          name={p.name}
+                          fallbackKind={resolvePluginIcon(p)}
+                          size={36}
+                        />
                       </div>
                       <div className="store-grid-head">
                         <div className="store-grid-title-row">
@@ -1565,7 +1900,13 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
 
                     <div className="store-grid-footer">
                       <span className="store-grid-meta">
-                        @{p.author} · {getCategoryLabel(p.category)}
+                        <span>@{p.author} · {getCategoryLabel(p.category)}</span>
+                        {p.downloads !== null && (
+                          <span className="store-grid-downloads" title={`累计下载 ${p.downloads} 次`}>
+                            <Download size={10} />
+                            <span>{formatDownloads(p.downloads)}</span>
+                          </span>
+                        )}
                       </span>
                       {p.installed ? (
                         <button
@@ -1597,6 +1938,68 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           </div>
         )}
       </section>
+
+      {lightboxIndex !== null && validScreenshots[lightboxIndex] && (
+        <div
+          className="store-lightbox-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setLightboxIndex(null)}
+        >
+          <div
+            className="store-lightbox-content"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="store-lightbox-topbar">
+              <span className="store-lightbox-counter">
+                {selectedPlugin?.name} · {lightboxIndex + 1} / {validScreenshots.length}
+              </span>
+              <button
+                type="button"
+                className="store-lightbox-close"
+                onClick={() => setLightboxIndex(null)}
+                aria-label="关闭预览"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="store-lightbox-stage">
+              {validScreenshots.length > 1 && (
+                <button
+                  type="button"
+                  className="store-lightbox-nav is-prev"
+                  onClick={() =>
+                    setLightboxIndex(
+                      (lightboxIndex - 1 + validScreenshots.length) %
+                        validScreenshots.length
+                    )
+                  }
+                  aria-label="上一张"
+                >
+                  <ChevronLeft size={18} />
+                </button>
+              )}
+              <img
+                src={validScreenshots[lightboxIndex]}
+                alt={`${selectedPlugin?.name ?? "插件"} 预览图 ${lightboxIndex + 1}`}
+                className="store-lightbox-img"
+              />
+              {validScreenshots.length > 1 && (
+                <button
+                  type="button"
+                  className="store-lightbox-nav is-next"
+                  onClick={() =>
+                    setLightboxIndex((lightboxIndex + 1) % validScreenshots.length)
+                  }
+                  aria-label="下一张"
+                >
+                  <ChevronRight size={18} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

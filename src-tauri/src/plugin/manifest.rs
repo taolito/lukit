@@ -232,6 +232,18 @@ pub struct PluginManifest {
     /// 插件自定义设置页面入口 HTML（如 "settings.html"，可在插件详情中点击打开）
     #[serde(default, alias = "settingsPage", alias = "settingsMain")]
     pub settings_entry: Option<String>,
+    /// 插件自定义图标（包内相对路径如 "icon.png" 或远程 https:// URL）
+    #[serde(default, alias = "iconUrl")]
+    pub icon: Option<String>,
+    /// 插件完整功能介绍（支持多段文本与轻量 Markdown 列表）
+    #[serde(default)]
+    pub detail_description: Option<String>,
+    /// 插件预览图列表（包内相对路径或远程 https:// URL）
+    #[serde(default, alias = "previews")]
+    pub screenshots: Vec<String>,
+    /// 插件核心功能亮点列表
+    #[serde(default, alias = "featuresSummary")]
+    pub highlights: Vec<String>,
 }
 
 /// 插件功能级摘要（供前端展示并单独绑定全局快捷键）
@@ -351,11 +363,43 @@ pub fn build_installed_summary(
         })
         .collect();
 
+    let resolve_asset_url = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("https://")
+            || lower.starts_with("http://")
+            || lower.starts_with("data:image/")
+            || lower.starts_with("plugin://")
+        {
+            Some(trimmed.to_string())
+        } else {
+            Some(crate::plugin::protocol::build_plugin_entry_url(&m.id, trimmed))
+        }
+    };
+    let icon_url = m.icon.as_deref().and_then(&resolve_asset_url);
+    let screenshots = m
+        .screenshots
+        .iter()
+        .filter_map(|s| resolve_asset_url(s))
+        .collect();
+
     InstalledPluginSummary {
         id: m.id,
         name: m.name,
         version: m.version,
         description: m.description,
+        detail_description: m.detail_description.filter(|s| !s.trim().is_empty()),
+        icon_url,
+        screenshots,
+        highlights: m
+            .highlights
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
         author: m.author,
         permissions: m.permissions,
         enabled,
@@ -380,6 +424,10 @@ pub struct InstalledPluginSummary {
     pub name: String,
     pub version: String,
     pub description: String,
+    pub detail_description: Option<String>,
+    pub icon_url: Option<String>,
+    pub screenshots: Vec<String>,
+    pub highlights: Vec<String>,
     pub author: String,
     pub permissions: Vec<String>,
     pub enabled: bool,
