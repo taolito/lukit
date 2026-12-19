@@ -833,6 +833,7 @@ pub async fn install_store_plugin(
     }
 
     hot_reload_plugins(&app, &state)?;
+    window::invalidate_plugin_runtime(&app, &manifest.id);
 
     let shortcuts = state
         .config
@@ -869,7 +870,7 @@ pub fn toggle_plugin_enabled(
             list.push(plugin_id);
         }
     } else {
-        let _ = window::close_plugin_windows(&app, &plugin_id, None);
+        window::invalidate_plugin_runtime(&app, &plugin_id);
         list.retain(|id| id != &plugin_id);
     }
     save_enabled_plugins(&state.paths, &list)?;
@@ -889,7 +890,7 @@ pub fn uninstall_plugin(
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<InstalledPluginSummary>> {
     validate_plugin_id(&plugin_id)?;
-    let _ = window::close_plugin_windows(&app, &plugin_id, None);
+    window::invalidate_plugin_runtime(&app, &plugin_id);
     let dir = state.paths.plugin_dir(&plugin_id);
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
@@ -1647,6 +1648,7 @@ pub async fn import_local_plugin_package(
     }
 
     hot_reload_plugins(&app, &state)?;
+    window::invalidate_plugin_runtime(&app, &manifest.id);
 
     let shortcuts = state
         .config

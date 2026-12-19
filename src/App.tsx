@@ -567,6 +567,20 @@ export function App() {
       unlistenExitPlugin = fn;
     });
 
+    let unlistenPluginInvalidated: (() => void) | undefined;
+    listen<string>("lukit://plugin-invalidated", (event) => {
+      const targetId = event.payload;
+      if (!targetId) return;
+      setMountedPlugins((prev) =>
+        prev.filter((p) => p.pluginId !== targetId)
+      );
+      if (activePluginRef.current?.pluginId === targetId) {
+        exitPluginModeRef.current();
+      }
+    }).then((fn) => {
+      unlistenPluginInvalidated = fn;
+    });
+
     let unlistenLaunchErr: (() => void) | undefined;
     listen<string>("lukit://launch-error", (event) => {
       if (event.payload) {
@@ -608,6 +622,7 @@ export function App() {
       unlistenOpenView?.();
       unlistenOpenPlugin?.();
       unlistenExitPlugin?.();
+      unlistenPluginInvalidated?.();
       unlistenLaunchErr?.();
       unlistenAutoSync?.();
       unlistenSyncNotice?.();

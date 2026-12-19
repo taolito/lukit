@@ -133,7 +133,7 @@ fn build_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response<Vec<u8>>
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "private, max-age=300")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(
             header::CONTENT_SECURITY_POLICY,
