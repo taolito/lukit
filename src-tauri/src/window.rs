@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,6 +40,9 @@ static MAIN_VISIBLE: AtomicBool = AtomicBool::new(false);
 static MAIN_HAD_FOREGROUND: AtomicBool = AtomicBool::new(false);
 static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 static MAIN_WINDOW_PINNED: AtomicBool = AtomicBool::new(false);
+static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
+static PINNED_TRACKER_RUNNING: AtomicBool = AtomicBool::new(false);
+static PINNED_PLUGIN_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 /// 主窗口在尚未拿到首次前台焦点时的激活重试窗口（毫秒）；一旦拿过前台焦点或发生外部点击即刻退出宽限
 pub const SHOW_BLUR_GRACE_MS: u64 = 450;
@@ -445,6 +448,9 @@ fn clear_plugin_window_tracking(label: &str) {
     if let Ok(mut map) = plugin_toggle_map().lock() {
         map.remove(label);
     }
+    if let Ok(mut set) = pinned_plugin_set().lock() {
+        set.remove(label);
+    }
 }
 
 /// 跨平台可靠前台激活窗口：在 Windows 上绕过 Foreground Lock，确保窗口稳定置前并把焦点交给 WebView2
@@ -564,12 +570,151 @@ pub fn force_activate_window(window: &WebviewWindow) {
     }
 }
 
+fn pinned_plugin_set() -> &'static Mutex<HashSet<String>> {
+    PINNED_PLUGIN_WINDOWS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_any_window_pinned() -> bool {
+    if MAIN_WINDOW_PINNED.load(Ordering::Acquire) {
+        return true;
+    }
+    pinned_plugin_set()
+        .lock()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+}
+
+/// 捕获当前非 Lukit 且非桌面/任务栏壳层的外部前台窗口句柄，用于钉住状态下的“保窗粘贴”焦点归还
+#[cfg(target_os = "windows")]
+pub fn capture_external_foreground_window() {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() || IsWindowVisible(fg) == 0 {
+            return;
+        }
+        let mut fg_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+        let self_pid = GetCurrentProcessId();
+        if fg_pid == 0 || fg_pid == self_pid {
+            return;
+        }
+        // 排除任务栏与桌面外壳窗口，避免点击任务栏后覆盖真正需要粘贴的目标编辑器句柄
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(fg, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Progman"
+                    | "WorkerW"
+                    | "NotifyIconOverflowWindow"
+            ) {
+                return;
+            }
+        }
+        LAST_EXTERNAL_HWND.store(fg as isize, Ordering::Release);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_external_foreground_window() {}
+
+/// 保持钉住的置顶窗口可见，仅将系统键盘前景焦点可靠归还给上一个外部输入框窗口
+#[cfg(target_os = "windows")]
+pub fn restore_external_foreground_window() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        IsWindow, IsWindowVisible, SetForegroundWindow, ASFW_ANY,
+    };
+
+    let hwnd_raw = LAST_EXTERNAL_HWND.load(Ordering::Acquire);
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let target = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        if IsWindow(target) == 0 || IsWindowVisible(target) == 0 || IsIconic(target) != 0 {
+            return false;
+        }
+        let mut target_pid: u32 = 0;
+        let target_tid = GetWindowThreadProcessId(target, &mut target_pid);
+        if target_pid == 0 || target_pid == GetCurrentProcessId() {
+            return false;
+        }
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetForegroundWindow(target);
+
+        if GetForegroundWindow() != target && target_tid != 0 {
+            let cur_tid = GetCurrentThreadId();
+            let attached =
+                cur_tid != target_tid && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+            let _ = SetForegroundWindow(target);
+            if attached {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+        }
+
+        let fg = GetForegroundWindow();
+        fg == target || is_hwnd_foreground_or_owned(hwnd_raw)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn restore_external_foreground_window() -> bool {
+    false
+}
+
+/// 当存在任意钉住的主窗口或独立插件窗口时，轻量追踪用户切换过的外部前台窗口；无钉住窗口时自动退出零开销
+fn ensure_pinned_foreground_tracker() {
+    #[cfg(target_os = "windows")]
+    {
+        if !is_any_window_pinned() {
+            return;
+        }
+        if PINNED_TRACKER_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        std::thread::spawn(|| {
+            loop {
+                if !is_any_window_pinned() {
+                    break;
+                }
+                capture_external_foreground_window();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            PINNED_TRACKER_RUNNING.store(false, Ordering::Release);
+            // 防止退出瞬间刚好有新钉住请求漏启
+            if is_any_window_pinned() {
+                ensure_pinned_foreground_tracker();
+            }
+        });
+    }
+}
+
 pub fn is_main_window_pinned() -> bool {
-    MAIN_WINDOW_PINNED.load(Ordering::Relaxed)
+    MAIN_WINDOW_PINNED.load(Ordering::Acquire)
 }
 
 pub fn set_main_window_pinned(pinned: bool) {
-    MAIN_WINDOW_PINNED.store(pinned, Ordering::Relaxed);
+    MAIN_WINDOW_PINNED.store(pinned, Ordering::Release);
+    if pinned {
+        capture_external_foreground_window();
+        ensure_pinned_foreground_tracker();
+    }
 }
 
 pub fn get_plugin_window_pinned(plugin_id: &str, label_opt: Option<&str>) -> bool {
@@ -610,10 +755,21 @@ pub fn set_plugin_window_pinned(
         let reusable = map.get(&target_label).map(|(_, r)| *r).unwrap_or(true);
         map.insert(target_label.clone(), (!pinned, reusable));
     }
+    if let Ok(mut set) = pinned_plugin_set().lock() {
+        if pinned {
+            set.insert(target_label.clone());
+        } else {
+            set.remove(&target_label);
+        }
+    }
     if let Some(win) = app.get_webview_window(&target_label) {
         if pinned {
             let _ = win.set_always_on_top(true);
         }
+    }
+    if pinned {
+        capture_external_foreground_window();
+        ensure_pinned_foreground_tracker();
     }
     Ok(pinned)
 }
@@ -1203,6 +1359,7 @@ pub fn open_plugin_window(
     opts: PluginWindowOptions,
 ) -> LukitResult<PluginWindowInfo> {
     validate_plugin_id(plugin_id)?;
+    capture_external_foreground_window();
     let mode = validate_window_mode(&opts.mode)?;
     let label = build_plugin_window_label(plugin_id, opts.label_suffix.as_deref());
     let cursor_pos = find_cursor_position_from_app(app);
@@ -1377,6 +1534,7 @@ pub fn open_plugin_window(
         let label_for_event = label.clone();
         win.on_window_event(move |event| match event {
             WindowEvent::Focused(false) => {
+                capture_external_foreground_window();
                 if is_plugin_window_within_grace(&label_for_event) {
                     return;
                 }
@@ -1560,7 +1718,7 @@ pub fn toggle_plugin_window_for_manifest(
 
     if let Some(existing) = app.get_webview_window(&target_label) {
         let visible = existing.is_visible().unwrap_or(false);
-        let focused = existing.is_focused().unwrap_or(false);
+        let focused = is_window_foreground_or_owned(&existing);
         let minimized = existing.is_minimized().unwrap_or(false);
         // 仅当独立窗口确实可见、未最小化且处于前台聚焦态时才按热键隐藏；若被其他窗口遮挡或失焦，则直接拉起置前
         if visible && !minimized && focused {
@@ -1571,6 +1729,7 @@ pub fn toggle_plugin_window_for_manifest(
             }
             return Ok(false);
         }
+        capture_external_foreground_window();
         // 已预热/隐藏的高频独立窗口：直接重定位到当前光标所在屏幕并瞬时显示（免冷启 WebView2）
         if spec.hide_main_window.unwrap_or(true) {
             let _ = hide_launcher(app);
@@ -1770,6 +1929,7 @@ pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
+    capture_external_foreground_window();
     let elapsed_ms = elapsed_since_hidden_ms();
     mark_window_shown();
     let expected_gen = current_main_show_gen();
@@ -1787,6 +1947,7 @@ pub fn show_launcher_view(app: &AppHandle, view: &str) -> LukitResult<()> {
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
+    capture_external_foreground_window();
     mark_window_shown();
     let expected_gen = current_main_show_gen();
     crate::memory::on_main_window_shown(&window);
@@ -1810,6 +1971,7 @@ pub fn emit_open_plugin_with_route(
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
+    capture_external_foreground_window();
     mark_window_shown();
     let expected_gen = current_main_show_gen();
     crate::memory::on_main_window_shown(&window);
