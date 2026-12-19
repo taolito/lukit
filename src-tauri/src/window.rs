@@ -26,6 +26,12 @@ pub const PLUGIN_WIN_PREFIX: &str = "plugin-win-";
 pub const MAX_WINDOWS_PER_PLUGIN: usize = 2;
 
 const WINDOW_LOGICAL_WIDTH: f64 = 760.0;
+/// 主窗口在 Windows 上固定保持最大逻辑高度，通过 Win32 SetWindowRgn 动态裁剪可视/可点击区域，
+/// 彻底避免每次输入/删除调用 SetWindowPos 导致 WebView2 DirectComposition SwapChain 重建与拉伸抽动
+pub const MAIN_WINDOW_FIXED_HEIGHT: f64 = 492.0;
+static LAST_MAIN_LOGICAL_HEIGHT_BITS: AtomicU64 = AtomicU64::new(187.0f64.to_bits());
+#[cfg(target_os = "windows")]
+static LAST_MAIN_RGN_PACKED: AtomicU64 = AtomicU64::new(0);
 
 static LAST_HIDDEN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
@@ -35,8 +41,10 @@ static MAIN_HAD_FOREGROUND: AtomicBool = AtomicBool::new(false);
 static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 static MAIN_WINDOW_PINNED: AtomicBool = AtomicBool::new(false);
 
-/// 主窗口仅在尚未拿到首次前台焦点时的短暂激活宽限（毫秒）；一旦拿过前台焦点即不再盲目吞掉失焦事件
-pub const SHOW_BLUR_GRACE_MS: u64 = 160;
+/// 主窗口在尚未拿到首次前台焦点时的激活重试窗口（毫秒）；一旦拿过前台焦点或发生外部点击即刻退出宽限
+pub const SHOW_BLUR_GRACE_MS: u64 = 450;
+/// 尚未拿到首次前台焦点时允许的最大置前激活重试次数
+const MAX_ACTIVATE_RETRIES: u8 = 3;
 /// 失焦后二次确认延迟（毫秒）：过滤主窗 HWND 与 WebView2/iframe 子窗口之间的瞬时焦点交接，同时保证外部点击毫秒级响应
 const BLUR_CONFIRM_DELAY_MS: u64 = 60;
 /// 主窗口可见期前台不变式轮询间隔（毫秒）：隐藏时零线程零开销，可见时兜底任何丢失的 WM_ACTIVATE(WA_INACTIVE)
@@ -47,11 +55,11 @@ const TOGGLE_DEBOUNCE_MS: u64 = 100;
 /// 纯状态决策：根据当前显示阶段决定“未处于前台”时应采取的动作（可单测）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnfocusedAction {
-    /// 保持打开（已固定或关闭了失焦自动隐藏）
+    /// 保持打开（已固定、关闭失焦隐藏，或系统 UIPI 暂时限制前台切换且无外部点击）
     KeepOpen,
-    /// 尚未获得首次前台焦点且在激活宽限内（且无外部鼠标点击），允许补发一次置前激活
+    /// 尚未获得首次前台焦点且在激活宽限内（且无外部鼠标点击），补发置前激活
     RetryActivate,
-    /// 确认焦点已离开主窗，立即隐藏（杜绝任何“可见但失焦卡死”状态）
+    /// 确认焦点已离开主窗（或用户点击了主窗外部），立即隐藏
     Hide,
 }
 
@@ -60,16 +68,21 @@ pub fn decide_unfocused_action(
     pinned: bool,
     had_foreground: bool,
     elapsed_since_show_ms: u64,
-    retried_activate: bool,
-    mouse_down: bool,
+    retry_count: u8,
+    external_mouse_down: bool,
 ) -> UnfocusedAction {
     if !hide_on_blur || pinned {
         return UnfocusedAction::KeepOpen;
     }
-    if !had_foreground && !retried_activate && !mouse_down && elapsed_since_show_ms < SHOW_BLUR_GRACE_MS {
+    if had_foreground || external_mouse_down {
+        return UnfocusedAction::Hide;
+    }
+    if retry_count < MAX_ACTIVATE_RETRIES && elapsed_since_show_ms < SHOW_BLUR_GRACE_MS {
         return UnfocusedAction::RetryActivate;
     }
-    UnfocusedAction::Hide
+    // 若始终未拿到首次前台（例如此前粘贴目标是管理员权限窗口受 UIPI 限制）且用户未点击外部，
+    // 绝不静默自杀隐藏窗口导致“快捷键无法打开”，而是保持置顶可见直至用户点击内部或点击外部
+    UnfocusedAction::KeepOpen
 }
 
 pub fn mark_window_shown() {
@@ -145,6 +158,42 @@ fn is_any_mouse_button_down() -> bool {
     false
 }
 
+/// 判断鼠标指针当前是否位于目标窗口的可视区域内（用于精准区分点击主窗内部与点击主窗外部）
+#[cfg(target_os = "windows")]
+fn is_cursor_inside_hwnd(hwnd_raw: isize) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let packed = LAST_MAIN_RGN_PACKED.load(Ordering::Acquire);
+        let vis_h = if packed != 0 {
+            (packed & 0xFFFF_FFFF) as i32
+        } else {
+            rect.bottom - rect.top
+        };
+        let bottom = (rect.top + vis_h).min(rect.bottom);
+        pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < bottom
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_cursor_inside_hwnd(_hwnd_raw: isize) -> bool {
+    false
+}
+
 /// 判断目标窗口（或其 WebView2 / 跨源 iframe 子窗口与所属弹窗）当前是否仍处于系统前台
 #[cfg(target_os = "windows")]
 pub fn is_window_foreground_or_owned(window: &WebviewWindow) -> bool {
@@ -201,15 +250,24 @@ pub fn schedule_main_blur_hide(app: &AppHandle) {
                 mark_main_had_foreground();
                 return;
             }
-            // 仅当尚未拿到过前台焦点且处于极短激活宽限内且无鼠标按下时，交由看门狗补激活；否则立即隐藏
+            #[cfg(target_os = "windows")]
+            let external_click = is_any_mouse_button_down()
+                && main_win
+                    .hwnd()
+                    .map(|h| !is_cursor_inside_hwnd(h.0 as isize))
+                    .unwrap_or(true);
+            #[cfg(not(target_os = "windows"))]
+            let external_click = is_any_mouse_button_down();
+
+            // 仅当已拿到过前台焦点后失焦、或用户确实点击了主窗外部时立即隐藏；未拿到首次前台时交由看门狗补激活
             if matches!(
                 decide_unfocused_action(
                     true,
                     false,
                     main_had_foreground(),
                     elapsed_since_shown_ms(),
-                    false,
-                    is_any_mouse_button_down(),
+                    0,
+                    external_click,
                 ),
                 UnfocusedAction::Hide
             ) {
@@ -229,7 +287,7 @@ pub fn spawn_main_foreground_watchdog(app: &AppHandle, window: &WebviewWindow, e
 
     let app_handle = app.clone();
     std::thread::spawn(move || {
-        let mut retried_activate = false;
+        let mut retry_count: u8 = 0;
         let mut unfocused_ticks: u8 = 0;
 
         loop {
@@ -256,13 +314,18 @@ pub fn spawn_main_foreground_watchdog(app: &AppHandle, window: &WebviewWindow, e
 
             let hide_on_blur = read_hide_on_blur(&app_handle);
             let pinned = is_main_window_pinned();
+            #[cfg(target_os = "windows")]
+            let external_click = is_any_mouse_button_down() && !is_cursor_inside_hwnd(hwnd_raw);
+            #[cfg(not(target_os = "windows"))]
+            let external_click = is_any_mouse_button_down();
+
             let action = decide_unfocused_action(
                 hide_on_blur,
                 pinned,
                 main_had_foreground(),
                 elapsed_since_shown_ms(),
-                retried_activate,
-                is_any_mouse_button_down(),
+                retry_count,
+                external_click,
             );
 
             match action {
@@ -270,7 +333,7 @@ pub fn spawn_main_foreground_watchdog(app: &AppHandle, window: &WebviewWindow, e
                     unfocused_ticks = 0;
                 }
                 UnfocusedAction::RetryActivate => {
-                    retried_activate = true;
+                    retry_count = retry_count.saturating_add(1);
                     let app_for_main = app_handle.clone();
                     let _ = app_handle.run_on_main_thread(move || {
                         if current_main_show_gen() != expected_gen
@@ -395,20 +458,32 @@ pub fn force_activate_window(window: &WebviewWindow) {
     {
         use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            keybd_event, GetAsyncKeyState, SetActiveWindow, SetFocus, KEYEVENTF_EXTENDEDKEY,
-            KEYEVENTF_KEYUP, VK_MENU,
+            GetAsyncKeyState, SendInput, SetActiveWindow, SetFocus, INPUT, INPUT_0,
+            INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_RMENU,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
-            GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos, ShowWindow, ASFW_ANY,
-            HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW,
+            GetWindowThreadProcessId, IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow,
+            ASFW_ANY, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
         };
 
         if let Ok(raw_hwnd) = window.hwnd() {
             let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
             unsafe {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
                 ShowWindow(hwnd, SW_SHOW);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
                 let _ = SetForegroundWindow(hwnd);
 
                 if GetForegroundWindow() != hwnd {
@@ -424,15 +499,6 @@ pub fn force_activate_window(window: &WebviewWindow) {
                     let attached = fg_tid != 0
                         && fg_tid != attach_src
                         && AttachThreadInput(attach_src, fg_tid, 1) != 0;
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                    );
                     BringWindowToTop(hwnd);
                     let _ = SetForegroundWindow(hwnd);
                     let _ = SetActiveWindow(hwnd);
@@ -442,13 +508,43 @@ pub fn force_activate_window(window: &WebviewWindow) {
                     }
                 }
 
-                // 若仍被 Windows 前台锁（Foreground Lock）拦截（高频连续热键切换时常见），
-                // 通过一次无害的 Alt 扩展键脉冲解除前台锁并再次置前（PowerToys Run / Flow Launcher 同款方案）
+                // 若仍被 Windows 前台锁（Foreground Lock）拦截（例如刚通过 Ctrl+V 粘贴到外部应用后立刻唤起），
+                // 使用严格成对的原子 SendInput(VK_RMENU DOWN + UP) 解除前台锁：
+                // 仅当右 Alt 未按下时发送，且 DOWN/UP 始终同批成对发出，绝对不会出现 Alt 键粘滞导致全局快捷键失效
                 if GetForegroundWindow() != hwnd {
-                    let alt_physically_down = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
-                    keybd_event(VK_MENU as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
-                    if !alt_physically_down {
-                        keybd_event(VK_MENU as u8, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+                    let ralt_down = (GetAsyncKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0;
+                    if !ralt_down {
+                        let inputs = [
+                            INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VK_RMENU,
+                                        wScan: 0,
+                                        dwFlags: KEYEVENTF_EXTENDEDKEY,
+                                        time: 0,
+                                        dwExtraInfo: 0,
+                                    },
+                                },
+                            },
+                            INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VK_RMENU,
+                                        wScan: 0,
+                                        dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                                        time: 0,
+                                        dwExtraInfo: 0,
+                                    },
+                                },
+                            },
+                        ];
+                        let _ = SendInput(
+                            inputs.len() as u32,
+                            inputs.as_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        );
                     }
                     BringWindowToTop(hwnd);
                     let _ = SetForegroundWindow(hwnd);
@@ -1573,6 +1669,91 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow) {
     let y = mon_y + ((mon_h as f64) * 0.20).round() as i32;
 
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    reapply_main_window_region(window);
+}
+
+/// 动态更新主窗口可视/可点击高度：
+/// - Windows：保持 HWND 与 WebView2 SwapChain 恒定 760×492 不缩放，仅通过 SetWindowRgn 更新裁剪区域，
+///   消除输入/删除时 1~2 帧的拉伸/压缩抽动，同时保证透明下方区域 100% 点击穿透；
+/// - macOS/Linux：直接调整逻辑窗口高度。
+pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f64) {
+    let clamped = logical_height.clamp(62.0, MAIN_WINDOW_FIXED_HEIGHT);
+    LAST_MAIN_LOGICAL_HEIGHT_BITS.store(clamped.to_bits(), Ordering::Release);
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let inner = window
+            .inner_size()
+            .ok()
+            .filter(|sz| sz.width >= 100 && sz.height >= 100);
+        let phys_w = inner
+            .map(|sz| sz.width as i32)
+            .unwrap_or_else(|| (WINDOW_LOGICAL_WIDTH * scale).ceil() as i32)
+            .max(100);
+        let max_phys_h = inner
+            .map(|sz| sz.height as i32)
+            .unwrap_or_else(|| (MAIN_WINDOW_FIXED_HEIGHT * scale).ceil() as i32)
+            .max(100);
+        // 留出 2px 透明余量防止高分屏（125%/150%）小数舍入裁切底部 1px 圆角描边
+        let target_h = if clamped >= MAIN_WINDOW_FIXED_HEIGHT {
+            max_phys_h
+        } else {
+            ((clamped + 2.0) * scale).ceil() as i32
+        }
+        .clamp(1, max_phys_h);
+
+        let packed = ((phys_w as u64) << 32) | (target_h as u64);
+        if LAST_MAIN_RGN_PACKED.swap(packed, Ordering::AcqRel) == packed {
+            return;
+        }
+
+        if let Ok(raw_hwnd) = window.hwnd() {
+            let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                let hrgn = CreateRectRgn(0, 0, phys_w, target_h);
+                if !hrgn.is_null() {
+                    // SetWindowRgn 成功时由系统接管 hrgn 生命周期；仅失败时需手动释放
+                    if SetWindowRgn(hwnd, hrgn, 1) == 0 {
+                        let _ = DeleteObject(hrgn);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
+            WINDOW_LOGICAL_WIDTH,
+            clamped,
+        )));
+    }
+}
+
+/// 启动阶段（窗口尚未显示时）一次性将 Windows 主窗口与 WebView2 固定为最大逻辑高度 760×492，
+/// 随后仅用 SetWindowRgn 动态更新可视与可点击区域，避免运行期任何 set_size 触发的 SwapChain 拉伸抽动
+pub fn init_main_window_fixed_surface(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
+            WINDOW_LOGICAL_WIDTH,
+            MAIN_WINDOW_FIXED_HEIGHT,
+        )));
+    }
+    reapply_main_window_region(window);
+}
+
+/// 在启动、跨屏移动或 DPI 缩放变化时重新应用当前主窗口裁剪区域
+pub fn reapply_main_window_region(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        LAST_MAIN_RGN_PACKED.store(0, Ordering::Release);
+    }
+    let last_h = f64::from_bits(LAST_MAIN_LOGICAL_HEIGHT_BITS.load(Ordering::Acquire));
+    set_main_window_visible_height(window, last_h);
 }
 
 /// 统一隐藏主窗口并通知前端释放瞬时缓存、调度后台 WebView2 低内存休眠
@@ -1595,6 +1776,7 @@ pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     force_activate_window(&window);
+    reapply_main_window_region(&window);
     spawn_main_foreground_watchdog(app, &window, expected_gen);
     let _ = window.emit(EVENT_WINDOW_SHOWN, elapsed_ms);
     Ok(())
@@ -1610,6 +1792,7 @@ pub fn show_launcher_view(app: &AppHandle, view: &str) -> LukitResult<()> {
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     force_activate_window(&window);
+    reapply_main_window_region(&window);
     spawn_main_foreground_watchdog(app, &window, expected_gen);
     let _ = window.emit(EVENT_OPEN_VIEW, view);
     Ok(())
@@ -1632,6 +1815,7 @@ pub fn emit_open_plugin_with_route(
     crate::memory::on_main_window_shown(&window);
     position_on_cursor_monitor(&window);
     force_activate_window(&window);
+    reapply_main_window_region(&window);
     spawn_main_foreground_watchdog(app, &window, expected_gen);
     let _ = window.emit(
         EVENT_OPEN_PLUGIN,
@@ -1680,9 +1864,7 @@ pub fn hide_launcher(app: &AppHandle) -> LukitResult<()> {
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
-    if window.is_visible()? {
-        hide_window_and_schedule_trim(app, &window);
-    }
+    hide_window_and_schedule_trim(app, &window);
     Ok(())
 }
 
@@ -1792,35 +1974,40 @@ mod tests {
         // 决策状态机覆盖全部边界场景：
         // 1. 刚打开已拿到前台焦点，50ms 时用户点击外部 -> 立即隐藏（不吞事件）
         assert_eq!(
-            decide_unfocused_action(true, false, true, 50, false, false),
+            decide_unfocused_action(true, false, true, 50, 0, false),
             UnfocusedAction::Hide
         );
-        // 2. 刚打开尚未拿到前台焦点、未重试、未点鼠标、在 160ms 内 -> 允许补发一次置前激活
+        // 2. 刚打开尚未拿到前台焦点、未达重试上限、未点外部、在宽限内 -> 允许补发置前激活
         assert_eq!(
-            decide_unfocused_action(true, false, false, 80, false, false),
+            decide_unfocused_action(true, false, false, 80, 0, false),
             UnfocusedAction::RetryActivate
         );
         // 3. 刚打开但用户正在外部点击鼠标 -> 不抢回焦点，直接隐藏
         assert_eq!(
-            decide_unfocused_action(true, false, false, 80, false, true),
+            decide_unfocused_action(true, false, false, 80, 0, true),
             UnfocusedAction::Hide
         );
-        // 4. 已重试仍未拿到前台焦点或超过宽限 -> 隐藏（杜绝卡死可见无光标状态）
+        // 4. 达到重试上限或超过宽限且用户未点击外部（例如管理员窗口 UIPI 限制）-> 保持置顶可见而非静默自杀隐藏
         assert_eq!(
-            decide_unfocused_action(true, false, false, 120, true, false),
-            UnfocusedAction::Hide
-        );
-        assert_eq!(
-            decide_unfocused_action(true, false, false, 200, false, false),
-            UnfocusedAction::Hide
-        );
-        // 5. 窗口固定或关闭失焦隐藏 -> 保持打开
-        assert_eq!(
-            decide_unfocused_action(true, true, true, 50, false, false),
+            decide_unfocused_action(true, false, false, 120, 3, false),
             UnfocusedAction::KeepOpen
         );
         assert_eq!(
-            decide_unfocused_action(false, false, true, 50, false, false),
+            decide_unfocused_action(true, false, false, 500, 1, false),
+            UnfocusedAction::KeepOpen
+        );
+        // 5. 即使处于 UIPI 保持可见状态，只要用户点击外部立即隐藏
+        assert_eq!(
+            decide_unfocused_action(true, false, false, 500, 3, true),
+            UnfocusedAction::Hide
+        );
+        // 6. 窗口固定或关闭失焦隐藏 -> 保持打开
+        assert_eq!(
+            decide_unfocused_action(true, true, true, 50, 0, false),
+            UnfocusedAction::KeepOpen
+        );
+        assert_eq!(
+            decide_unfocused_action(false, false, true, 50, 0, false),
             UnfocusedAction::KeepOpen
         );
     }

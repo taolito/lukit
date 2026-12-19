@@ -256,6 +256,13 @@ pub fn run() {
                         window::schedule_main_blur_hide(win.app_handle());
                     }
                 }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    if let Some(main_win) =
+                        win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL)
+                    {
+                        window::init_main_window_fixed_surface(&main_win);
+                    }
+                }
                 _ => {}
             }
         });
@@ -394,6 +401,7 @@ pub fn run() {
                 let silent_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
                 if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                     let _ = main_win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+                    window::init_main_window_fixed_surface(&main_win);
                     memory::configure_webview_low_memory(&main_win);
                     memory::schedule_startup_convergence(app.handle());
                     if silent_autostart {

@@ -787,9 +787,8 @@ pub async fn get_app_icons_batch(
 
 #[tauri::command]
 pub fn resize_window(height: f64, app: AppHandle) -> LukitResult<()> {
-    let clamped = height.clamp(62.0, 540.0);
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(760.0, clamped)));
+        crate::window::set_main_window_visible_height(&win, height);
     }
     Ok(())
 }
