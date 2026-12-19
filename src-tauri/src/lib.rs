@@ -532,7 +532,7 @@ pub fn run() {
                     });
                 }
                 commands::spawn_background_auto_sync(app.handle().clone());
-                spawn_clipboard_watcher(clipboard_watcher_store);
+                spawn_clipboard_watcher(clipboard_watcher_store, app.handle().clone());
                 Ok(())
             });
     }

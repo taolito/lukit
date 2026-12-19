@@ -89,6 +89,7 @@ function computeWindowHeight(
 export function App() {
   const [mode, setMode] = useState<ActiveMode>("search");
   const [activePlugin, setActivePlugin] = useState<PluginSession | null>(null);
+  const [mainWindowVisible, setMainWindowVisible] = useState<boolean>(true);
   const pluginReturnModeRef = useRef<"search" | "store">("search");
   const [mountedPlugins, setMountedPlugins] = useState<PluginSession[]>([]);
   const [config, setConfig] = useState<LukitConfig>(DEFAULT_CONFIG);
@@ -130,6 +131,7 @@ export function App() {
     clipboardAttachment
   );
   const modeRef = useRef<ActiveMode>(mode);
+  const activePluginRef = useRef<PluginSession | null>(activePlugin);
   const configRef = useRef<LukitConfig>(config);
   const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
   const exitPluginModeRef = useRef<() => void>(() => {});
@@ -144,6 +146,7 @@ export function App() {
   queryRef.current = query;
   clipboardAttachmentRef.current = clipboardAttachment;
   modeRef.current = mode;
+  activePluginRef.current = activePlugin;
   configRef.current = config;
 
   const isGlobalSearch = mode === "search";
@@ -430,6 +433,7 @@ export function App() {
     let unlistenAutoSync: (() => void) | undefined;
 
     listen<number>("lukit://window-shown", (event) => {
+      setMainWindowVisible(true);
       const elapsedMs = typeof event.payload === "number" ? event.payload : Number.MAX_SAFE_INTEGER;
       const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 180;
       const retentionMs = retentionSec * 1000;
@@ -474,6 +478,7 @@ export function App() {
     });
 
     listen("lukit://window-hidden", () => {
+      setMainWindowVisible(false);
       setMenuOpen(false);
       if (modeRef.current === "search") {
         setSearchActive(false);
@@ -485,6 +490,7 @@ export function App() {
     });
 
     listen<string>("lukit://open-view", (event) => {
+      setMainWindowVisible(true);
       if (event.payload === "settings") {
         setMode("settings");
         setActivePlugin(null);
@@ -510,6 +516,7 @@ export function App() {
     }>(
       "lukit://open-plugin",
       (event) => {
+        setMainWindowVisible(true);
         if (!event.payload?.pluginId) return;
         const { pluginId, featureCode, route, params } = event.payload;
         const feature = featureCode || "default";
@@ -608,8 +615,30 @@ export function App() {
     };
   }, [loadRecent, runSearch, syncWindowHeight, checkNewClipboard, flashStatus]);
 
+  const unpinAndResetPinnedPlugin = useCallback(() => {
+    const exitingPlugin = activePluginRef.current;
+    invoke<boolean>("unpin_main_window")
+      .then((wasPinned) => {
+        if (!wasPinned || !exitingPlugin) return;
+        const exitingKey = `${exitingPlugin.pluginId}::${exitingPlugin.entryUrl}`;
+        setMountedPlugins((prev) => {
+          const current = activePluginRef.current;
+          if (
+            current &&
+            `${current.pluginId}::${current.entryUrl}` === exitingKey
+          ) {
+            return prev;
+          }
+          return prev.filter(
+            (p) => `${p.pluginId}::${p.entryUrl}` !== exitingKey
+          );
+        });
+      })
+      .catch(() => {});
+  }, []);
+
   const exitPluginMode = useCallback(() => {
-    invoke("unpin_main_window").catch(() => {});
+    unpinAndResetPinnedPlugin();
     const returnTo = pluginReturnModeRef.current;
     pluginReturnModeRef.current = "search";
     setMode(returnTo);
@@ -630,7 +659,7 @@ export function App() {
       );
     }
     window.setTimeout(() => inputRef.current?.focus(), 0);
-  }, [loadRecent, runSearch]);
+  }, [loadRecent, runSearch, unpinAndResetPinnedPlugin]);
   exitPluginModeRef.current = exitPluginMode;
 
   const handleSplitClipboardAttachment = useCallback(() => {
@@ -860,6 +889,7 @@ export function App() {
         onToggleMenu={() => setMenuOpen((prev) => !prev)}
         onCloseMenu={() => setMenuOpen(false)}
         onOpenSettings={() => {
+          if (modeRef.current === "plugin") unpinAndResetPinnedPlugin();
           setMode("settings");
           setActivePlugin(null);
           setQuery("");
@@ -871,6 +901,7 @@ export function App() {
           window.setTimeout(() => inputRef.current?.focus(), 0);
         }}
         onOpenStore={() => {
+          if (modeRef.current === "plugin") unpinAndResetPinnedPlugin();
           setMode("store");
           setActivePlugin(null);
           setQuery("");
@@ -970,6 +1001,7 @@ export function App() {
               resolvedTheme={resolvedTheme}
               material={config.material || "mica"}
               active={isCurrent}
+              mainWindowVisible={mainWindowVisible}
               onBack={exitPluginMode}
               onNotify={flashStatus}
             />

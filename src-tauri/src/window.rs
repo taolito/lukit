@@ -21,6 +21,7 @@ pub const EVENT_INDEX_UPDATED: &str = "lukit://index-updated";
 pub const EVENT_OPEN_VIEW: &str = "lukit://open-view";
 pub const EVENT_OPEN_PLUGIN: &str = "lukit://open-plugin";
 pub const EVENT_EXIT_PLUGIN: &str = "lukit://exit-plugin";
+pub const EVENT_CLIPBOARD_CHANGED: &str = "lukit://clipboard-changed";
 pub const EVENT_THEME_CHANGED: &str = "lukit://theme-changed";
 
 pub const PLUGIN_WIN_PREFIX: &str = "plugin-win-";
@@ -397,6 +398,8 @@ static PLUGIN_WINDOW_BLUR_STATE: OnceLock<Mutex<HashMap<String, (bool, bool)>>> 
 static PLUGIN_WINDOW_SHOWN_STATE: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
 /// 独立插件窗口防抖记录：label -> last_toggle_ms
 static PLUGIN_WINDOW_TOGGLE_STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// 独立插件窗口归属表：label -> plugin_id（供剪贴板广播等跨窗口事件做严格权限隔离）
+static PLUGIN_WINDOW_OWNERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn plugin_blur_map() -> &'static Mutex<HashMap<String, (bool, bool)>> {
     PLUGIN_WINDOW_BLUR_STATE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -408,6 +411,10 @@ fn plugin_shown_map() -> &'static Mutex<HashMap<String, (u64, u64)>> {
 
 fn plugin_toggle_map() -> &'static Mutex<HashMap<String, u64>> {
     PLUGIN_WINDOW_TOGGLE_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plugin_owner_map() -> &'static Mutex<HashMap<String, String>> {
+    PLUGIN_WINDOW_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn mark_plugin_window_shown(label: &str, grace_ms: u64) {
@@ -452,6 +459,9 @@ fn clear_plugin_window_tracking(label: &str) {
     }
     if let Ok(mut set) = pinned_plugin_set().lock() {
         set.remove(label);
+    }
+    if let Ok(mut owners) = plugin_owner_map().lock() {
+        owners.remove(label);
     }
 }
 
@@ -752,6 +762,76 @@ pub fn set_main_window_pinned(pinned: bool) {
     }
 }
 
+/// 原子取消主窗口钉住状态，并返回取消前是否原本处于钉住状态
+pub fn take_main_window_pinned() -> bool {
+    MAIN_WINDOW_PINNED.swap(false, Ordering::AcqRel)
+}
+
+/// 向独立插件窗口直接派发与内嵌 iframe 100% 同构的宿主消息（window.postMessage）
+pub fn dispatch_plugin_window_message(win: &WebviewWindow, payload: &serde_json::Value) {
+    if let Ok(serialized) = serde_json::to_string(payload) {
+        let script = format!(
+            "if (typeof window.__lukitDispatchHostMessage === 'function') {{ window.__lukitDispatchHostMessage({serialized}); }} else {{ try {{ window.postMessage({serialized}, '*'); }} catch (_) {{}} }}"
+        );
+        let _ = win.eval(&script);
+    }
+}
+
+fn emit_plugin_window_lifecycle(win: &WebviewWindow, label: &str, state: &str, reason: &str) {
+    let pinned = pinned_plugin_set()
+        .lock()
+        .ok()
+        .map(|s| s.contains(label))
+        .unwrap_or(false);
+    dispatch_plugin_window_message(
+        win,
+        &json!({
+            "type": "lukit:lifecycle",
+            "state": state,
+            "reason": reason,
+            "pinned": pinned,
+        }),
+    );
+}
+
+/// 剪贴板新增记录后主动推送给已授权 clipboardHistory.read 的活跃插件（主界面 + 可见独立窗口）
+pub fn broadcast_clipboard_changed(app: &AppHandle, item_id: &str, kind: &str, updated_at: u64) {
+    let payload = json!({
+        "type": "lukit:clipboard-changed",
+        "id": item_id,
+        "kind": kind,
+        "updatedAt": updated_at,
+    });
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = main_win.emit(EVENT_CLIPBOARD_CHANGED, payload.clone());
+    }
+    let Some(state) = app.try_state::<crate::commands::AppState>() else {
+        return;
+    };
+    let owner_snapshot: Vec<(String, String)> = plugin_owner_map()
+        .lock()
+        .ok()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    for (label, plugin_id) in owner_snapshot {
+        let Some(win) = app.get_webview_window(&label) else {
+            continue;
+        };
+        if !win.is_visible().unwrap_or(false) {
+            continue;
+        }
+        if crate::plugin::gateway::verify_plugin_permission(
+            &state.paths,
+            &plugin_id,
+            "clipboardHistory.read",
+        )
+        .is_ok()
+        {
+            dispatch_plugin_window_message(&win, &payload);
+        }
+    }
+}
+
 pub fn get_plugin_window_pinned(plugin_id: &str, label_opt: Option<&str>) -> bool {
     let prefix = plugin_window_prefix(plugin_id);
     let target_label = match label_opt.map(str::trim).filter(|s| !s.is_empty()) {
@@ -801,6 +881,13 @@ pub fn set_plugin_window_pinned(
         if pinned {
             let _ = win.set_always_on_top(true);
         }
+        dispatch_plugin_window_message(
+            &win,
+            &json!({
+                "type": "lukit:pinned-changed",
+                "pinned": pinned,
+            }),
+        );
     }
     if pinned {
         capture_external_foreground_window();
@@ -1341,6 +1428,10 @@ fn build_standalone_init_script(
     }}
     try {{ window.postMessage(msg, "*"); }} catch (_) {{}}
   }}
+  window.__lukitDispatchHostMessage = function(msg) {{
+    if (!msg || typeof msg !== "object") return;
+    try {{ window.postMessage(msg, "*"); }} catch (_) {{}}
+  }};
   window.__lukitApplyTheme = function(next) {{
     if (next && typeof next === "object") {{
       if (typeof next.theme === "string") themeState.theme = next.theme;
@@ -1436,6 +1527,7 @@ pub fn open_plugin_window(
         mark_plugin_window_shown(&label, PLUGIN_WARM_BLUR_GRACE_MS);
         force_activate_window(&existing);
         let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
+        emit_plugin_window_lifecycle(&existing, &label, "shown", "open");
         return Ok(snapshot_window_info(&existing, mode));
     }
 
@@ -1567,6 +1659,9 @@ pub fn open_plugin_window(
     if let Ok(mut map) = plugin_blur_map().lock() {
         map.insert(label.clone(), (hide_on_blur, reuse_on_blur));
     }
+    if let Ok(mut owners) = plugin_owner_map().lock() {
+        owners.insert(label.clone(), plugin_id.to_string());
+    }
     {
         let win_clone = win.clone();
         let label_for_event = label.clone();
@@ -1613,6 +1708,7 @@ pub fn open_plugin_window(
                             return;
                         }
                         if should_reuse {
+                            emit_plugin_window_lifecycle(&win_check, &lbl_check, "hidden", "blur");
                             let _ = win_check.hide();
                         } else {
                             let _ = win_check.close();
@@ -1761,6 +1857,8 @@ pub fn toggle_plugin_window_for_manifest(
         // 仅当独立窗口确实可见、未最小化且处于前台聚焦态时才按热键隐藏；若被其他窗口遮挡或失焦，则直接拉起置前
         if visible && !minimized && focused {
             if reusable {
+                let _ = set_plugin_window_pinned(app, &manifest.id, Some(&target_label), false);
+                emit_plugin_window_lifecycle(&existing, &target_label, "hidden", "toggle");
                 let _ = existing.hide();
             } else {
                 let _ = existing.close();
@@ -1797,6 +1895,7 @@ pub fn toggle_plugin_window_for_manifest(
         mark_plugin_window_shown(&target_label, PLUGIN_WARM_BLUR_GRACE_MS);
         force_activate_window(&existing);
         let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
+        emit_plugin_window_lifecycle(&existing, &target_label, "shown", "toggle");
         return Ok(true);
     }
 

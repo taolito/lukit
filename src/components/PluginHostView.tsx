@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { KeyRound, ShieldCheck, X } from "lucide-react";
 import type { PluginSession } from "../types/search";
 
@@ -9,6 +10,7 @@ interface PluginHostViewProps {
   resolvedTheme: "dark" | "light";
   material: "mica" | "acrylic";
   active?: boolean;
+  mainWindowVisible?: boolean;
   onBack: () => void;
   onNotify: (message: string, ms?: number) => void;
 }
@@ -22,6 +24,12 @@ interface PluginInvokeMessage {
 
 interface PluginEscapeMessage {
   type: "lukit:escape";
+}
+
+interface ClipboardChangedEvent {
+  id?: string;
+  kind?: string;
+  updatedAt?: number;
 }
 
 interface PendingSecretPrompt {
@@ -38,6 +46,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
   resolvedTheme,
   material,
   active = true,
+  mainWindowVisible = true,
   onBack,
   onNotify,
 }) => {
@@ -45,6 +54,12 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
   const loadedRef = useRef(false);
   const activeRef = useRef(active);
   activeRef.current = active;
+  const effectiveVisible = active && mainWindowVisible;
+  const effectiveVisibleRef = useRef(effectiveVisible);
+  effectiveVisibleRef.current = effectiveVisible;
+  const lastEmittedVisibleRef = useRef<boolean | null>(null);
+  const prevActiveRef = useRef(active);
+  const pinnedRef = useRef(false);
   const [secretPrompt, setSecretPrompt] = useState<PendingSecretPrompt | null>(
     null
   );
@@ -208,6 +223,9 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
             action: data.action,
             payload: data.payload ?? {},
           });
+          if (data.action === "window.setPinned") {
+            pinnedRef.current = Boolean(data.payload?.pinned);
+          }
           postToSandbox({
             type: "lukit:response",
             reqId: data.reqId,
@@ -228,6 +246,70 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
   }, [session.pluginId, session.permissions, active, onBack, onNotify, resolvedTheme, material]);
+
+  // 统一生命周期推送（shown/hidden）及退出插件时同步重置钉住状态
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = active;
+
+    if (!loadedRef.current) return;
+
+    if (wasActive && !active) {
+      pinnedRef.current = false;
+      postToSandbox({ type: "lukit:pinned-changed", pinned: false });
+    }
+
+    const vis = active && mainWindowVisible;
+    if (lastEmittedVisibleRef.current === vis) return;
+    lastEmittedVisibleRef.current = vis;
+
+    const reason = vis
+      ? !wasActive
+        ? "activate"
+        : "window-shown"
+      : !active
+      ? "deactivate"
+      : "window-hidden";
+
+    postToSandbox({
+      type: "lukit:lifecycle",
+      state: vis ? "shown" : "hidden",
+      reason,
+      pinned: pinnedRef.current,
+    });
+  }, [active, mainWindowVisible]);
+
+  // 按权限订阅系统剪贴板变更推送，仅在插件已授权且当前可见时实时下发
+  const canReadClipboardHistory = session.permissions.includes(
+    "clipboardHistory.read"
+  );
+  useEffect(() => {
+    if (!canReadClipboardHistory) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    listen<ClipboardChangedEvent>("lukit://clipboard-changed", (event) => {
+      if (!loadedRef.current || !effectiveVisibleRef.current) return;
+      const payload = event.payload ?? {};
+      postToSandbox({
+        type: "lukit:clipboard-changed",
+        id: payload.id ?? null,
+        kind: payload.kind ?? null,
+        updatedAt: payload.updatedAt ?? Date.now(),
+      });
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [canReadClipboardHistory]);
 
   useEffect(() => {
     if (!loadedRef.current || !active) return;
@@ -335,6 +417,14 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
           if (pluginInput) {
             postToSandbox({ type: "lukit:input", value: pluginInput });
           }
+          const vis = effectiveVisibleRef.current;
+          lastEmittedVisibleRef.current = vis;
+          postToSandbox({
+            type: "lukit:lifecycle",
+            state: vis ? "shown" : "hidden",
+            reason: vis ? "mount" : "background-mount",
+            pinned: pinnedRef.current,
+          });
         }}
       />
     </div>
