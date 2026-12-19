@@ -20,6 +20,7 @@ pub const EVENT_WINDOW_HIDDEN: &str = "lukit://window-hidden";
 pub const EVENT_INDEX_UPDATED: &str = "lukit://index-updated";
 pub const EVENT_OPEN_VIEW: &str = "lukit://open-view";
 pub const EVENT_OPEN_PLUGIN: &str = "lukit://open-plugin";
+pub const EVENT_EXIT_PLUGIN: &str = "lukit://exit-plugin";
 pub const EVENT_THEME_CHANGED: &str = "lukit://theme-changed";
 
 pub const PLUGIN_WIN_PREFIX: &str = "plugin-win-";
@@ -43,6 +44,7 @@ static MAIN_WINDOW_PINNED: AtomicBool = AtomicBool::new(false);
 static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
 static PINNED_TRACKER_RUNNING: AtomicBool = AtomicBool::new(false);
 static PINNED_PLUGIN_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static MAIN_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 
 /// 主窗口在尚未拿到首次前台焦点时的激活重试窗口（毫秒）；一旦拿过前台焦点或发生外部点击即刻退出宽限
 pub const SHOW_BLUR_GRACE_MS: u64 = 450;
@@ -675,7 +677,9 @@ pub fn restore_external_foreground_window() -> bool {
     false
 }
 
-/// 当存在任意钉住的主窗口或独立插件窗口时，轻量追踪用户切换过的外部前台窗口；无钉住窗口时自动退出零开销
+/// 当存在任意钉住的主窗口或独立插件窗口时，轻量追踪用户切换过的外部前台窗口；
+/// 同时在钉住主窗口保窗粘贴把焦点交还外部输入框后，若鼠标仍悬停在主窗内按 Esc，也能可靠退出插件。
+/// 无钉住窗口时自动退出，零后台开销。
 fn ensure_pinned_foreground_tracker() {
     #[cfg(target_os = "windows")]
     {
@@ -689,12 +693,43 @@ fn ensure_pinned_foreground_tracker() {
             return;
         }
         std::thread::spawn(|| {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+            let mut prev_esc_down = false;
             loop {
                 if !is_any_window_pinned() {
                     break;
                 }
                 capture_external_foreground_window();
-                std::thread::sleep(std::time::Duration::from_millis(150));
+
+                let esc_down =
+                    unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 };
+                if esc_down && !prev_esc_down && is_main_window_pinned() {
+                    if let Some(app) = MAIN_APP_HANDLE.get() {
+                        if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                            let main_hwnd =
+                                main_win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+                            if main_hwnd != 0
+                                && main_win.is_visible().unwrap_or(false)
+                                && !is_hwnd_foreground_or_owned(main_hwnd)
+                                && is_cursor_inside_hwnd(main_hwnd)
+                            {
+                                let app_for_main = app.clone();
+                                let _ = app.run_on_main_thread(move || {
+                                    set_main_window_pinned(false);
+                                    if let Some(win) =
+                                        app_for_main.get_webview_window(MAIN_WINDOW_LABEL)
+                                    {
+                                        force_activate_window(&win);
+                                        let _ = win.emit(EVENT_EXIT_PLUGIN, ());
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                prev_esc_down = esc_down;
+
+                std::thread::sleep(std::time::Duration::from_millis(60));
             }
             PINNED_TRACKER_RUNNING.store(false, Ordering::Release);
             // 防止退出瞬间刚好有新钉住请求漏启
@@ -2001,6 +2036,7 @@ pub fn strip_windows_nonclient_chrome(_window: &WebviewWindow) {}
 /// 启动阶段（窗口尚未显示时）一次性剥离非客户区标题栏样式并将 Windows 主窗口固定为最大逻辑高度 760×492，
 /// 随后仅用 SetWindowRgn 动态更新可视与可点击区域，避免运行期 set_size 拉伸抽动与失焦闪现系统标题栏
 pub fn init_main_window_fixed_surface(window: &WebviewWindow) {
+    let _ = MAIN_APP_HANDLE.set(window.app_handle().clone());
     strip_windows_nonclient_chrome(window);
     #[cfg(target_os = "windows")]
     {

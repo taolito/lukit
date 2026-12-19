@@ -102,7 +102,34 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
     }
 }
 
+const IFRAME_ESCAPE_FORWARDER_SCRIPT: &str = r#"<script>(function(){if(window.__lukitEscBridge)return;window.__lukitEscBridge=1;if(window.parent&&window.parent!==window){window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing){window.parent.postMessage({type:'lukit:escape'},'*');}},false);}})();</script>"#;
+
+fn inject_iframe_escape_forwarder(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(html) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    if html.contains("__lukitEscBridge") {
+        return html.into_bytes();
+    }
+    if let Some(pos) = html.rfind("</body>").or_else(|| html.rfind("</BODY>")) {
+        let mut out = String::with_capacity(html.len() + IFRAME_ESCAPE_FORWARDER_SCRIPT.len());
+        out.push_str(&html[..pos]);
+        out.push_str(IFRAME_ESCAPE_FORWARDER_SCRIPT);
+        out.push_str(&html[pos..]);
+        out.into_bytes()
+    } else {
+        let mut out = html;
+        out.push_str(IFRAME_ESCAPE_FORWARDER_SCRIPT);
+        out.into_bytes()
+    }
+}
+
 fn build_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response<Vec<u8>> {
+    let body = if mime == "text/html; charset=utf-8" {
+        inject_iframe_escape_forwarder(bytes)
+    } else {
+        bytes
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
@@ -112,7 +139,7 @@ fn build_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response<Vec<u8>>
             header::CONTENT_SECURITY_POLICY,
             "default-src 'self' plugin: http://plugin.localhost https://plugin.localhost; style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost; script-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost;",
         )
-        .body(bytes)
+        .body(body)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 

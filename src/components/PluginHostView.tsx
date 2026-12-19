@@ -43,6 +43,8 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
 }) => {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const loadedRef = useRef(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const [secretPrompt, setSecretPrompt] = useState<PendingSecretPrompt | null>(
     null
   );
@@ -115,7 +117,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
       if (!data || typeof data !== "object") return;
 
       if (data.type === "lukit:escape") {
-        if (active) onBack();
+        if (activeRef.current) onBack();
         return;
       }
 
@@ -225,7 +227,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
 
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [session.pluginId, session.permissions, onBack, onNotify, resolvedTheme, material]);
+  }, [session.pluginId, session.permissions, active, onBack, onNotify, resolvedTheme, material]);
 
   useEffect(() => {
     if (!loadedRef.current || !active) return;
