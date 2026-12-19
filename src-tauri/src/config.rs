@@ -33,7 +33,7 @@ fn default_true() -> bool {
 }
 
 fn default_view_retention_seconds() -> u64 {
-    180
+    10
 }
 
 fn default_clipboard_auto_fill_seconds() -> u64 {
@@ -74,7 +74,7 @@ pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
     pub hide_on_blur: bool,
-    /// 打开插件或设置后隐藏窗口，在此秒数内重新唤起仍保持原页面（默认 180 秒 = 3 分钟）
+    /// 打开插件或设置后隐藏窗口，在此秒数内重新唤起仍保持原页面（默认 10 秒）
     #[serde(default = "default_view_retention_seconds")]
     pub view_retention_seconds: u64,
 }
@@ -328,6 +328,10 @@ pub fn load_config(paths: &LukitPaths) -> LukitConfig {
         .ok()
         .and_then(|s| serde_json::from_str::<LukitConfig>(&s).ok())
         .unwrap_or_default();
+    // 兼容旧版未在设置界面暴露的默认 180 秒配置，自动迁移为 10 秒
+    if cfg.window.view_retention_seconds == 180 {
+        cfg.window.view_retention_seconds = default_view_retention_seconds();
+    }
     cfg.webdav.password = crate::crypto::open_local_secret(paths, &cfg.webdav.password);
     cfg.webdav.git_token = crate::crypto::open_local_secret(paths, &cfg.webdav.git_token);
     cfg.webdav.s3_secret_key = crate::crypto::open_local_secret(paths, &cfg.webdav.s3_secret_key);
@@ -394,7 +398,7 @@ mod tests {
         assert_eq!(cfg.theme, "dark");
         assert_eq!(cfg.material, "mica");
         assert_eq!(cfg.max_recent_items, 5);
-        assert_eq!(cfg.window.view_retention_seconds, 180);
+        assert_eq!(cfg.window.view_retention_seconds, 10);
         assert_eq!(cfg.webdav.max_plugin_sync_kb, 64);
         assert!(cfg.search.apps_first);
 
