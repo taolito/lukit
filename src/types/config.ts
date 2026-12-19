@@ -161,7 +161,7 @@ export const DEFAULT_CONFIG: LukitConfig = {
     width: 760,
     height: 480,
     hideOnBlur: true,
-    viewRetentionSeconds: 180,
+    viewRetentionSeconds: 10,
   },
   webdav: {
     enabled: false,

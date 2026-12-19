@@ -435,7 +435,7 @@ export function App() {
     listen<number>("lukit://window-shown", (event) => {
       setMainWindowVisible(true);
       const elapsedMs = typeof event.payload === "number" ? event.payload : Number.MAX_SAFE_INTEGER;
-      const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 180;
+      const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 10;
       const retentionMs = retentionSec * 1000;
 
       // 在保留时长内重新唤起，维持当前打开的插件 / 设置 / 商店页面；超时后恢复默认搜索框
