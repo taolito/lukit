@@ -12,6 +12,14 @@ use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// 静态 store.json 协议中的单条插件描述
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,32 +33,32 @@ pub struct StorePluginEntry {
     pub author: String,
     pub download_url: String,
     pub sha256: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub permissions: Vec<String>,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
     pub size: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cmds: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub regex_cmds: Vec<String>,
     #[serde(default)]
     pub detail_description: Option<String>,
     /// 插件自定义图标 URL（支持 https:// 或 data:image/）
-    #[serde(default, alias = "icon")]
+    #[serde(default)]
     pub icon_url: Option<String>,
     /// 插件累计下载量（可由官方源定期汇总 Release 下载数写入）
-    #[serde(default, alias = "downloadCount")]
+    #[serde(default)]
     pub downloads: Option<u64>,
     /// 插件功能预览图 URL 列表
-    #[serde(default, alias = "previews")]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub screenshots: Vec<String>,
     /// 结构化核心功能亮点列表
-    #[serde(default, alias = "featuresSummary")]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub highlights: Vec<String>,
     /// 可选项目主页或源码仓库地址
-    #[serde(default, alias = "repo")]
+    #[serde(default)]
     pub homepage: Option<String>,
     /// 可选仓库签名（Ed25519 签名元数据，预留给官方商店签名校验）
     #[serde(default)]
@@ -158,9 +166,12 @@ pub async fn fetch_default_store_catalog(
 
     let result = match shared_http_client().get(DEFAULT_STORE_URL).send().await {
         Ok(resp) => match resp.error_for_status() {
-            Ok(ok_resp) => match ok_resp.json::<RemoteStoreDocument>().await {
-                Ok(doc) => Ok(doc),
-                Err(err) => Err(format!("清单 JSON 解析失败: {err}")),
+            Ok(ok_resp) => match ok_resp.text().await {
+                Ok(body) => match serde_json::from_str::<RemoteStoreDocument>(&body) {
+                    Ok(doc) => Ok(doc),
+                    Err(err) => Err(format!("清单 JSON 解析失败: {err}")),
+                },
+                Err(err) => Err(format!("读取响应内容失败: {err}")),
             },
             Err(err) => Err(format!("HTTP 状态异常: {err}")),
         },

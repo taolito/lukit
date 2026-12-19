@@ -48,10 +48,17 @@ static PINNED_TRACKER_RUNNING: AtomicBool = AtomicBool::new(false);
 static PINNED_PLUGIN_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static MAIN_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 
+/// 本次唤起主窗口时，原前台窗口是否为 Windows 开始菜单/搜索/控制中心等系统浮层
+static LAUNCHED_OVER_SHELL_FLYOUT: AtomicBool = AtomicBool::new(false);
+
 /// 主窗口在尚未拿到首次前台焦点时的激活重试窗口（毫秒）；一旦拿过前台焦点或发生外部点击即刻退出宽限
 pub const SHOW_BLUR_GRACE_MS: u64 = 450;
+/// 在 Windows 开始菜单/任务栏浮层打开时唤起主窗的前台稳定保护期（毫秒）
+pub const SHELL_FLYOUT_SETTLE_MS: u64 = 550;
 /// 尚未拿到首次前台焦点时允许的最大置前激活重试次数
 const MAX_ACTIVATE_RETRIES: u8 = 3;
+/// 开始菜单等系统浮层异步收起期间允许的最大置前抢回重试次数
+const MAX_SHELL_ACTIVATE_RETRIES: u8 = 5;
 /// 失焦后二次确认延迟（毫秒）：过滤主窗 HWND 与 WebView2/iframe 子窗口之间的瞬时焦点交接，同时保证外部点击毫秒级响应
 const BLUR_CONFIRM_DELAY_MS: u64 = 60;
 /// 主窗口可见期前台不变式轮询间隔（毫秒）：隐藏时零线程零开销，可见时兜底任何丢失的 WM_ACTIVATE(WA_INACTIVE)
@@ -77,11 +84,24 @@ pub fn decide_unfocused_action(
     elapsed_since_show_ms: u64,
     retry_count: u8,
     external_mouse_down: bool,
+    launched_over_shell_flyout: bool,
 ) -> UnfocusedAction {
     if !hide_on_blur || pinned {
         return UnfocusedAction::KeepOpen;
     }
-    if had_foreground || external_mouse_down {
+    if external_mouse_down {
+        return UnfocusedAction::Hide;
+    }
+    // 在 Windows 开始菜单/搜索/控制中心等系统浮层打开时按热键唤起 Lukit：
+    // 系统浮层失焦后异步收起会把前台焦点短暂抢回任务栏或桌面，
+    // 即使 Lukit 此前已短暂拿到过前台焦点，在稳定期内只要用户没有点击外部就应立即抢回焦点而非闪退
+    if launched_over_shell_flyout
+        && elapsed_since_show_ms < SHELL_FLYOUT_SETTLE_MS
+        && retry_count < MAX_SHELL_ACTIVATE_RETRIES
+    {
+        return UnfocusedAction::RetryActivate;
+    }
+    if had_foreground {
         return UnfocusedAction::Hide;
     }
     if retry_count < MAX_ACTIVATE_RETRIES && elapsed_since_show_ms < SHOW_BLUR_GRACE_MS {
@@ -90,6 +110,10 @@ pub fn decide_unfocused_action(
     // 若始终未拿到首次前台（例如此前粘贴目标是管理员权限窗口受 UIPI 限制）且用户未点击外部，
     // 绝不静默自杀隐藏窗口导致“快捷键无法打开”，而是保持置顶可见直至用户点击内部或点击外部
     UnfocusedAction::KeepOpen
+}
+
+pub fn is_launched_over_shell_flyout() -> bool {
+    LAUNCHED_OVER_SHELL_FLYOUT.load(Ordering::Acquire)
 }
 
 pub fn mark_window_shown() {
@@ -266,19 +290,23 @@ pub fn schedule_main_blur_hide(app: &AppHandle) {
             #[cfg(not(target_os = "windows"))]
             let external_click = is_any_mouse_button_down();
 
-            // 仅当已拿到过前台焦点后失焦、或用户确实点击了主窗外部时立即隐藏；未拿到首次前台时交由看门狗补激活
-            if matches!(
-                decide_unfocused_action(
-                    true,
-                    false,
-                    main_had_foreground(),
-                    elapsed_since_shown_ms(),
-                    0,
-                    external_click,
-                ),
-                UnfocusedAction::Hide
+            // 仅当确认焦点离开主窗或用户点击外部时隐藏；开始菜单等系统浮层异步收起抢走焦点时立即抢回前台
+            match decide_unfocused_action(
+                true,
+                false,
+                main_had_foreground(),
+                elapsed_since_shown_ms(),
+                0,
+                external_click,
+                is_launched_over_shell_flyout(),
             ) {
-                hide_window_and_schedule_trim(&app_for_main, &main_win);
+                UnfocusedAction::Hide => {
+                    hide_window_and_schedule_trim(&app_for_main, &main_win);
+                }
+                UnfocusedAction::RetryActivate => {
+                    force_activate_window(&main_win);
+                }
+                UnfocusedAction::KeepOpen => {}
             }
         });
     });
@@ -333,6 +361,7 @@ pub fn spawn_main_foreground_watchdog(app: &AppHandle, window: &WebviewWindow, e
                 elapsed_since_shown_ms(),
                 retry_count,
                 external_click,
+                is_launched_over_shell_flyout(),
             );
 
             match action {
@@ -605,6 +634,7 @@ pub fn capture_external_foreground_window() {
         GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
     };
 
+    LAUNCHED_OVER_SHELL_FLYOUT.store(false, Ordering::Release);
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_null() || IsWindowVisible(fg) == 0 {
@@ -616,19 +646,25 @@ pub fn capture_external_foreground_window() {
         if fg_pid == 0 || fg_pid == self_pid {
             return;
         }
-        // 排除任务栏与桌面外壳窗口，避免点击任务栏后覆盖真正需要粘贴的目标编辑器句柄
-        let mut class_buf = [0u16; 64];
+        // 识别开始菜单/搜索/控制中心/任务栏等 Windows 系统外壳浮层，既不覆盖粘贴目标，也标记前台防闪退保护
+        let mut class_buf = [0u16; 128];
         let len = GetClassNameW(fg, class_buf.as_mut_ptr(), class_buf.len() as i32);
         if len > 0 {
             let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
             if matches!(
                 class_name.as_str(),
-                "Shell_TrayWnd"
+                "Windows.UI.Core.CoreWindow"
+                    | "Xaml_WindowedPopupClass"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "Windows.UI.Input.InputSite.WindowClass"
+                    | "Shell_TrayWnd"
                     | "Shell_SecondaryTrayWnd"
-                    | "Progman"
-                    | "WorkerW"
                     | "NotifyIconOverflowWindow"
             ) {
+                LAUNCHED_OVER_SHELL_FLYOUT.store(true, Ordering::Release);
+                return;
+            }
+            if matches!(class_name.as_str(), "Progman" | "WorkerW") {
                 return;
             }
         }
@@ -2168,6 +2204,7 @@ pub fn reapply_main_window_region(window: &WebviewWindow) {
 
 /// 统一隐藏主窗口并通知前端释放瞬时缓存、调度后台 WebView2 低内存休眠
 pub fn hide_window_and_schedule_trim(app: &AppHandle, window: &WebviewWindow) {
+    LAUNCHED_OVER_SHELL_FLYOUT.store(false, Ordering::Release);
     set_main_window_pinned(false);
     mark_window_hidden();
     let _ = window.emit(EVENT_WINDOW_HIDDEN, ());
@@ -2387,40 +2424,40 @@ mod tests {
         // 决策状态机覆盖全部边界场景：
         // 1. 刚打开已拿到前台焦点，50ms 时用户点击外部 -> 立即隐藏（不吞事件）
         assert_eq!(
-            decide_unfocused_action(true, false, true, 50, 0, false),
+            decide_unfocused_action(true, false, true, 50, 0, false, false),
             UnfocusedAction::Hide
         );
         // 2. 刚打开尚未拿到前台焦点、未达重试上限、未点外部、在宽限内 -> 允许补发置前激活
         assert_eq!(
-            decide_unfocused_action(true, false, false, 80, 0, false),
+            decide_unfocused_action(true, false, false, 80, 0, false, false),
             UnfocusedAction::RetryActivate
         );
         // 3. 刚打开但用户正在外部点击鼠标 -> 不抢回焦点，直接隐藏
         assert_eq!(
-            decide_unfocused_action(true, false, false, 80, 0, true),
+            decide_unfocused_action(true, false, false, 80, 0, true, false),
             UnfocusedAction::Hide
         );
         // 4. 达到重试上限或超过宽限且用户未点击外部（例如管理员窗口 UIPI 限制）-> 保持置顶可见而非静默自杀隐藏
         assert_eq!(
-            decide_unfocused_action(true, false, false, 120, 3, false),
+            decide_unfocused_action(true, false, false, 120, 3, false, false),
             UnfocusedAction::KeepOpen
         );
         assert_eq!(
-            decide_unfocused_action(true, false, false, 500, 1, false),
+            decide_unfocused_action(true, false, false, 500, 1, false, false),
             UnfocusedAction::KeepOpen
         );
         // 5. 即使处于 UIPI 保持可见状态，只要用户点击外部立即隐藏
         assert_eq!(
-            decide_unfocused_action(true, false, false, 500, 3, true),
+            decide_unfocused_action(true, false, false, 500, 3, true, false),
             UnfocusedAction::Hide
         );
         // 6. 窗口固定或关闭失焦隐藏 -> 保持打开
         assert_eq!(
-            decide_unfocused_action(true, true, true, 50, 0, false),
+            decide_unfocused_action(true, true, true, 50, 0, false, false),
             UnfocusedAction::KeepOpen
         );
         assert_eq!(
-            decide_unfocused_action(false, false, true, 50, 0, false),
+            decide_unfocused_action(false, false, true, 50, 0, false, false),
             UnfocusedAction::KeepOpen
         );
     }
