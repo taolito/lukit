@@ -1895,29 +1895,90 @@ pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f6
     }
 }
 
-/// 彻底剥离 Windows 无边框窗口残余的 WS_CAPTION / WS_SYSMENU / 边框样式位并转为纯 WS_POPUP，
-/// 防止配合 SetWindowRgn 或切换前台焦点（WM_NCACTIVATE）时系统 DefWindowProc 闪现经典白色控制栏
+#[cfg(target_os = "windows")]
+const BORDERLESS_SUBCLASS_ID: usize = 0x4C55_4B49; // "LUKI"
+
+#[cfg(target_os = "windows")]
+const WIN32_CHROME_STYLE_MASK: u32 = {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+        WS_THICKFRAME,
+    };
+    WS_CAPTION
+        | WS_THICKFRAME
+        | WS_MINIMIZEBOX
+        | WS_MAXIMIZEBOX
+        | WS_SYSMENU
+        | WS_BORDER
+        | WS_DLGFRAME
+};
+
+/// Win32 子类化拦截器：
+/// tao 在每次 show/hide/set_always_on_top 时会通过 WindowFlags::apply_diff 重新写入 WS_CAPTION | WS_SYSMENU，
+/// 配合 SetWindowRgn 后会导致拖动、输入或切换焦点时 DefWindowProc 闪现经典白色标题栏。
+/// 本子类化在内核消息层永久拦截三处入口：
+/// 1) WM_STYLECHANGING：实时剔除 tao 重新注入的标题栏/系统菜单样式位；
+/// 2) WM_NCPAINT：直接返回 0，禁止任何非客户区 GDI 绘制；
+/// 3) WM_NCACTIVATE：以 lParam = -1 转发给 tao 与 DefWindowProc，保留焦点事件同时彻底禁绘标题栏。
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn borderless_chrome_guard_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    umsg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    uidsubclass: usize,
+    _dwrefdata: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_STYLECHANGING,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
+    };
+
+    match umsg {
+        WM_STYLECHANGING => {
+            if wparam as i32 == GWL_STYLE && lparam != 0 {
+                let st = &mut *(lparam as *mut STYLESTRUCT);
+                st.styleNew = (st.styleNew & !WIN32_CHROME_STYLE_MASK)
+                    | WS_POPUP
+                    | WS_CLIPCHILDREN
+                    | WS_CLIPSIBLINGS;
+            }
+            DefSubclassProc(hwnd, umsg, wparam, lparam)
+        }
+        WM_NCPAINT => 0,
+        WM_NCACTIVATE => DefSubclassProc(hwnd, umsg, wparam, -1),
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(borderless_chrome_guard_proc), uidsubclass);
+            DefSubclassProc(hwnd, umsg, wparam, lparam)
+        }
+        _ => DefSubclassProc(hwnd, umsg, wparam, lparam),
+    }
+}
+
+/// 彻底剥离 Windows 无边框窗口残余的 WS_CAPTION / WS_SYSMENU / 边框样式位并安装持久化子类化保护，
+/// 杜绝 tao 重写 GWL_STYLE 或拖动/输入/失焦时系统 DefWindowProc 闪现经典白色控制栏
 #[cfg(target_os = "windows")]
 pub fn strip_windows_nonclient_chrome(window: &WebviewWindow) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_BORDER, WS_CAPTION,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-        WS_SYSMENU, WS_THICKFRAME,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_POPUP,
     };
 
     if let Ok(raw_hwnd) = window.hwnd() {
         let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
         unsafe {
+            let _ = SetWindowSubclass(
+                hwnd,
+                Some(borderless_chrome_guard_proc),
+                BORDERLESS_SUBCLASS_ID,
+                0,
+            );
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            let chrome_mask = WS_CAPTION
-                | WS_THICKFRAME
-                | WS_MINIMIZEBOX
-                | WS_MAXIMIZEBOX
-                | WS_SYSMENU
-                | WS_BORDER
-                | WS_DLGFRAME;
-            let next_style = (style & !chrome_mask) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+            let next_style =
+                (style & !WIN32_CHROME_STYLE_MASK) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
             if next_style != style {
                 SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
                 let _ = SetWindowPos(
