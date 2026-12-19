@@ -42,12 +42,23 @@ fn is_current_generation(expected: u64) -> bool {
 #[cfg(target_os = "windows")]
 pub fn configure_webview_low_memory(window: &WebviewWindow) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        ICoreWebView2Controller2, ICoreWebView2_19, COREWEBVIEW2_COLOR,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     };
     use windows_core::Interface;
 
     let _ = window.with_webview(|wv| unsafe {
-        if let Ok(core) = wv.controller().CoreWebView2() {
+        let controller = wv.controller();
+        // 显式将 WebView2 默认底色设为完全透明，彻底消除窗口缩放/重绘时的 1 帧白底闪烁
+        if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
+            let _ = ctrl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                A: 0,
+                R: 0,
+                G: 0,
+                B: 0,
+            });
+        }
+        if let Ok(core) = controller.CoreWebView2() {
             if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
                 let _ = wv19
                     .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);

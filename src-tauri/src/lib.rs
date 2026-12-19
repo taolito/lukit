@@ -393,6 +393,7 @@ pub fn run() {
 
                 let silent_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
                 if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
+                    let _ = main_win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
                     memory::configure_webview_low_memory(&main_win);
                     memory::schedule_startup_convergence(app.handle());
                     if silent_autostart {
