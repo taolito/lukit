@@ -448,6 +448,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   );
   const [confirmDisableId, setConfirmDisableId] = useState<string | null>(null);
   const [importingLocal, setImportingLocal] = useState(false);
+  const [carouselIndex, setCarouselIndex] = useState<number>(0);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [failedScreenshots, setFailedScreenshots] = useState<Record<string, boolean>>({});
 
@@ -704,8 +705,14 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   }, [selectedPlugin, failedScreenshots]);
 
   useEffect(() => {
+    setCarouselIndex(0);
     setLightboxIndex(null);
   }, [selectedPluginId]);
+
+  const activeCarouselIndex =
+    validScreenshots.length > 0
+      ? Math.min(carouselIndex, validScreenshots.length - 1)
+      : 0;
 
   useEffect(() => {
     if (lightboxIndex === null || validScreenshots.length === 0) return;
@@ -1219,32 +1226,80 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                     <span>功能预览</span>
                   </div>
                   <span className="store-preview-count">
-                    {validScreenshots.length} 张 · 点击放大
+                    {activeCarouselIndex + 1} / {validScreenshots.length} · 点击放大
                   </span>
                 </div>
-                <div className="store-screenshot-strip">
-                  {validScreenshots.map((url, idx) => (
+                <div className="store-carousel">
+                  {validScreenshots.length > 1 && (
                     <button
-                      key={`${url}-${idx}`}
                       type="button"
-                      className="store-screenshot-thumb"
-                      onClick={() => setLightboxIndex(idx)}
-                      title={`点击查看大图 (${idx + 1}/${validScreenshots.length})`}
+                      className="store-carousel-nav prev"
+                      aria-label="上一张预览图"
+                      onClick={() =>
+                        setCarouselIndex(
+                          (activeCarouselIndex - 1 + validScreenshots.length) %
+                            validScreenshots.length
+                        )
+                      }
                     >
-                      <img
-                        src={url}
-                        alt={`${selectedPlugin.name} 预览图 ${idx + 1}`}
-                        loading="lazy"
-                        onError={() =>
-                          setFailedScreenshots((prev) => ({ ...prev, [url]: true }))
-                        }
-                      />
-                      <span className="store-screenshot-zoom">
-                        <ZoomIn size={13} />
-                      </span>
+                      <ChevronLeft size={16} />
                     </button>
-                  ))}
+                  )}
+                  <button
+                    type="button"
+                    className="store-carousel-stage"
+                    onClick={() => setLightboxIndex(activeCarouselIndex)}
+                    title={`点击查看大图 (${activeCarouselIndex + 1}/${validScreenshots.length})`}
+                  >
+                    <img
+                      key={validScreenshots[activeCarouselIndex]}
+                      src={validScreenshots[activeCarouselIndex]}
+                      alt={`${selectedPlugin.name} 预览图 ${activeCarouselIndex + 1}`}
+                      loading="lazy"
+                      onError={() => {
+                        const failedUrl = validScreenshots[activeCarouselIndex];
+                        if (failedUrl) {
+                          setFailedScreenshots((prev) => ({
+                            ...prev,
+                            [failedUrl]: true,
+                          }));
+                        }
+                      }}
+                    />
+                    <span className="store-screenshot-zoom">
+                      <ZoomIn size={13} />
+                    </span>
+                  </button>
+                  {validScreenshots.length > 1 && (
+                    <button
+                      type="button"
+                      className="store-carousel-nav next"
+                      aria-label="下一张预览图"
+                      onClick={() =>
+                        setCarouselIndex(
+                          (activeCarouselIndex + 1) % validScreenshots.length
+                        )
+                      }
+                    >
+                      <ChevronRight size={16} />
+                    </button>
+                  )}
                 </div>
+                {validScreenshots.length > 1 && (
+                  <div className="store-carousel-dots" role="tablist" aria-label="预览图切换">
+                    {validScreenshots.map((url, idx) => (
+                      <button
+                        key={`${url}-${idx}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={idx === activeCarouselIndex}
+                        aria-label={`切换到第 ${idx + 1} 张预览图`}
+                        className={`store-carousel-dot${idx === activeCarouselIndex ? " active" : ""}`}
+                        onClick={() => setCarouselIndex(idx)}
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

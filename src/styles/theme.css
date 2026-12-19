@@ -1564,10 +1564,9 @@ body,
 }
 
 .store-detail-columns {
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   gap: 10px;
-  align-items: start;
 }
 
 .store-detail-card {
@@ -3520,46 +3519,102 @@ body,
   color: var(--text-tertiary);
 }
 
-.store-screenshot-strip {
+.store-carousel {
+  position: relative;
   display: flex;
-  gap: 10px;
-  overflow-x: auto;
-  padding-bottom: 4px;
-  scrollbar-width: thin;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
 }
 
-.store-screenshot-thumb {
+.store-carousel-stage {
   position: relative;
-  flex: 0 0 auto;
-  width: 192px;
-  height: 116px;
+  width: 100%;
+  height: 230px;
   padding: 0;
-  border-radius: 8px;
+  border-radius: 9px;
   overflow: hidden;
   border: 1px solid var(--stroke-soft);
-  background: var(--control-bg);
+  background: var(--layer-sub, var(--control-bg));
   cursor: pointer;
-  transition: transform 0.14s ease, border-color 0.14s ease;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.14s ease;
 }
 
-.store-screenshot-thumb:hover {
-  transform: translateY(-1px);
+.store-carousel-stage:hover {
   border-color: var(--accent);
 }
 
-.store-screenshot-thumb img {
+.store-carousel-stage img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
+}
+
+.store-carousel-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke-soft);
+  background: rgba(20, 22, 26, 0.62);
+  backdrop-filter: blur(8px);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.14s ease;
+}
+
+.store-carousel-nav:hover {
+  background: rgba(20, 22, 26, 0.85);
+}
+
+.store-carousel-nav.prev {
+  left: 10px;
+}
+
+.store-carousel-nav.next {
+  right: 10px;
+}
+
+.store-carousel-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.store-carousel-dot {
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: var(--stroke-strong, rgba(128, 128, 128, 0.4));
+  cursor: pointer;
+  transition: width 0.16s ease, background 0.16s ease;
+}
+
+.store-carousel-dot.active {
+  width: 18px;
+  background: var(--accent);
 }
 
 .store-screenshot-zoom {
   position: absolute;
-  right: 6px;
-  bottom: 6px;
-  width: 24px;
-  height: 24px;
+  right: 10px;
+  bottom: 10px;
+  width: 26px;
+  height: 26px;
   border-radius: 6px;
   background: rgba(0, 0, 0, 0.56);
   color: #fff;
@@ -3570,7 +3625,7 @@ body,
   transition: opacity 0.14s ease;
 }
 
-.store-screenshot-thumb:hover .store-screenshot-zoom {
+.store-carousel-stage:hover .store-screenshot-zoom {
   opacity: 1;
 }
 
