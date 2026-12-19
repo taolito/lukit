@@ -721,6 +721,11 @@ pub async fn plugin_invoke(
 }
 
 #[tauri::command]
+pub fn unpin_main_window() {
+    crate::window::set_main_window_pinned(false);
+}
+
+#[tauri::command]
 pub fn hide_window(app: AppHandle, from_blur: Option<bool>) -> LukitResult<()> {
     if from_blur.unwrap_or(false) {
         if window::is_main_window_pinned() || window::is_within_show_grace_period() {

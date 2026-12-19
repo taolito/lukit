@@ -132,6 +132,7 @@ export function App() {
   const modeRef = useRef<ActiveMode>(mode);
   const configRef = useRef<LukitConfig>(config);
   const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
+  const exitPluginModeRef = useRef<() => void>(() => {});
   const noticeTimerRef = useRef<number | null>(null);
   const [bootstrapped, setBootstrapped] = useState(false);
   const lastHeightRef = useRef<number>(187);
@@ -425,6 +426,7 @@ export function App() {
     let unlistenIndex: (() => void) | undefined;
     let unlistenOpenView: (() => void) | undefined;
     let unlistenOpenPlugin: (() => void) | undefined;
+    let unlistenExitPlugin: (() => void) | undefined;
     let unlistenAutoSync: (() => void) | undefined;
 
     listen<number>("lukit://window-shown", (event) => {
@@ -550,6 +552,14 @@ export function App() {
       unlistenIndex = fn;
     });
 
+    listen("lukit://exit-plugin", () => {
+      if (modeRef.current !== "search") {
+        exitPluginModeRef.current();
+      }
+    }).then((fn) => {
+      unlistenExitPlugin = fn;
+    });
+
     let unlistenLaunchErr: (() => void) | undefined;
     listen<string>("lukit://launch-error", (event) => {
       if (event.payload) {
@@ -590,6 +600,7 @@ export function App() {
       unlistenIndex?.();
       unlistenOpenView?.();
       unlistenOpenPlugin?.();
+      unlistenExitPlugin?.();
       unlistenLaunchErr?.();
       unlistenAutoSync?.();
       unlistenSyncNotice?.();
@@ -598,6 +609,7 @@ export function App() {
   }, [loadRecent, runSearch, syncWindowHeight, checkNewClipboard, flashStatus]);
 
   const exitPluginMode = useCallback(() => {
+    invoke("unpin_main_window").catch(() => {});
     const returnTo = pluginReturnModeRef.current;
     pluginReturnModeRef.current = "search";
     setMode(returnTo);
@@ -619,6 +631,7 @@ export function App() {
     }
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [loadRecent, runSearch]);
+  exitPluginModeRef.current = exitPluginMode;
 
   const handleSplitClipboardAttachment = useCallback(() => {
     const attached = clipboardAttachmentRef.current;
