@@ -2590,6 +2590,12 @@ body,
   flex-shrink: 0;
 }
 
+.win-plugin-shortcut-actions .win-confirm-inline button {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
 .win-btn-warn {
   display: inline-flex;
   align-items: center;
@@ -2691,7 +2697,11 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
+}
+
+.win-plugin-shortcuts-head > button {
+  flex-shrink: 0;
 }
 
 .win-plugin-shortcuts-title-wrap {
@@ -2699,6 +2709,12 @@ body,
   align-items: flex-start;
   gap: 10px;
   min-width: 0;
+  flex: 1;
+}
+
+.win-plugin-shortcuts-title-wrap > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .win-plugin-shortcuts-title {

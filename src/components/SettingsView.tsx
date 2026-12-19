@@ -308,6 +308,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [confirmPullSync, setConfirmPullSync] = useState(false);
   const [confirmPushSync, setConfirmPushSync] = useState(false);
   const [confirmClearKey, setConfirmClearKey] = useState(false);
+  const [confirmUnbindTargetKey, setConfirmUnbindTargetKey] = useState<string | null>(null);
 
   const [encStatus, setEncStatus] = useState<SyncEncryptionStatus | null>(null);
   const [masterKeyInput, setMasterKeyInput] = useState("");
@@ -332,6 +333,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setS3AccessKey(config.webdav?.s3AccessKey ?? "");
     setS3SecretKey(config.webdav?.s3SecretKey ?? "");
   }, [config.webdav]);
+
+  useEffect(() => {
+    setRecordingPluginTarget(null);
+    setRecordingHotkey(false);
+    setConfirmUnbindTargetKey(null);
+  }, [section]);
 
   useEffect(() => {
     invoke<SyncEncryptionStatus>("get_sync_encryption_status")
@@ -997,6 +1004,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleUnbindPluginShortcut = async (item: ParsedPluginShortcutTarget, label: string) => {
+    setRecordingPluginTarget(null);
+    setRecordingHotkey(false);
+    setConfirmUnbindTargetKey(null);
     try {
       const updated = await invoke<LukitConfig>("set_plugin_shortcut", {
         pluginId: item.pluginId,
@@ -1260,7 +1270,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             <div className="win-plugin-shortcuts-card">
-              <div className="win-plugin-shortcuts-header">
+              <div className="win-plugin-shortcuts-head">
                 <div className="win-plugin-shortcuts-title-wrap">
                   <FolderOpen size={15} />
                   <div>
@@ -1319,7 +1329,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <div className="win-plugin-shortcuts-card">
-              <div className="win-plugin-shortcuts-header">
+              <div className="win-plugin-shortcuts-head">
                 <div className="win-plugin-shortcuts-title-wrap">
                   <Sparkles size={15} />
                   <div>
@@ -2042,48 +2052,75 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           )}
                         </div>
                         <div className="win-plugin-shortcut-actions">
-                          <button
-                            type="button"
-                            className={`win-kbd-trigger ${isRec ? "is-recording" : ""}`}
-                            title="点击重新录制该插件快捷键"
-                            onClick={() => {
-                              setRecordingHotkey(false);
-                              setPluginHotkeyFeedback(null);
-                              setRecordingPluginTarget((prev) =>
-                                prev &&
-                                prev.pluginId === item.pluginId &&
-                                prev.featureCode === item.featureCode &&
-                                prev.openMode === item.openMode
-                                  ? null
-                                  : {
-                                      pluginId: item.pluginId,
-                                      featureCode: item.featureCode,
-                                      openMode: item.openMode,
-                                      label: displayLabel,
-                                    }
-                              );
-                            }}
-                          >
-                            {isRec ? (
-                              <kbd className="win-kbd is-accent">等待按键...</kbd>
-                            ) : (
-                              keys.map((k) => (
-                                <kbd key={k} className="win-kbd">
-                                  {k}
-                                </kbd>
-                              ))
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            className="win-btn-secondary win-btn-icon-sm"
-                            title="解绑此快捷键"
-                            onClick={() =>
-                              handleUnbindPluginShortcut(item, displayLabel)
-                            }
-                          >
-                            <X size={12} />
-                          </button>
+                          {confirmUnbindTargetKey === item.targetKey ? (
+                            <div className="win-confirm-inline">
+                              <button
+                                type="button"
+                                className="win-btn-warn"
+                                onClick={() =>
+                                  handleUnbindPluginShortcut(item, displayLabel)
+                                }
+                              >
+                                确认删除
+                              </button>
+                              <button
+                                type="button"
+                                className="win-btn-secondary"
+                                onClick={() => setConfirmUnbindTargetKey(null)}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className={`win-kbd-trigger ${isRec ? "is-recording" : ""}`}
+                                title="点击重新录制该插件快捷键"
+                                onClick={() => {
+                                  setRecordingHotkey(false);
+                                  setConfirmUnbindTargetKey(null);
+                                  setPluginHotkeyFeedback(null);
+                                  setRecordingPluginTarget((prev) =>
+                                    prev &&
+                                    prev.pluginId === item.pluginId &&
+                                    prev.featureCode === item.featureCode &&
+                                    prev.openMode === item.openMode
+                                      ? null
+                                      : {
+                                          pluginId: item.pluginId,
+                                          featureCode: item.featureCode,
+                                          openMode: item.openMode,
+                                          label: displayLabel,
+                                        }
+                                  );
+                                }}
+                              >
+                                {isRec ? (
+                                  <kbd className="win-kbd is-accent">等待按键...</kbd>
+                                ) : (
+                                  keys.map((k) => (
+                                    <kbd key={k} className="win-kbd">
+                                      {k}
+                                    </kbd>
+                                  ))
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                className="win-btn-secondary win-btn-icon-sm"
+                                title="删除此快捷键"
+                                onClick={() => {
+                                  setRecordingPluginTarget(null);
+                                  setRecordingHotkey(false);
+                                  setPluginHotkeyFeedback(null);
+                                  setConfirmUnbindTargetKey(item.targetKey);
+                                }}
+                              >
+                                <X size={12} />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     );
