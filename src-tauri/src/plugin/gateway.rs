@@ -249,6 +249,22 @@ fn hide_windows_on_main_thread_sync(app: &AppHandle, plugin_id: Option<&str>) {
     }
 }
 
+/// 同步切回主 UI 线程归还系统前景焦点给上一个外部输入框（用于钉住窗口下的保窗粘贴）
+fn restore_external_foreground_on_main_thread_sync(app: &AppHandle) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    if app
+        .run_on_main_thread(move || {
+            let ok = window::restore_external_foreground_window();
+            let _ = tx.send(ok);
+        })
+        .is_ok()
+    {
+        rx.recv_timeout(Duration::from_millis(300)).unwrap_or(false)
+    } else {
+        window::restore_external_foreground_window()
+    }
+}
+
 /// 跨平台模拟系统粘贴按键（Ctrl+V / Cmd+V）
 fn simulate_paste() -> LukitResult<()> {
     #[cfg(target_os = "windows")]
@@ -1243,6 +1259,11 @@ pub async fn dispatch_plugin_action_async(
                     })
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             }
+            let paste_while_open = payload
+                .get("pasteWhileOpen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut pasted = false;
             if !keep_open {
                 hide_windows_on_main_thread_sync(app, Some(plugin_id));
                 let delay_ms = payload
@@ -1252,8 +1273,20 @@ pub async fn dispatch_plugin_action_async(
                     .clamp(40, 500);
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 simulate_paste()?;
+                pasted = true;
+            } else if paste_while_open {
+                if restore_external_foreground_on_main_thread_sync(app) {
+                    let delay_ms = payload
+                        .get("delayMs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(90)
+                        .clamp(40, 500);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    simulate_paste()?;
+                    pasted = true;
+                }
             }
-            Ok(json!({ "ok": true, "keepOpen": keep_open }))
+            Ok(json!({ "ok": true, "keepOpen": keep_open, "pasted": pasted }))
         }
         "clipboardHistory.list" => {
             verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
@@ -1379,12 +1412,34 @@ pub async fn dispatch_plugin_action_async(
                     .set_text(text)
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             }
+            let paste_while_open = payload
+                .get("pasteWhileOpen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut pasted = false;
             if !keep_open {
                 hide_windows_on_main_thread_sync(app, Some(plugin_id));
-                std::thread::sleep(Duration::from_millis(120));
+                let delay_ms = payload
+                    .get("delayMs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(120)
+                    .clamp(40, 500);
+                std::thread::sleep(Duration::from_millis(delay_ms));
                 simulate_paste()?;
+                pasted = true;
+            } else if paste_while_open {
+                if restore_external_foreground_on_main_thread_sync(app) {
+                    let delay_ms = payload
+                        .get("delayMs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(90)
+                        .clamp(40, 500);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    simulate_paste()?;
+                    pasted = true;
+                }
             }
-            Ok(json!({ "ok": true, "keepOpen": keep_open }))
+            Ok(json!({ "ok": true, "keepOpen": keep_open, "pasted": pasted }))
         }
         "screen.capture" => {
             verify_plugin_permission(paths, plugin_id, "screen.capture")?;

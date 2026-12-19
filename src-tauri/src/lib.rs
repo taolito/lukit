@@ -245,6 +245,7 @@ pub fn run() {
                     window::mark_main_had_foreground();
                 }
                 WindowEvent::Focused(false) => {
+                    window::capture_external_foreground_window();
                     let hide_on_blur = win
                         .app_handle()
                         .state::<AppState>()
