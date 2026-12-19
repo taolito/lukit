@@ -37,6 +37,21 @@ pub struct StorePluginEntry {
     pub regex_cmds: Vec<String>,
     #[serde(default)]
     pub detail_description: Option<String>,
+    /// 插件自定义图标 URL（支持 https:// 或 data:image/）
+    #[serde(default, alias = "icon")]
+    pub icon_url: Option<String>,
+    /// 插件累计下载量（可由官方源定期汇总 Release 下载数写入）
+    #[serde(default, alias = "downloadCount")]
+    pub downloads: Option<u64>,
+    /// 插件功能预览图 URL 列表
+    #[serde(default, alias = "previews")]
+    pub screenshots: Vec<String>,
+    /// 结构化核心功能亮点列表
+    #[serde(default, alias = "featuresSummary")]
+    pub highlights: Vec<String>,
+    /// 可选项目主页或源码仓库地址
+    #[serde(default, alias = "repo")]
+    pub homepage: Option<String>,
     /// 可选仓库签名（Ed25519 签名元数据，预留给官方商店签名校验）
     #[serde(default)]
     pub signature: Option<String>,
