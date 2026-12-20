@@ -18,7 +18,7 @@ export type ClipboardAttachment =
       dataUrl: string;
       filePath?: string | null;
     }
-  | { kind: "files"; files: ClipboardFileEntry[] };
+  | { kind: "files"; files: ClipboardFileEntry[]; previewDataUrl?: string | null };
 
 export interface SearchItem {
   id: string;

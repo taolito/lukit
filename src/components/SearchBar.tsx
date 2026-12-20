@@ -3,6 +3,38 @@ import { Ellipsis, File, Folder, X } from "lucide-react";
 import { FluentIcon, type FluentIconKind } from "./FluentIcons";
 import type { ClipboardAttachment } from "../types/search";
 
+type ExtBadgeGroup = "pdf" | "doc" | "sheet" | "archive" | "media" | "code" | "default";
+
+function resolveFileExtBadge(rawExt?: string | null): {
+  label: string;
+  group: ExtBadgeGroup;
+} | null {
+  const clean = (rawExt ?? "").trim().replace(/^\.+/, "").toLowerCase();
+  if (!clean) return null;
+  let group: ExtBadgeGroup = "default";
+  if (clean === "pdf") {
+    group = "pdf";
+  } else if (["doc", "docx", "rtf", "md", "txt", "odt"].includes(clean)) {
+    group = "doc";
+  } else if (["xls", "xlsx", "csv", "ods", "numbers"].includes(clean)) {
+    group = "sheet";
+  } else if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "dmg", "iso"].includes(clean)) {
+    group = "archive";
+  } else if (["mp4", "mov", "mkv", "avi", "webm", "mp3", "wav", "flac", "aac", "m4a"].includes(clean)) {
+    group = "media";
+  } else if (
+    [
+      "js", "ts", "jsx", "tsx", "json", "rs", "py", "go", "java", "c", "cpp", "h",
+      "cs", "html", "css", "scss", "xml", "yaml", "yml", "toml", "sh", "bat", "ps1", "sql",
+    ].includes(clean)
+  ) {
+    group = "code";
+  }
+  const upper = clean.toUpperCase();
+  const label = upper.length > 4 ? upper.slice(0, 4) : upper;
+  return { label, group };
+}
+
 export interface DockedPluginInfo {
   id: string;
   name: string;
@@ -50,10 +82,15 @@ export const SearchBar: React.FC<SearchBarProps> = ({
 }) => {
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const [dockedIconBroken, setDockedIconBroken] = useState(false);
+  const [fileThumbBroken, setFileThumbBroken] = useState(false);
 
   useEffect(() => {
     setDockedIconBroken(false);
   }, [dockedPlugin?.iconUrl]);
+
+  useEffect(() => {
+    setFileThumbBroken(false);
+  }, [clipboardAttachment]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -107,12 +144,15 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     const files = clipboardAttachment.files;
     const first = files[0];
     const isSingleDir = files.length === 1 && Boolean(first?.isDir);
+    const extBadge = !isSingleDir ? resolveFileExtBadge(first?.ext) : null;
     const label = first ? first.name : "文件";
     const meta = files.length > 1 ? `等 ${files.length} 项` : "";
     const tooltip = files.map((f) => f.path).join("\n");
     return {
       kind: "files" as const,
       isSingleDir,
+      extBadge,
+      previewDataUrl: clipboardAttachment.previewDataUrl ?? null,
       text: label,
       meta,
       tooltip: tooltip || "剪贴板文件；按 Backspace 或点击右侧 × 删除",
@@ -218,13 +258,31 @@ export const SearchBar: React.FC<SearchBarProps> = ({
             </div>
           ) : (
             <div className="clipboard-attachment-body is-static">
-              <span className="clipboard-attachment-icon" aria-hidden="true">
-                {clipboardPreview.isSingleDir ? (
+              {clipboardPreview.previewDataUrl && !fileThumbBroken ? (
+                <img
+                  className="clipboard-attachment-thumb"
+                  src={clipboardPreview.previewDataUrl}
+                  alt={clipboardPreview.text}
+                  onError={() => setFileThumbBroken(true)}
+                />
+              ) : clipboardPreview.isSingleDir ? (
+                <span className="clipboard-attachment-icon" aria-hidden="true">
                   <Folder size={15} />
-                ) : (
+                </span>
+              ) : clipboardPreview.extBadge ? (
+                <span
+                  className={`clipboard-attachment-ext-badge is-${clipboardPreview.extBadge.group}${
+                    clipboardPreview.extBadge.label.length >= 4 ? " is-compact" : ""
+                  }`}
+                  aria-hidden="true"
+                >
+                  {clipboardPreview.extBadge.label}
+                </span>
+              ) : (
+                <span className="clipboard-attachment-icon" aria-hidden="true">
                   <File size={15} />
-                )}
-              </span>
+                </span>
+              )}
               <span className="clipboard-attachment-text">
                 {clipboardPreview.text}
               </span>
