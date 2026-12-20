@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Ellipsis, File, Folder, X } from "lucide-react";
 import { FluentIcon, type FluentIconKind } from "./FluentIcons";
 import type { ClipboardAttachment } from "../types/search";
@@ -7,6 +7,7 @@ export interface DockedPluginInfo {
   id: string;
   name: string;
   iconKind: FluentIconKind;
+  iconUrl?: string | null;
   placeholder: string;
 }
 
@@ -48,6 +49,11 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   onOpenStore,
 }) => {
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const [dockedIconBroken, setDockedIconBroken] = useState(false);
+
+  useEffect(() => {
+    setDockedIconBroken(false);
+  }, [dockedPlugin?.iconUrl]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -159,7 +165,17 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           onClick={onExitPlugin}
           title={`退出 ${dockedPlugin.name} (Esc / Backspace)`}
         >
-          <FluentIcon kind={dockedPlugin.iconKind} size={22} />
+          {dockedPlugin.iconUrl && !dockedIconBroken ? (
+            <img
+              src={dockedPlugin.iconUrl}
+              alt=""
+              className="docked-plugin-icon-img"
+              draggable={false}
+              onError={() => setDockedIconBroken(true)}
+            />
+          ) : (
+            <FluentIcon kind={dockedPlugin.iconKind} size={22} />
+          )}
           <span className="docked-plugin-name">{dockedPlugin.name}</span>
           <span className="docked-plugin-close" aria-hidden="true">
             <X size={13} />

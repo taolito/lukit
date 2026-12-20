@@ -3785,3 +3785,12 @@ body,
 .store-lightbox-nav.is-next {
   right: 10px;
 }
+
+.docked-plugin-icon-img {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  object-fit: contain;
+  flex-shrink: 0;
+  display: block;
+}

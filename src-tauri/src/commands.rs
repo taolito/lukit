@@ -48,6 +48,7 @@ pub struct PluginSession {
     pub name: String,
     pub version: String,
     pub entry_url: String,
+    pub icon_url: Option<String>,
     pub permissions: Vec<String>,
 }
 
@@ -166,6 +167,7 @@ fn resolve_plugin_session(
         "index.html"
     };
     let entry_url = build_plugin_entry_url(&manifest.id, entry_file);
+    let icon_url = crate::plugin::manifest::resolve_plugin_icon_url(paths, &manifest);
 
     Ok(PluginSession {
         plugin_id: manifest.id,
@@ -173,6 +175,7 @@ fn resolve_plugin_session(
         name: manifest.name,
         version: manifest.version,
         entry_url,
+        icon_url,
         permissions: manifest.permissions,
     })
 }
@@ -1081,12 +1084,14 @@ pub fn open_plugin_settings_page(
             "未找到插件设置页面文件：{settings_entry}"
         )));
     }
+    let icon_url = crate::plugin::manifest::resolve_plugin_icon_url(&state.paths, &manifest);
     Ok(PluginSession {
         plugin_id: manifest.id.clone(),
         feature_code: "__settings__".to_string(),
         name: format!("{} · 设置", manifest.name),
         version: manifest.version.clone(),
         entry_url: build_plugin_entry_url(&manifest.id, settings_entry),
+        icon_url,
         permissions: manifest.permissions.clone(),
     })
 }

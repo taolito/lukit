@@ -48,6 +48,7 @@ export interface PluginSession {
   name: string;
   version: string;
   entryUrl: string;
+  iconUrl?: string | null;
   permissions: string[];
   route?: string | null;
   routeParams?: unknown;
