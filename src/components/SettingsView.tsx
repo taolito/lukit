@@ -2060,13 +2060,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           <span className="win-plugin-shortcut-name">
                             {displayLabel}
                           </span>
-                          {(item.openMode === "window" ||
-                            (!item.openMode &&
-                              Boolean(feat?.windowMode || plugin?.windowMode))) && (
-                            <span className="win-kbd-pill">
-                              {formatOpenModeBadge("window")}
-                            </span>
-                          )}
+                          {(() => {
+                            const isWin =
+                              item.openMode === "window" ||
+                              (!item.openMode &&
+                                (item.featureCode
+                                  ? Boolean(feat?.windowMode)
+                                  : plugin?.windowMode?.mode === "fullscreen-overlay"));
+                            return (
+                              <span className="win-kbd-pill">
+                                {formatOpenModeBadge(isWin ? "window" : "main")}
+                              </span>
+                            );
+                          })()}
                           {!plugin && (
                             <span className="win-kbd-pill">未安装</span>
                           )}
@@ -2153,71 +2159,113 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="win-plugin-shortcuts-empty">
                     当前暂无已安装的插件，请先在「插件商店」安装或启用插件后再绑定快捷键
                   </div>
-                ) : (
-                <div className="win-plugin-shortcut-add">
-                  <select
-                    className="win-select"
-                    value={newShortcutPluginId}
-                    onChange={(e) => {
-                      setNewShortcutPluginId(e.target.value);
-                      setNewShortcutFeature("");
-                    }}
-                  >
-                    {installedPlugins.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                        {p.enabled ? "" : "（已禁用）"}
-                      </option>
-                    ))}
-                  </select>
+                ) : (() => {
+                  const standaloneFeatures =
+                    selectedAddPlugin?.windowMode?.mode === "fullscreen-overlay"
+                      ? []
+                      : (selectedAddPlugin?.features ?? []).filter((f) =>
+                          Boolean(f.windowMode)
+                        );
+                  const activeFeature = standaloneFeatures.some(
+                    (f) => f.code === newShortcutFeature
+                  )
+                    ? newShortcutFeature
+                    : "";
+                  const pluginOptions = installedPlugins.map((p) => ({
+                    value: p.id,
+                    label: p.name,
+                    badge: p.enabled ? undefined : "已禁用",
+                    subtitle: p.id,
+                  }));
+                  const pageOptions = [
+                    {
+                      value: "",
+                      label: "主界面",
+                      badge: "主页面",
+                    },
+                    ...standaloneFeatures.map((f) => ({
+                      value: f.code,
+                      label: f.explain || f.code,
+                      badge: "独立窗口",
+                      subtitle: f.code,
+                    })),
+                  ];
 
-                  {selectedAddPlugin &&
-                    selectedAddPlugin.features &&
-                    selectedAddPlugin.features.length > 0 && (
-                      <select
-                        className="win-select"
-                        value={newShortcutFeature}
-                        onChange={(e) => setNewShortcutFeature(e.target.value)}
+                  return (
+                    <div className="win-plugin-shortcut-add">
+                      <div style={{ flex: "1 1 180px", minWidth: 165, maxWidth: 230 }}>
+                        <SearchableComboBox
+                          options={pluginOptions}
+                          value={newShortcutPluginId}
+                          onChange={(val) => {
+                            setNewShortcutPluginId(val);
+                            setNewShortcutFeature("");
+                          }}
+                          placeholder="选择插件..."
+                          searchPlaceholder="搜索已安装插件..."
+                          emptyText="未找到匹配插件"
+                        />
+                      </div>
+
+                      {standaloneFeatures.length > 0 ? (
+                        <div style={{ flex: "1 1 170px", minWidth: 155, maxWidth: 220 }}>
+                          <SearchableComboBox
+                            options={pageOptions}
+                            value={activeFeature}
+                            onChange={(val) => setNewShortcutFeature(val)}
+                            placeholder="选择目标页面..."
+                            searchPlaceholder="筛选页面..."
+                            emptyText="无可选页面"
+                          />
+                        </div>
+                      ) : (
+                        selectedAddPlugin && (
+                          <span className="win-kbd-pill">
+                            {selectedAddPlugin.windowMode?.mode ===
+                            "fullscreen-overlay"
+                              ? "全屏覆盖层"
+                              : "主界面"}
+                          </span>
+                        )
+                      )}
+
+                      <button
+                        type="button"
+                        className="win-btn-primary"
+                        disabled={!selectedAddPlugin || !selectedAddPlugin.enabled}
+                        onClick={() => {
+                          if (!selectedAddPlugin) return;
+                          const fc = activeFeature || null;
+                          const feat = fc
+                            ? standaloneFeatures.find((f) => f.code === fc)
+                            : null;
+                          const openMode: "main" | "window" = fc
+                            ? "window"
+                            : selectedAddPlugin.windowMode?.mode ===
+                              "fullscreen-overlay"
+                            ? "window"
+                            : "main";
+                          const label = fc
+                            ? `${selectedAddPlugin.name} · ${feat?.explain || fc}（独立窗口）`
+                            : `${selectedAddPlugin.name}（${openMode === "window" ? "独立窗口" : "主界面"}）`;
+                          setRecordingHotkey(false);
+                          setPluginHotkeyFeedback("请按下要绑定的组合键（按 Esc 取消）");
+                          setRecordingPluginTarget({
+                            pluginId: selectedAddPlugin.id,
+                            featureCode: fc,
+                            openMode,
+                            label,
+                          });
+                        }}
                       >
-                        <option value="">默认入口</option>
-                        {selectedAddPlugin.features.map((f) => (
-                          <option key={f.code} value={f.code}>
-                            {f.explain || f.code}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-
-                  <button
-                    type="button"
-                    className="win-btn-primary"
-                    disabled={!selectedAddPlugin || !selectedAddPlugin.enabled}
-                    onClick={() => {
-                      if (!selectedAddPlugin) return;
-                      const fc = newShortcutFeature || null;
-                      const feat = fc
-                        ? selectedAddPlugin.features?.find((f) => f.code === fc)
-                        : null;
-                      const label = fc
-                        ? `${selectedAddPlugin.name} · ${feat?.explain || fc}`
-                        : selectedAddPlugin.name;
-                      setRecordingHotkey(false);
-                      setPluginHotkeyFeedback("请按下要绑定的组合键（按 Esc 取消）");
-                      setRecordingPluginTarget({
-                        pluginId: selectedAddPlugin.id,
-                        featureCode: fc,
-                        openMode: null,
-                        label,
-                      });
-                    }}
-                  >
-                    <Keyboard size={13} />
-                    <span>
-                      {recordingPluginTarget ? "等待按键..." : "录制并绑定"}
-                    </span>
-                  </button>
-                </div>
-                )
+                        <Keyboard size={13} />
+                        <span>
+                          {recordingPluginTarget ? "等待按键..." : "录制并绑定"}
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })()
               )}
 
               {pluginHotkeyFeedback && (
