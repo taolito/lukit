@@ -363,27 +363,14 @@ pub fn build_installed_summary(
         })
         .collect();
 
-    let resolve_asset_url = |raw: &str| -> Option<String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("https://")
-            || lower.starts_with("http://")
-            || lower.starts_with("data:image/")
-            || lower.starts_with("plugin://")
-        {
-            Some(trimmed.to_string())
-        } else {
-            Some(crate::plugin::protocol::build_plugin_entry_url(&m.id, trimmed))
-        }
-    };
-    let icon_url = m.icon.as_deref().and_then(&resolve_asset_url);
+    let icon_url = m
+        .icon
+        .as_deref()
+        .and_then(|raw| resolve_plugin_asset_url(&m.id, raw));
     let screenshots = m
         .screenshots
         .iter()
-        .filter_map(|s| resolve_asset_url(s))
+        .filter_map(|s| resolve_plugin_asset_url(&m.id, s))
         .collect();
 
     InstalledPluginSummary {
@@ -502,6 +489,54 @@ pub fn list_installed_summaries(
         .collect()
 }
 
+/// 将插件清单中的资源地址（https/http/data:image/plugin:// 或相对路径）规范化为可加载 URL
+pub fn resolve_plugin_asset_url(plugin_id: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("data:image/")
+        || lower.starts_with("plugin://")
+    {
+        Some(trimmed.to_string())
+    } else {
+        Some(crate::plugin::protocol::build_plugin_entry_url(plugin_id, trimmed))
+    }
+}
+
+/// 解析已安装插件的图标 URL：优先使用 manifest.icon / iconUrl，若未声明则探测插件目录常见图标文件
+pub fn resolve_plugin_icon_url(paths: &LukitPaths, manifest: &PluginManifest) -> Option<String> {
+    if let Some(url) = manifest
+        .icon
+        .as_deref()
+        .and_then(|raw| resolve_plugin_asset_url(&manifest.id, raw))
+    {
+        return Some(url);
+    }
+    let dir = paths.plugin_dir(&manifest.id);
+    for candidate in [
+        "icon.svg",
+        "icon.png",
+        "logo.svg",
+        "logo.png",
+        "assets/icon.svg",
+        "assets/icon.png",
+        "assets/logo.svg",
+        "assets/logo.png",
+    ] {
+        if dir.join(candidate).is_file() {
+            return Some(crate::plugin::protocol::build_plugin_entry_url(
+                &manifest.id,
+                candidate,
+            ));
+        }
+    }
+    None
+}
+
 /// 将已启用插件的 manifest 声明转换为 SearchEngine 索引项
 pub fn build_indexed_plugins(
     paths: &LukitPaths,
@@ -515,6 +550,14 @@ pub fn build_indexed_plugins(
             continue;
         }
 
+        let resolved_icon = resolve_plugin_icon_url(paths, &manifest).unwrap_or_else(|| {
+            if manifest.id == "calculator" {
+                "calculator".to_string()
+            } else {
+                "braces".to_string()
+            }
+        });
+
         if manifest.features.is_empty() {
             let item = SearchItem {
                 id: format!("plugin:{}:default", manifest.id),
@@ -525,7 +568,7 @@ pub fn build_indexed_plugins(
                     manifest.description.clone()
                 },
                 category: ItemCategory::Plugin,
-                icon: "braces".to_string(),
+                icon: resolved_icon,
                 aliases: vec![manifest.id.clone()],
                 regex_patterns: Vec::new(),
                 file_rules: Vec::new(),
@@ -553,11 +596,7 @@ pub fn build_indexed_plugins(
                 },
                 subtitle: format!("{} · v{}", manifest.name, manifest.version),
                 category: ItemCategory::Plugin,
-                icon: if manifest.id == "calculator" {
-                    "calculator".to_string()
-                } else {
-                    "braces".to_string()
-                },
+                icon: resolved_icon.clone(),
                 aliases,
                 regex_patterns: feature.regex_cmds.clone(),
                 file_rules: feature.file_cmds.clone(),

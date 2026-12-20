@@ -181,6 +181,7 @@ export function App() {
           activePlugin.pluginId === "calculator" ? "calculator" : "plugin",
           "plugin"
         ),
+        iconUrl: activePlugin.iconUrl ?? null,
         placeholder:
           activePlugin.pluginId === "json-formatter"
             ? "输入或粘贴 JSON 文本，实时同步至编辑器..."

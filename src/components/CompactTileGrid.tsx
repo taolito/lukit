@@ -55,6 +55,17 @@ export function trimIconCache(keepKeys?: Iterable<string>): void {
   }
 }
 
+function isDirectPluginIconUrl(value?: string | null): boolean {
+  if (!value) return false;
+  const trimmed = value.trim().toLowerCase();
+  return (
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("data:image/") ||
+    trimmed.startsWith("plugin://")
+  );
+}
+
 function resolveIconTarget(item: SearchItem): string | null {
   return item.category === "app"
     ? item.icon && item.icon !== "app"
@@ -68,13 +79,19 @@ const TileIcon: React.FC<{ item: SearchItem; iconVersion: number }> = ({
   iconVersion,
 }) => {
   const iconTarget = resolveIconTarget(item);
+  const directPluginIcon =
+    item.category === "plugin" && isDirectPluginIconUrl(item.icon)
+      ? item.icon.trim()
+      : null;
   const [broken, setBroken] = useState(false);
 
   useEffect(() => {
     setBroken(false);
-  }, [iconTarget, iconVersion]);
+  }, [iconTarget, directPluginIcon, iconVersion]);
 
-  const iconUri = !broken && iconTarget ? iconCache.get(iconTarget) ?? null : null;
+  const iconUri = !broken
+    ? directPluginIcon ?? (iconTarget ? iconCache.get(iconTarget) ?? null : null)
+    : null;
 
   if (iconUri) {
     return (
