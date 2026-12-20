@@ -124,6 +124,18 @@ fn inject_iframe_escape_forwarder(bytes: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// 插件自定义协议统一 CSP 策略：
+/// - 放行 data:/blob: 图片、字体与媒体，确保剪贴板缩略图、截图预览、Canvas 导出与本地图片文件可正常渲染；
+/// - 保持 script-src / default-src 仅限本地插件协议源，维持沙箱隔离。
+const PLUGIN_CONTENT_SECURITY_POLICY: &str = concat!(
+    "default-src 'self' plugin: http://plugin.localhost https://plugin.localhost; ",
+    "img-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost; ",
+    "media-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost; ",
+    "font-src 'self' data: plugin: http://plugin.localhost https://plugin.localhost; ",
+    "style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost; ",
+    "script-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost;"
+);
+
 fn build_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response<Vec<u8>> {
     let body = if mime == "text/html; charset=utf-8" {
         inject_iframe_escape_forwarder(bytes)
@@ -135,10 +147,7 @@ fn build_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response<Vec<u8>>
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'self' plugin: http://plugin.localhost https://plugin.localhost; style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost; script-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost;",
-        )
+        .header(header::CONTENT_SECURITY_POLICY, PLUGIN_CONTENT_SECURITY_POLICY)
         .body(body)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
