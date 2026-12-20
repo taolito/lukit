@@ -1015,6 +1015,7 @@ pub fn bind_plugin_shortcut_internal(
     }
     let target_key =
         crate::plugin::manifest::format_shortcut_target_with_mode(plugin_id, clean_feature, open_mode);
+    let legacy_key = crate::plugin::manifest::format_shortcut_target(plugin_id, clean_feature);
 
     #[cfg(desktop)]
     {
@@ -1029,12 +1030,19 @@ pub fn bind_plugin_shortcut_internal(
         let prev_cfg = {
             let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
             if let Some((_, ref canonical)) = normalized {
-                check_shortcut_conflict(&cfg, Some(&target_key), canonical)?;
+                let mut check_cfg = cfg.clone();
+                if legacy_key != target_key {
+                    check_cfg.plugin_shortcuts.remove(&legacy_key);
+                }
+                check_shortcut_conflict(&check_cfg, Some(&target_key), canonical)?;
             }
             cfg.clone()
         };
 
         let mut next_cfg = prev_cfg.clone();
+        if legacy_key != target_key {
+            next_cfg.plugin_shortcuts.remove(&legacy_key);
+        }
         if let Some((sc, canonical)) = normalized {
             next_cfg
                 .plugin_shortcuts

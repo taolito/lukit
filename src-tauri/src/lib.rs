@@ -320,10 +320,23 @@ pub fn run() {
                                                 .and_then(|f| f.window_mode.as_ref())
                                                 .or(manifest.window_mode.as_ref());
 
+                                            let is_fullscreen_overlay = manifest
+                                                .window_mode
+                                                .as_ref()
+                                                .map(|w| w.mode.eq_ignore_ascii_case("fullscreen-overlay"))
+                                                .unwrap_or(false);
                                             let should_open_window = match open_mode_opt {
                                                 Some("main") => false,
                                                 Some("window") => true,
-                                                _ => effective_spec.is_some(),
+                                                _ => {
+                                                    if feature_code_opt.is_none() {
+                                                        // 插件级「默认入口热键」默认进入主界面（仅全屏覆盖层类插件仍走独立窗口）
+                                                        is_fullscreen_overlay
+                                                    } else {
+                                                        // 功能级快捷键：支持独立窗口的功能直接弹出独立窗口
+                                                        effective_spec.is_some()
+                                                    }
+                                                }
                                             };
 
                                             if should_open_window {

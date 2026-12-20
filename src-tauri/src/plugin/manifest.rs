@@ -341,12 +341,20 @@ pub fn build_installed_summary(
         .first()
         .map(|f| f.code.clone())
         .unwrap_or_else(|| "default".to_string());
-    let bound_shortcut = plugin_shortcuts.get(&m.id).cloned();
+    let main_key = format_shortcut_target_with_mode(&m.id, None, Some("main"));
+    let win_key = format_shortcut_target_with_mode(&m.id, None, Some("window"));
+    let bound_shortcut = plugin_shortcuts
+        .get(&main_key)
+        .or_else(|| plugin_shortcuts.get(&m.id))
+        .or_else(|| plugin_shortcuts.get(&win_key))
+        .cloned();
     let features: Vec<InstalledPluginFeatureSummary> = m
         .features
         .iter()
         .map(|f| {
             let key = format_shortcut_target(&m.id, Some(&f.code));
+            let key_win = format_shortcut_target_with_mode(&m.id, Some(&f.code), Some("window"));
+            let key_main = format_shortcut_target_with_mode(&m.id, Some(&f.code), Some("main"));
             InstalledPluginFeatureSummary {
                 code: f.code.clone(),
                 explain: if f.explain.is_empty() {
@@ -358,7 +366,11 @@ pub fn build_installed_summary(
                 regex_cmds: f.regex_cmds.clone(),
                 window_mode: f.window_mode.clone().or_else(|| m.window_mode.clone()),
                 suggested_shortcut: f.suggested_shortcut.clone(),
-                bound_shortcut: plugin_shortcuts.get(&key).cloned(),
+                bound_shortcut: plugin_shortcuts
+                    .get(&key_win)
+                    .or_else(|| plugin_shortcuts.get(&key))
+                    .or_else(|| plugin_shortcuts.get(&key_main))
+                    .cloned(),
             }
         })
         .collect();

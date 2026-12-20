@@ -530,6 +530,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const [recordingShortcutTarget, setRecordingShortcutTarget] = useState<{
     pluginId: string;
     featureCode?: string | null;
+    openMode?: "main" | "window" | null;
     label: string;
   } | null>(null);
   const [savingShortcut, setSavingShortcut] = useState(false);
@@ -1041,15 +1042,18 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       pluginId: string,
       displayLabel: string,
       hotkey: string | null,
-      featureCode?: string | null
+      featureCode?: string | null,
+      openMode?: "main" | "window" | null
     ) => {
       if (savingShortcut) return;
       setSavingShortcut(true);
       try {
         const cleanFeature = featureCode?.trim() || null;
+        const cleanMode = openMode ?? null;
         const updatedCfg = await invoke<LukitConfig>("set_plugin_shortcut", {
           pluginId,
           featureCode: cleanFeature,
+          openMode: cleanMode,
           hotkey,
         });
         onConfigUpdated?.(updatedCfg);
@@ -1057,9 +1061,10 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           "list_installed_plugins"
         );
         setInstalled(refreshed);
-        const storageKey = cleanFeature
+        const baseKey = cleanFeature
           ? `${pluginId}:${cleanFeature}`
           : pluginId;
+        const storageKey = cleanMode ? `${baseKey}@${cleanMode}` : baseKey;
         setNotice(
           hotkey
             ? `已为「${displayLabel}」绑定全局快捷键 ${updatedCfg.pluginShortcuts?.[storageKey] || hotkey}`
@@ -1095,7 +1100,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         recordingShortcutTarget.pluginId,
         recordingShortcutTarget.label,
         combo,
-        recordingShortcutTarget.featureCode
+        recordingShortcutTarget.featureCode,
+        recordingShortcutTarget.openMode ?? null
       );
     };
 
@@ -1776,9 +1782,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                       )}
                     </div>
                     <div className="store-perm-desc">
-                      {selectedPlugin.windowMode
-                        ? "按下热键后将直接弹出/收起该插件的独立窗口，无需先呼出主搜索框。"
-                        : "按下热键后将直接唤起 Lukit 并进入该插件视图。"}
+                      {selectedPlugin.windowMode?.mode === "fullscreen-overlay"
+                        ? "按下热键后将直接呼出全屏覆盖层窗口。"
+                        : "按下热键后将直接唤起 Lukit 主界面并进入该插件视图。"}
                     </div>
                   </div>
                   <div
@@ -1805,7 +1811,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                             : {
                                 pluginId: selectedPlugin.id,
                                 featureCode: null,
-                                label: selectedPlugin.name,
+                                openMode:
+                                  selectedPlugin.windowMode?.mode ===
+                                  "fullscreen-overlay"
+                                    ? "window"
+                                    : "main",
+                                label: `${selectedPlugin.name}（主界面）`,
                               }
                         )
                       }
@@ -1827,9 +1838,13 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                           onClick={() =>
                             handleBindPluginShortcut(
                               selectedPlugin.id,
-                              selectedPlugin.name,
+                              `${selectedPlugin.name}（主界面）`,
                               selectedPlugin.suggestedShortcut,
-                              null
+                              null,
+                              selectedPlugin.windowMode?.mode ===
+                                "fullscreen-overlay"
+                                ? "window"
+                                : "main"
                             )
                           }
                         >
@@ -1844,9 +1859,13 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                         onClick={() =>
                           handleBindPluginShortcut(
                             selectedPlugin.id,
-                            selectedPlugin.name,
+                            `${selectedPlugin.name}（主界面）`,
                             null,
-                            null
+                            null,
+                            selectedPlugin.windowMode?.mode ===
+                              "fullscreen-overlay"
+                              ? "window"
+                              : "main"
                           )
                         }
                       >
@@ -1875,7 +1894,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                         color: "var(--text-secondary)",
                       }}
                     >
-                      按功能单独绑定全局快捷键（直达具体功能）
+                      按功能单独绑定全局快捷键（支持独立窗口的功能将直接弹出独立窗口）
                     </div>
                     {selectedPlugin.features.map((feat) => {
                       const isRec =
@@ -1966,6 +1985,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                                     : {
                                         pluginId: selectedPlugin.id,
                                         featureCode: feat.code,
+                                        openMode: feat.windowMode
+                                          ? "window"
+                                          : "main",
                                         label: featLabel,
                                       }
                                 )
@@ -1990,7 +2012,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                                       selectedPlugin.id,
                                       featLabel,
                                       feat.suggestedShortcut ?? null,
-                                      feat.code
+                                      feat.code,
+                                      feat.windowMode ? "window" : "main"
                                     )
                                   }
                                 >
@@ -2007,7 +2030,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                                     selectedPlugin.id,
                                     featLabel,
                                     null,
-                                    feat.code
+                                    feat.code,
+                                    feat.windowMode ? "window" : "main"
                                   )
                                 }
                               >
