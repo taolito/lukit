@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -49,52 +49,48 @@ pub fn scan_apps() -> Vec<ScannedApp> {
     roots.push(PathBuf::from(r"C:\Users\Public\Desktop"));
 
     let mut seen_ids = HashSet::new();
-    let mut seen_names = HashSet::new();
-    let mut apps = Vec::new();
+    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut apps: Vec<ScannedApp> = Vec::new();
 
     let mut push_unique = |app: ScannedApp| {
         let norm_name = app.name.trim().to_lowercase();
         if norm_name.is_empty() {
             return;
         }
-        if seen_ids.contains(&app.id) || seen_names.contains(&norm_name) {
+        if let Some(&idx) = name_to_idx.get(&norm_name) {
+            // 同名应用已存在：合入补充搜索别名（如 cleanmgr / Disk Cleanup 等），并在缺失时补全图标路径
+            let existing = &mut apps[idx];
+            for alias in app.aliases {
+                let trimmed = alias.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case(&existing.name)
+                    && !existing
+                        .aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(trimmed))
+                {
+                    existing.aliases.push(trimmed.to_string());
+                }
+            }
+            if existing.icon_path.is_none() && app.icon_path.is_some() {
+                existing.icon_path = app.icon_path;
+            }
+            return;
+        }
+        if seen_ids.contains(&app.id) {
             return;
         }
         seen_ids.insert(app.id.clone());
-        seen_names.insert(norm_name);
+        name_to_idx.insert(norm_name, apps.len());
         apps.push(app);
     };
 
-    // 并行执行 UWP PowerShell 查询与本地 .lnk 目录遍历，将总耗时从“两者相加”降为“两者取大”
-    let (uwp_apps, lnk_apps) = std::thread::scope(|s| {
-        let uwp_handle = s.spawn(scan_uwp_store_apps);
-
-        let mut local_lnks = Vec::new();
-        for root in &roots {
-            if !root.exists() {
-                continue;
-            }
-            for entry in WalkDir::new(root).max_depth(5).into_iter().flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let is_lnk = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("lnk"))
-                    .unwrap_or(false);
-                if !is_lnk {
-                    continue;
-                }
-                if let Some(app) = build_app_from_shortcut(path) {
-                    local_lnks.push(app);
-                }
-            }
-        }
-
-        let uwp_res = uwp_handle.join().unwrap_or_default();
-        (uwp_res, local_lnks)
+    // 并行执行 shell:AppsFolder 枚举与本地 .lnk 快捷方式扫描（含 Windows 本地化名称解析）
+    let ((uwp_apps, apps_folder_win32), lnk_apps) = std::thread::scope(|s| {
+        let apps_folder_handle = s.spawn(scan_apps_folder);
+        let local_lnks = scan_shortcut_roots(&roots);
+        let folder_res = apps_folder_handle.join().unwrap_or_default();
+        (folder_res, local_lnks)
     });
 
     // 1. 优先合入 Microsoft Store / UWP / MSIX 应用，保留原生 Win11 图标与本地化名称
@@ -102,12 +98,17 @@ pub fn scan_apps() -> Vec<ScannedApp> {
         push_unique(store_app);
     }
 
-    // 2. 合入开始菜单与桌面 .lnk 快捷方式
+    // 2. 合入开始菜单与桌面 .lnk 快捷方式（已解析 desktop.ini / MUI 本地化中文名，保留英文原名作别名）
     for lnk_app in lnk_apps {
         push_unique(lnk_app);
     }
 
-    // 3. 补充 Windows 常用系统应用与控制面板工具（已由 UWP 索引到的同名应用自动去重）
+    // 3. 合入 shell:AppsFolder 中无 .lnk 覆盖的 Win32 / 系统管理工具（如磁盘清理、Windows 工具等）
+    for win32_app in apps_folder_win32 {
+        push_unique(win32_app);
+    }
+
+    // 4. 补充 Windows 常用系统应用与控制面板工具（同名自动去重并合入命令别名）
     for sys_app in builtin_windows_system_apps() {
         push_unique(sys_app);
     }
@@ -116,9 +117,9 @@ pub fn scan_apps() -> Vec<ScannedApp> {
 }
 
 /// 通过 Windows 原生 Shell COM API（FOLDERID_AppsFolder + IEnumShellItems + IShellItem2）
-/// 直接枚举 Microsoft Store / UWP / MSIX 应用并解析其 AppxManifest.xml 图标路径，
+/// 直接枚举 Microsoft Store / UWP / MSIX 应用及 Win32 系统管理工具（含本地化名称），
 /// 彻底替代 powershell.exe 子进程，消除启动期 60-90 MB 内存峰值。
-fn scan_uwp_store_apps() -> Vec<ScannedApp> {
+fn scan_apps_folder() -> (Vec<ScannedApp>, Vec<ScannedApp>) {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Foundation::PROPERTYKEY;
@@ -141,6 +142,11 @@ fn scan_uwp_store_apps() -> Vec<ScannedApp> {
         const PKEY_APP_USER_MODEL_PACKAGE_INSTALL_PATH: PROPERTYKEY = PROPERTYKEY {
             fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
             pid: 15,
+        };
+        // System.Link.TargetParsingPath = {B9B4B3FC-2B51-4A42-B5D8-324146AFCF25}, 2
+        const PKEY_LINK_TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
+            fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+            pid: 2,
         };
 
         unsafe fn take_pwstr(pwstr: PWSTR) -> Option<String> {
@@ -170,17 +176,18 @@ fn scan_uwp_store_apps() -> Vec<ScannedApp> {
             SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
         } {
             Ok(folder) => folder,
-            Err(_) => return Vec::new(),
+            Err(_) => return (Vec::new(), Vec::new()),
         };
 
         let enum_items: IEnumShellItems = match unsafe {
             apps_folder.BindToHandler(None, &BHID_EnumItems)
         } {
             Ok(e) => e,
-            Err(_) => return Vec::new(),
+            Err(_) => return (Vec::new(), Vec::new()),
         };
 
-        let mut result = Vec::new();
+        let mut uwp_result = Vec::new();
+        let mut win32_result = Vec::new();
         loop {
             let mut batch: [Option<IShellItem>; 1] = [None];
             let mut fetched = 0u32;
@@ -204,9 +211,6 @@ fn scan_uwp_store_apps() -> Vec<ScannedApp> {
             let Some(app_id) = app_id else {
                 continue;
             };
-            if !app_id.contains('!') {
-                continue;
-            }
 
             let name = unsafe {
                 item.GetDisplayName(SIGDN_NORMALDISPLAY)
@@ -215,25 +219,136 @@ fn scan_uwp_store_apps() -> Vec<ScannedApp> {
             }
             .unwrap_or_default();
 
-            let install_location = unsafe {
-                item2
-                    .GetString(&PKEY_APP_USER_MODEL_PACKAGE_INSTALL_PATH)
-                    .ok()
-                    .and_then(|p| take_pwstr(p))
-            };
+            if app_id.contains('!') {
+                let install_location = unsafe {
+                    item2
+                        .GetString(&PKEY_APP_USER_MODEL_PACKAGE_INSTALL_PATH)
+                        .ok()
+                        .and_then(|p| take_pwstr(p))
+                };
 
-            if let Some(app) = build_uwp_scanned_app(&name, &app_id, install_location.as_deref()) {
-                result.push(app);
+                if let Some(app) =
+                    build_uwp_scanned_app(&name, &app_id, install_location.as_deref())
+                {
+                    uwp_result.push(app);
+                }
+            } else {
+                let target_path = unsafe {
+                    item2
+                        .GetString(&PKEY_LINK_TARGET_PARSING_PATH)
+                        .ok()
+                        .and_then(|p| take_pwstr(p))
+                };
+                if let Some(app) =
+                    build_apps_folder_win32_app(&name, &app_id, target_path.as_deref())
+                {
+                    win32_result.push(app);
+                }
             }
         }
 
-        result
+        (uwp_result, win32_result)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        Vec::new()
+        (Vec::new(), Vec::new())
     }
+}
+
+fn resolve_known_folder_aumid_path(app_id: &str) -> Option<String> {
+    let trimmed = app_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 3 && trimmed.as_bytes()[1] == b':' {
+        return Some(trimmed.to_string());
+    }
+    let Some(rest) = trimmed.strip_prefix('{') else {
+        return None;
+    };
+    let (guid_part, rel_part) = rest.split_once("}\\")?;
+    let guid_upper = guid_part.to_ascii_uppercase();
+    let win_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let base = match guid_upper.as_str() {
+        // FOLDERID_System (System32)
+        "1AC14E77-02E7-4E5D-B744-2EB1AE5198B7" => format!(r"{win_dir}\System32"),
+        // FOLDERID_SystemX86 (SysWOW64)
+        "D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27" => format!(r"{win_dir}\SysWOW64"),
+        // FOLDERID_Windows
+        "F38BF404-1D43-42F2-9305-67DE0B28FC23" => win_dir,
+        // FOLDERID_ProgramFilesX64 / FOLDERID_ProgramFiles
+        "6D809377-6AF0-444B-8957-A3773F02200E" | "905E63B6-C1BF-494E-B29C-65B732D3D21A" => {
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string())
+        }
+        // FOLDERID_ProgramFilesX86
+        "7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E" => std::env::var("ProgramFiles(x86)")
+            .unwrap_or_else(|_| r"C:\Program Files (x86)".to_string()),
+        _ => return None,
+    };
+    Some(format!(r"{base}\{rel_part}"))
+}
+
+fn build_apps_folder_win32_app(
+    raw_name: &str,
+    raw_app_id: &str,
+    target_path: Option<&str>,
+) -> Option<ScannedApp> {
+    let name = strip_lnk_suffix(raw_name.trim());
+    let app_id = raw_app_id.trim();
+    if name.is_empty() || app_id.is_empty() || app_id.contains('!') {
+        return None;
+    }
+
+    let lower_name = name.to_lowercase();
+    if lower_name.contains("uninstall")
+        || lower_name.contains("卸载")
+        || lower_name.contains("readme")
+        || lower_name.contains("help")
+    {
+        return None;
+    }
+
+    let lower_id = app_id.to_ascii_lowercase();
+    if lower_id.starts_with("http://")
+        || lower_id.starts_with("https://")
+        || lower_id.ends_with(".chm")
+        || lower_id.ends_with(".hlp")
+        || lower_id.ends_with(".txt")
+        || lower_id.ends_with(".pdf")
+        || lower_id.ends_with(".html")
+        || lower_id.ends_with(".htm")
+        || lower_id.ends_with(".url")
+    {
+        return None;
+    }
+
+    let resolved_path = target_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| resolve_known_folder_aumid_path(app_id));
+
+    let mut aliases = Vec::new();
+    if let Some(ref p) = resolved_path {
+        if let Some(stem) = Path::new(p).file_stem().and_then(|s| s.to_str()) {
+            let trimmed = stem.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&name) {
+                aliases.push(trimmed.to_string());
+            }
+        }
+    }
+
+    Some(ScannedApp {
+        id: format!("app:shell:{}", lower_id),
+        name,
+        exec: format!("shell:AppsFolder\\{app_id}"),
+        args: Vec::new(),
+        working_dir: None,
+        icon_path: resolved_path,
+        description: "Windows 系统应用".to_string(),
+        aliases,
+    })
 }
 
 fn build_uwp_scanned_app(
@@ -596,6 +711,51 @@ fn builtin_windows_system_apps() -> Vec<ScannedApp> {
             &["Disk Management", "diskmgmt"],
         ),
         mk(
+            "cleanmgr",
+            "磁盘清理",
+            "cleanmgr.exe",
+            &[],
+            &format!(r"{sys32}\cleanmgr.exe"),
+            "清理系统临时文件与释放磁盘空间",
+            &["Disk Cleanup", "cleanmgr", "清理磁盘"],
+        ),
+        mk(
+            "eventvwr",
+            "事件查看器",
+            "eventvwr.msc",
+            &[],
+            &format!(r"{sys32}\miguiresource.dll,0"),
+            "查看 Windows 系统与应用日志",
+            &["Event Viewer", "eventvwr"],
+        ),
+        mk(
+            "taskschd",
+            "任务计划程序",
+            "taskschd.msc",
+            &[],
+            &format!(r"{sys32}\miguiresource.dll,1"),
+            "管理 Windows 定时任务与触发器",
+            &["Task Scheduler", "taskschd"],
+        ),
+        mk(
+            "dfrgui",
+            "碎片整理和优化驱动器",
+            "dfrgui.exe",
+            &[],
+            &format!(r"{sys32}\dfrgui.exe"),
+            "优化磁盘驱动器与整理碎片",
+            &["Defragment and Optimize Drives", "dfrgui", "磁盘碎片整理"],
+        ),
+        mk(
+            "resmon",
+            "资源监视器",
+            "resmon.exe",
+            &[],
+            &format!(r"{sys32}\wdc.dll,0"),
+            "实时监控 CPU、内存、磁盘与网络资源",
+            &["Resource Monitor", "resmon"],
+        ),
+        mk(
             "mstsc",
             "远程桌面连接",
             "mstsc.exe",
@@ -664,38 +824,146 @@ fn builtin_windows_system_apps() -> Vec<ScannedApp> {
     list
 }
 
-fn build_app_from_shortcut(path: &Path) -> Option<ScannedApp> {
-    let name = path.file_stem()?.to_string_lossy().trim().to_string();
-    if name.is_empty() {
+fn strip_lnk_suffix(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".lnk") {
+        trimmed[..trimmed.len() - 4].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 通过 Windows Shell API (SHCreateItemFromParsingName + SIGDN_NORMALDISPLAY)
+/// 解析文件或目录的本地化显示名称（支持 desktop.ini [LocalizedFileNames] 与 MUI 资源）
+#[cfg(target_os = "windows")]
+fn resolve_shell_display_name(path: &Path) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
+    };
+    use windows_core::HSTRING;
+
+    let wide_path = HSTRING::from(path.as_os_str());
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(&wide_path, None) }.ok()?;
+    let pwstr = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()?;
+    if pwstr.is_null() {
+        return None;
+    }
+    let s = unsafe { pwstr.to_string().ok() };
+    unsafe { CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void)) };
+    s.map(|v| strip_lnk_suffix(&v)).filter(|v| !v.is_empty())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_shell_display_name(_path: &Path) -> Option<String> {
+    None
+}
+
+fn scan_shortcut_roots(roots: &[PathBuf]) -> Vec<ScannedApp> {
+    #[cfg(target_os = "windows")]
+    let _com_guard = {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let hr = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        };
+        ComGuard(hr.is_ok())
+    };
+
+    let mut parent_name_cache: HashMap<PathBuf, String> = HashMap::new();
+    let mut local_lnks = Vec::new();
+
+    for root in roots {
+        if !root.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(root).max_depth(5).into_iter().flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_lnk = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false);
+            if !is_lnk {
+                continue;
+            }
+            if let Some(app) = build_app_from_shortcut(path, &mut parent_name_cache) {
+                local_lnks.push(app);
+            }
+        }
+    }
+
+    local_lnks
+}
+
+fn build_app_from_shortcut(
+    path: &Path,
+    parent_name_cache: &mut HashMap<PathBuf, String>,
+) -> Option<ScannedApp> {
+    let raw_stem = path.file_stem()?.to_string_lossy().trim().to_string();
+    if raw_stem.is_empty() {
         return None;
     }
 
-    let lower = name.to_lowercase();
-    if lower.contains("uninstall")
-        || lower.contains("卸载")
-        || lower.contains("readme")
-        || lower.contains("help")
+    let localized_name = resolve_shell_display_name(path)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| raw_stem.clone());
+
+    let lower_raw = raw_stem.to_lowercase();
+    let lower_loc = localized_name.to_lowercase();
+    if lower_raw.contains("uninstall")
+        || lower_raw.contains("卸载")
+        || lower_raw.contains("readme")
+        || lower_raw.contains("help")
+        || lower_loc.contains("uninstall")
+        || lower_loc.contains("卸载")
+        || lower_loc.contains("readme")
+        || lower_loc.contains("help")
     {
         return None;
     }
 
     let parent_name = path
         .parent()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().to_string())
+        .map(|parent| {
+            if let Some(cached) = parent_name_cache.get(parent) {
+                return cached.clone();
+            }
+            let resolved = resolve_shell_display_name(parent)
+                .or_else(|| parent.file_name().map(|n| n.to_string_lossy().to_string()))
+                .unwrap_or_else(|| "Windows 应用".to_string());
+            parent_name_cache.insert(parent.to_path_buf(), resolved.clone());
+            resolved
+        })
         .unwrap_or_else(|| "Windows 应用".to_string());
 
     let mut aliases = Vec::new();
+    // 若本地化名称与磁盘英文文件名不同（如“磁盘清理” vs “Disk Cleanup”），保留英文原名作为搜索别名
+    if !raw_stem.eq_ignore_ascii_case(&localized_name) {
+        aliases.push(raw_stem);
+    }
     if !parent_name.eq_ignore_ascii_case("Programs")
         && !parent_name.eq_ignore_ascii_case("Desktop")
-        && !parent_name.eq_ignore_ascii_case(&name)
+        && !parent_name.eq_ignore_ascii_case(&localized_name)
     {
         aliases.push(parent_name.clone());
     }
 
     Some(ScannedApp {
-        id: format!("app:{lower}"),
-        name,
+        id: format!("app:{lower_loc}"),
+        name: localized_name,
         exec: path.to_string_lossy().to_string(),
         args: Vec::new(),
         working_dir: None,
@@ -726,6 +994,26 @@ mod tests {
         assert!(app.aliases.iter().any(|a| a == "Windows Terminal"));
         assert!(build_uwp_scanned_app("卸载终端", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", None).is_none());
         assert!(build_uwp_scanned_app("普通应用", "NoBangAppId", None).is_none());
+    }
+
+    #[test]
+    fn builds_win32_apps_folder_system_tool() {
+        let app = build_apps_folder_win32_app(
+            "磁盘清理",
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cleanmgr.exe",
+            None,
+        )
+        .expect("should build Disk Cleanup from AppsFolder");
+        assert_eq!(app.name, "磁盘清理");
+        assert!(app.aliases.iter().any(|a| a.eq_ignore_ascii_case("cleanmgr")));
+        assert!(app
+            .icon_path
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .ends_with(r"\system32\cleanmgr.exe"));
+        assert!(build_apps_folder_win32_app("官网", "https://example.com", None).is_none());
+        assert!(build_apps_folder_win32_app("卸载应用", r"C:\foo\unins000.exe", None).is_none());
     }
 
     #[test]
