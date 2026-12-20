@@ -1013,9 +1013,68 @@ pub fn bind_plugin_shortcut_internal(
     if let Some(fc) = clean_feature {
         validate_plugin_id(fc)?;
     }
-    let target_key =
-        crate::plugin::manifest::format_shortcut_target_with_mode(plugin_id, clean_feature, open_mode);
-    let legacy_key = crate::plugin::manifest::format_shortcut_target(plugin_id, clean_feature);
+    // 严格校验目标页面是否在 manifest.pages 中声明且允许绑定快捷键（解绑时不阻拦，允许清理历史键）
+    let mut resolved_page_id: Option<String> = clean_feature.map(str::to_string);
+    let mut is_default_page = clean_feature.is_none();
+    if let Ok(manifest) = crate::plugin::cache::get_enabled_manifest_cached(&state.paths, plugin_id) {
+        let pages = crate::plugin::manifest::resolve_declared_pages(&manifest);
+        let matched = match clean_feature {
+            Some(pid) => pages.iter().find(|p| p.id == pid),
+            None => pages.iter().find(|p| p.default).or_else(|| pages.first()),
+        };
+        if hotkey.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+            let page = matched.ok_or_else(|| {
+                LukitError::InvalidPluginAction(format!(
+                    "页面「{}」未在插件 manifest.json 的 pages 中声明或权限不足，无法绑定快捷键",
+                    clean_feature.unwrap_or("main")
+                ))
+            })?;
+            if !page.shortcut.as_ref().map(|s| s.allow).unwrap_or(true) {
+                return Err(LukitError::InvalidPluginAction(format!(
+                    "页面「{}」已禁用快捷键绑定",
+                    page.title
+                )));
+            }
+            resolved_page_id = Some(page.id.clone());
+            is_default_page = page.default;
+        } else if let Some(page) = matched {
+            resolved_page_id = Some(page.id.clone());
+            is_default_page = page.default;
+        }
+    }
+    let target_key = if hotkey.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        crate::plugin::manifest::format_shortcut_target(plugin_id, resolved_page_id.as_deref())
+    } else {
+        crate::plugin::manifest::format_shortcut_target_with_mode(plugin_id, clean_feature, open_mode)
+    };
+    let mut legacy_keys = Vec::new();
+    let plain_key = crate::plugin::manifest::format_shortcut_target(plugin_id, resolved_page_id.as_deref());
+    let win_key = crate::plugin::manifest::format_shortcut_target_with_mode(
+        plugin_id,
+        resolved_page_id.as_deref(),
+        Some("window"),
+    );
+    let main_key = crate::plugin::manifest::format_shortcut_target_with_mode(
+        plugin_id,
+        resolved_page_id.as_deref(),
+        Some("main"),
+    );
+    for k in [plain_key, win_key, main_key] {
+        if k != target_key && !legacy_keys.contains(&k) {
+            legacy_keys.push(k);
+        }
+    }
+    if is_default_page {
+        for k in [
+            plugin_id.to_string(),
+            crate::plugin::manifest::format_shortcut_target_with_mode(plugin_id, None, Some("main")),
+            crate::plugin::manifest::format_shortcut_target_with_mode(plugin_id, None, Some("window")),
+        ] {
+            if k != target_key && !legacy_keys.contains(&k) {
+                legacy_keys.push(k);
+            }
+        }
+    }
 
     #[cfg(desktop)]
     {
@@ -1031,8 +1090,8 @@ pub fn bind_plugin_shortcut_internal(
             let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
             if let Some((_, ref canonical)) = normalized {
                 let mut check_cfg = cfg.clone();
-                if legacy_key != target_key {
-                    check_cfg.plugin_shortcuts.remove(&legacy_key);
+                for lk in &legacy_keys {
+                    check_cfg.plugin_shortcuts.remove(lk);
                 }
                 check_shortcut_conflict(&check_cfg, Some(&target_key), canonical)?;
             }
@@ -1040,8 +1099,8 @@ pub fn bind_plugin_shortcut_internal(
         };
 
         let mut next_cfg = prev_cfg.clone();
-        if legacy_key != target_key {
-            next_cfg.plugin_shortcuts.remove(&legacy_key);
+        for lk in &legacy_keys {
+            next_cfg.plugin_shortcuts.remove(lk);
         }
         if let Some((sc, canonical)) = normalized {
             next_cfg

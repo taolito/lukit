@@ -21,6 +21,7 @@
     const pending = new Map();
     const inputListeners = new Set();
     const themeListeners = new Set();
+    const routeListeners = new Set();
 
     function onMessage(event) {
       const msg = event.data;
@@ -55,6 +56,20 @@
         };
         themeListeners.forEach(function (fn) {
           fn(theme);
+        });
+        return;
+      }
+
+      if (msg.type === "lukit:route") {
+        const params =
+          msg.params && typeof msg.params === "object" ? msg.params : {};
+        const routeEvent = {
+          route: typeof msg.route === "string" ? msg.route : "",
+          params: params,
+          pageId: typeof params.pageId === "string" ? params.pageId : undefined,
+        };
+        routeListeners.forEach(function (fn) {
+          fn(routeEvent);
         });
       }
     }
@@ -162,6 +177,12 @@
           themeListeners.delete(fn);
         };
       },
+      onRouteChange: function (fn) {
+        routeListeners.add(fn);
+        return function () {
+          routeListeners.delete(fn);
+        };
+      },
       dispose: function () {
         if (typeof globalScope.removeEventListener === "function") {
           globalScope.removeEventListener("message", onMessage);
@@ -176,6 +197,7 @@
         pending.clear();
         inputListeners.clear();
         themeListeners.clear();
+        routeListeners.clear();
       },
       clipboard: {
         read: function () {

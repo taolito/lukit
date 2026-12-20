@@ -203,6 +203,65 @@ impl PluginWindowSpec {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_page_kind() -> String {
+    "main".to_string()
+}
+
+/// 页面快捷键声明配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPageShortcutSpec {
+    #[serde(default = "default_true")]
+    pub allow: bool,
+    #[serde(default)]
+    pub suggested: Option<String>,
+}
+
+/// 插件页面标准声明（主界面、主界面子 Tab/路由页、独立窗口、全屏覆盖层均须在此声明）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPageDeclaration {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    /// "main"（主搜索框内嵌打开）| "window"（独立窗口打开）
+    #[serde(default = "default_page_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
+    pub params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub window_mode: Option<PluginWindowSpec>,
+    #[serde(default)]
+    pub shortcut: Option<PluginPageShortcutSpec>,
+}
+
+/// 插件页面摘要（供前端详情页与设置页按具体页面渲染和绑定快捷键）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledPluginPageSummary {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub default: bool,
+    pub entry: Option<String>,
+    pub route: Option<String>,
+    pub params: Option<serde_json::Value>,
+    pub window_mode: Option<PluginWindowSpec>,
+    pub allow_shortcut: bool,
+    pub suggested_shortcut: Option<String>,
+    pub bound_shortcut: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
@@ -244,6 +303,9 @@ pub struct PluginManifest {
     /// 插件核心功能亮点列表
     #[serde(default, alias = "featuresSummary")]
     pub highlights: Vec<String>,
+    /// 插件声明式页面清单（主界面、子 Tab 页、独立窗口均需在此声明；未声明独立窗口不允许创建）
+    #[serde(default)]
+    pub pages: Vec<PluginPageDeclaration>,
 }
 
 /// 插件功能级摘要（供前端展示并单独绑定全局快捷键）
@@ -316,7 +378,185 @@ pub fn parse_shortcut_target(target: &str) -> (&str, Option<&str>) {
     (pid, fc)
 }
 
-/// 辅助函数：将 PluginManifest 转换为 InstalledPluginSummary（统一包含功能级热键绑定）
+fn is_safe_relative_entry(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains("..")
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('\\')
+        && !trimmed.contains(':')
+}
+
+fn page_allowed_by_permissions(manifest: &PluginManifest, page: &PluginPageDeclaration) -> bool {
+    if page.kind == "main" {
+        return true;
+    }
+    let Some(spec) = page.window_mode.as_ref() else {
+        return false;
+    };
+    let has_create = manifest.permissions.iter().any(|p| p == "window.create");
+    if !has_create {
+        return false;
+    }
+    if spec.mode.trim().eq_ignore_ascii_case("fullscreen-overlay") {
+        return manifest.permissions.iter().any(|p| p == "window.overlay");
+    }
+    true
+}
+
+/// 解析并校验插件的声明式页面清单：
+/// - 若 manifest.pages 为空：仅提供 1 个隐式主页面 `main`（不允许创建任何独立窗口）
+/// - 若 manifest.pages 非空：严格校验 id 唯一性、entry 路径安全及 kind="window" 的 windowMode 与权限声明
+pub fn resolve_declared_pages(manifest: &PluginManifest) -> Vec<PluginPageDeclaration> {
+    if manifest.pages.is_empty() {
+        return vec![PluginPageDeclaration {
+            id: "main".to_string(),
+            title: "主界面".to_string(),
+            kind: "main".to_string(),
+            default: true,
+            entry: Some(manifest.entry.clone()),
+            route: None,
+            params: None,
+            window_mode: None,
+            shortcut: Some(PluginPageShortcutSpec {
+                allow: true,
+                suggested: manifest.suggested_shortcut.clone(),
+            }),
+        }];
+    }
+
+    let mut seen = HashSet::new();
+    let mut valid = Vec::new();
+    for raw in &manifest.pages {
+        let id = raw.id.trim().to_string();
+        if validate_plugin_id(&id).is_err() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let kind = match raw.kind.trim().to_ascii_lowercase().as_str() {
+            "" | "main" => "main".to_string(),
+            "window" => "window".to_string(),
+            _ => continue,
+        };
+        let entry = match raw.entry.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(e) if is_safe_relative_entry(e) => Some(e.to_string()),
+            Some(_) => continue,
+            None => Some(manifest.entry.clone()),
+        };
+        let title = if raw.title.trim().is_empty() {
+            if kind == "window" {
+                format!("{id}（独立窗口）")
+            } else {
+                id.clone()
+            }
+        } else {
+            raw.title.trim().to_string()
+        };
+
+        let normalized = PluginPageDeclaration {
+            id,
+            title,
+            kind,
+            default: raw.default,
+            entry,
+            route: raw
+                .route
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            params: raw.params.clone(),
+            window_mode: raw.window_mode.clone(),
+            shortcut: raw.shortcut.clone(),
+        };
+        if !page_allowed_by_permissions(manifest, &normalized) {
+            continue;
+        }
+        valid.push(normalized);
+    }
+
+    if valid.is_empty() {
+        return vec![PluginPageDeclaration {
+            id: "main".to_string(),
+            title: "主界面".to_string(),
+            kind: "main".to_string(),
+            default: true,
+            entry: Some(manifest.entry.clone()),
+            route: None,
+            params: None,
+            window_mode: None,
+            shortcut: Some(PluginPageShortcutSpec {
+                allow: true,
+                suggested: manifest.suggested_shortcut.clone(),
+            }),
+        }];
+    }
+
+    if !valid.iter().any(|p| p.default) {
+        if let Some(first_main) = valid.iter_mut().find(|p| p.kind == "main") {
+            first_main.default = true;
+        } else if let Some(first) = valid.first_mut() {
+            first.default = true;
+        }
+    }
+    valid
+}
+
+/// 严格校验并查找已声明的独立窗口页面（未在 manifest.pages 中声明或缺少 windowMode/权限一律拒绝）
+pub fn find_declared_window_page(
+    manifest: &PluginManifest,
+    page_id: &str,
+) -> LukitResult<PluginPageDeclaration> {
+    let clean_id = page_id.trim();
+    if clean_id.is_empty() {
+        return Err(LukitError::InvalidPluginAction(
+            "创建独立窗口必须指定已在 manifest.json 的 pages 中声明的 pageId".to_string(),
+        ));
+    }
+    let raw_page = manifest
+        .pages
+        .iter()
+        .find(|p| p.id.trim() == clean_id)
+        .ok_or_else(|| {
+            LukitError::InvalidPluginAction(format!(
+                "独立窗口页面「{clean_id}」未在 manifest.json 的 pages 中声明，拒绝创建"
+            ))
+        })?;
+    if !raw_page.kind.trim().eq_ignore_ascii_case("window") {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "页面「{clean_id}」声明为 main 类型，不能作为独立窗口创建"
+        )));
+    }
+    let Some(spec) = raw_page.window_mode.as_ref() else {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "独立窗口页面「{clean_id}」缺少 windowMode 声明，拒绝创建"
+        )));
+    };
+    if !manifest.permissions.iter().any(|p| p == "window.create") {
+        return Err(LukitError::PermissionDenied { plugin_id: manifest.id.clone(), permission: "window.create".to_string() });
+    }
+    if spec.mode.trim().eq_ignore_ascii_case("fullscreen-overlay")
+        && !manifest.permissions.iter().any(|p| p == "window.overlay")
+    {
+        return Err(LukitError::PermissionDenied { plugin_id: manifest.id.clone(), permission: "window.overlay".to_string() });
+    }
+    if let Some(entry) = raw_page.entry.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_safe_relative_entry(entry) {
+            return Err(LukitError::InvalidPluginAction(format!(
+                "独立窗口页面「{clean_id}」的 entry 路径不合法"
+            )));
+        }
+    }
+    resolve_declared_pages(manifest)
+        .into_iter()
+        .find(|p| p.id == clean_id && p.kind == "window")
+        .ok_or_else(|| {
+            LukitError::InvalidPluginAction(format!(
+                "独立窗口页面「{clean_id}」未通过声明与权限校验，拒绝创建"
+            ))
+        })
+}
+
+/// 辅助函数：将 PluginManifest 转换为 InstalledPluginSummary（统一包含声明式页面热键绑定）
 pub fn build_installed_summary(
     m: PluginManifest,
     enabled: bool,
@@ -348,34 +588,48 @@ pub fn build_installed_summary(
         .or_else(|| plugin_shortcuts.get(&m.id))
         .or_else(|| plugin_shortcuts.get(&win_key))
         .cloned();
-    let has_window_create = m.permissions.iter().any(|p| p == "window.create");
-    let any_feat_has_window = m.features.iter().any(|f| f.window_mode.is_some());
-    let plugin_is_fullscreen_overlay = m
-        .window_mode
-        .as_ref()
-        .map(|w| w.mode.eq_ignore_ascii_case("fullscreen-overlay"))
-        .unwrap_or(false);
+    let declared_pages = resolve_declared_pages(&m);
+    let pages: Vec<InstalledPluginPageSummary> = declared_pages
+        .into_iter()
+        .map(|p| {
+            let key_plain = format_shortcut_target(&m.id, Some(&p.id));
+            let key_mode = format_shortcut_target_with_mode(&m.id, Some(&p.id), Some(&p.kind));
+            let mut bound = plugin_shortcuts
+                .get(&key_plain)
+                .or_else(|| plugin_shortcuts.get(&key_mode))
+                .cloned();
+            if bound.is_none() && p.default {
+                bound = plugin_shortcuts
+                    .get(&main_key)
+                    .or_else(|| plugin_shortcuts.get(&m.id))
+                    .or_else(|| plugin_shortcuts.get(&win_key))
+                    .cloned();
+            }
+            let allow_shortcut = p.shortcut.as_ref().map(|s| s.allow).unwrap_or(true);
+            let suggested_shortcut = p.shortcut.as_ref().and_then(|s| s.suggested.clone());
+            InstalledPluginPageSummary {
+                id: p.id,
+                title: p.title,
+                kind: p.kind,
+                default: p.default,
+                entry: p.entry,
+                route: p.route,
+                params: p.params,
+                window_mode: p.window_mode,
+                allow_shortcut,
+                suggested_shortcut,
+                bound_shortcut: bound,
+            }
+        })
+        .collect();
+
     let features: Vec<InstalledPluginFeatureSummary> = m
         .features
         .iter()
-        .enumerate()
-        .map(|(idx, f)| {
+        .map(|f| {
             let key = format_shortcut_target(&m.id, Some(&f.code));
             let key_win = format_shortcut_target_with_mode(&m.id, Some(&f.code), Some("window"));
             let key_main = format_shortcut_target_with_mode(&m.id, Some(&f.code), Some("main"));
-            let effective_window_mode = if any_feat_has_window {
-                f.window_mode.clone()
-            } else if idx == 0 && !plugin_is_fullscreen_overlay {
-                m.window_mode.clone().or_else(|| {
-                    if has_window_create {
-                        Some(PluginWindowSpec::default_custom())
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
             InstalledPluginFeatureSummary {
                 code: f.code.clone(),
                 explain: if f.explain.is_empty() {
@@ -385,7 +639,7 @@ pub fn build_installed_summary(
                 },
                 cmds: f.cmds.clone(),
                 regex_cmds: f.regex_cmds.clone(),
-                window_mode: effective_window_mode,
+                window_mode: f.window_mode.clone(),
                 suggested_shortcut: f.suggested_shortcut.clone(),
                 bound_shortcut: plugin_shortcuts
                     .get(&key_win)
@@ -434,6 +688,7 @@ pub fn build_installed_summary(
         settings_entry: m.settings_entry.filter(|s| !s.trim().is_empty()),
         bound_shortcut,
         features,
+        pages,
     }
 }
 
@@ -462,6 +717,7 @@ pub struct InstalledPluginSummary {
     pub settings_entry: Option<String>,
     pub bound_shortcut: Option<String>,
     pub features: Vec<InstalledPluginFeatureSummary>,
+    pub pages: Vec<InstalledPluginPageSummary>,
 }
 
 /// 严格校验插件 ID，防止目录穿越攻击

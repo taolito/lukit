@@ -829,21 +829,49 @@ pub async fn dispatch_plugin_action_async(
         "http.fetch" => handle_http_fetch(paths, plugin_id, payload).await,
         "window.open" => {
             let manifest = verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let requested_page_id = payload
+                .get("pageId")
+                .and_then(|v| v.as_str())
+                .or_else(|| payload.get("featureCode").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction(
+                        "window.open 必须传入已在 manifest.json 的 pages 中声明的 pageId".to_string(),
+                    )
+                })?;
+            let declared_page =
+                crate::plugin::manifest::find_declared_window_page(&manifest, requested_page_id)?;
+            let declared_spec = declared_page
+                .window_mode
+                .as_ref()
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction(format!(
+                        "独立窗口页面「{requested_page_id}」缺少 windowMode 声明"
+                    ))
+                })?;
             let mode = payload
                 .get("mode")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("custom");
+                .unwrap_or(declared_spec.mode.as_str());
             let valid_mode = window::validate_window_mode(mode)?;
             if valid_mode == "fullscreen-overlay" {
                 verify_plugin_permission(paths, plugin_id, "window.overlay")?;
             }
-            let default_entry = if manifest.entry.ends_with(".html") {
-                manifest.entry.clone()
-            } else {
-                "index.html".to_string()
-            };
+            let default_entry = declared_page
+                .entry
+                .clone()
+                .or_else(|| declared_spec.entry.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if manifest.entry.ends_with(".html") {
+                        manifest.entry.clone()
+                    } else {
+                        "index.html".to_string()
+                    }
+                });
             let entry = payload
                 .get("entry")
                 .and_then(|v| v.as_str())
@@ -879,12 +907,7 @@ pub async fn dispatch_plugin_action_async(
                     .get("label")
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
-                feature_code: payload
-                    .get("featureCode")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                feature_code: Some(declared_page.id.clone()),
                 title: payload
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -913,6 +936,7 @@ pub async fn dispatch_plugin_action_async(
                 || opts.layout.x.is_some()
                 || opts.layout.y.is_some();
             if !has_explicit_geom {
+                let mut merged_spec = declared_spec.clone();
                 if let Some(state) = app.try_state::<crate::commands::AppState>() {
                     if let Ok(cfg) = state.config.lock() {
                         let fc_key = crate::config::plugin_window_override_key(
@@ -924,21 +948,22 @@ pub async fn dispatch_plugin_action_async(
                             .get(&fc_key)
                             .or_else(|| cfg.plugin_window_overrides.get(plugin_id))
                         {
-                            opts.layout = window::WindowLayoutSpec::from_spec(ov);
-                            if opts.hide_on_blur.is_none() {
-                                opts.hide_on_blur = ov.hide_on_blur;
-                            }
-                            if opts.always_on_top.is_none() {
-                                opts.always_on_top = ov.always_on_top;
-                            }
-                            if opts.transparent.is_none() {
-                                opts.transparent = ov.transparent;
-                            }
-                            if opts.reusable.is_none() {
-                                opts.reusable = ov.reusable;
-                            }
+                            merged_spec = window::merge_plugin_window_spec(&merged_spec, ov);
                         }
                     }
+                }
+                opts.layout = window::WindowLayoutSpec::from_spec(&merged_spec);
+                if opts.hide_on_blur.is_none() {
+                    opts.hide_on_blur = merged_spec.hide_on_blur;
+                }
+                if opts.always_on_top.is_none() {
+                    opts.always_on_top = merged_spec.always_on_top;
+                }
+                if opts.transparent.is_none() {
+                    opts.transparent = merged_spec.transparent;
+                }
+                if opts.reusable.is_none() {
+                    opts.reusable = merged_spec.reusable;
                 }
             }
             let info = window::open_plugin_window(app, plugin_id, opts)?;

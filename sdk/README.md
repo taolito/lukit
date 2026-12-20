@@ -60,6 +60,27 @@ const lukit = createLukitClient();
 lukit.onThemeChange((theme) => {
   document.documentElement.dataset.theme = theme.resolvedTheme;
 });
+lukit.onRouteChange(({ route, params, pageId }) => {
+  console.log("宿主快捷键跳转至子页面：", pageId, route, params);
+});
 const { text } = await lukit.clipboard.read();
 await lukit.ui.notify(`已读取：${text}`);
+```
+
+## 插件页面声明规范（`manifest.json` `pages`）
+
+插件所有可直达页面（主界面、主界面子 Tab/路由页、独立窗口、全屏覆盖层）均需在 `manifest.json` 的 `pages` 数组中声明；未声明 `kind: "window"` 页面的插件将被严格禁止调用 `window.open` 创建独立窗口：
+
+```json
+"pages": [
+  { "id": "main", "title": "主界面", "kind": "main", "default": true },
+  { "id": "favorites", "title": "收藏夹", "kind": "main", "route": "/favorites", "params": { "tab": "favorites" } },
+  {
+    "id": "drawer",
+    "title": "快捷独立窗",
+    "kind": "window",
+    "entry": "index.html",
+    "windowMode": { "mode": "custom", "anchor": "right", "width": 420, "heightPercent": 100, "reusable": true }
+  }
+]
 ```

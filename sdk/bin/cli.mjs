@@ -314,6 +314,15 @@ function buildManifest(cfg) {
       "fs.read",
       "fs.write",
     ],
+    pages: [
+      {
+        id: "main",
+        title: "主界面",
+        kind: "main",
+        default: true,
+        shortcut: { allow: true },
+      },
+    ],
     features: [
       {
         code: "default",
@@ -335,19 +344,26 @@ function buildManifest(cfg) {
 
   if (cfg.windowMode === "custom") {
     manifest.permissions.push("window.create");
-    manifest.windowMode = {
-      mode: "custom",
+    manifest.pages.push({
+      id: "popup",
+      title: "独立浮窗",
+      kind: "window",
       entry: "index.html",
-      width: 680,
-      height: 440,
-      anchor: "center",
-      transparent: true,
-      alwaysOnTop: true,
-      hideOnBlur: true,
-      hideMainWindow: true,
-      decorations: false,
-      reusable: true,
-    };
+      windowMode: {
+        mode: "custom",
+        entry: "index.html",
+        width: 680,
+        height: 440,
+        anchor: "center",
+        transparent: true,
+        alwaysOnTop: true,
+        hideOnBlur: true,
+        hideMainWindow: true,
+        decorations: false,
+        reusable: true,
+      },
+      shortcut: { allow: true },
+    });
   }
 
   return `${JSON.stringify(manifest, null, 2)}\n`;
