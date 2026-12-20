@@ -190,6 +190,12 @@
         writeImage: function (payload) {
           return invoke("clipboard.writeImage", payload);
         },
+        readFiles: function () {
+          return invoke("clipboard.readFiles");
+        },
+        writeFiles: function (paths) {
+          return invoke("clipboard.writeFiles", { paths: paths });
+        },
       },
       clipboardHistory: {
         list: function (opts) {
@@ -198,8 +204,16 @@
         search: function (query, limit) {
           return invoke("clipboardHistory.search", { query: query, limit: limit });
         },
-        getImage: function (id) {
-          return invoke("clipboardHistory.getImage", { id: id });
+        getImage: function (id, opts) {
+          var payload = { id: id };
+          if (opts && typeof opts === "object") {
+            if (typeof opts.full === "boolean") payload.full = opts.full;
+            if (typeof opts.fileIndex === "number") payload.fileIndex = opts.fileIndex;
+          }
+          return invoke("clipboardHistory.getImage", payload);
+        },
+        copy: function (id) {
+          return invoke("clipboardHistory.copy", { id: id });
         },
         pin: function (id, pinned) {
           return invoke("clipboardHistory.pin", { id: id, pinned: pinned });
