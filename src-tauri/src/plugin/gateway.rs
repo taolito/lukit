@@ -1359,27 +1359,8 @@ pub async fn dispatch_plugin_action_async(
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
-            let item = history
-                .get_item(id)?
-                .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
-            let mut clipboard =
-                arboard::Clipboard::new().map_err(|e| LukitError::Clipboard(e.to_string()))?;
-            if item.kind == "image" {
-                let (_, _, png_bytes) = history.get_image_bytes(id, false)?;
-                let (w, h, rgba) = decode_png_bytes_to_rgba(&png_bytes)?;
-                clipboard
-                    .set_image(arboard::ImageData {
-                        width: w as usize,
-                        height: h as usize,
-                        bytes: Cow::Owned(rgba),
-                    })
-                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
-            } else if let Some(text) = item.text {
-                clipboard
-                    .set_text(text)
-                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
-            }
-            Ok(json!({ "ok": true }))
+            let item = history.restore_item_to_clipboard(id)?;
+            Ok(json!({ "ok": true, "kind": item.kind }))
         }
         "clipboardHistory.paste" => {
             verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
@@ -1392,26 +1373,7 @@ pub async fn dispatch_plugin_action_async(
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
-            let item = history
-                .get_item(id)?
-                .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
-            let mut clipboard =
-                arboard::Clipboard::new().map_err(|e| LukitError::Clipboard(e.to_string()))?;
-            if item.kind == "image" {
-                let (_, _, png_bytes) = history.get_image_bytes(id, false)?;
-                let (w, h, rgba) = decode_png_bytes_to_rgba(&png_bytes)?;
-                clipboard
-                    .set_image(arboard::ImageData {
-                        width: w as usize,
-                        height: h as usize,
-                        bytes: Cow::Owned(rgba),
-                    })
-                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
-            } else if let Some(text) = item.text {
-                clipboard
-                    .set_text(text)
-                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
-            }
+            let _item = history.restore_item_to_clipboard(id)?;
             let paste_while_open = payload
                 .get("pasteWhileOpen")
                 .and_then(|v| v.as_bool())
@@ -1672,17 +1634,44 @@ pub fn dispatch_plugin_action(
                 .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             Ok(json!({ "ok": true }))
         }
+        "clipboard.readFiles" => {
+            verify_plugin_permission(paths, plugin_id, "clipboard.read")?;
+            let files = crate::clipboard_history::read_clipboard_files_native();
+            Ok(json!({ "files": files }))
+        }
+        "clipboard.writeFiles" => {
+            verify_plugin_permission(paths, plugin_id, "clipboard.write")?;
+            let file_paths: Vec<String> = payload
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if file_paths.is_empty() {
+                return Err(LukitError::InvalidPluginAction(
+                    "clipboard.writeFiles 缺少非空字符串数组参数 paths".into(),
+                ));
+            }
+            crate::clipboard_history::write_clipboard_files_native(&file_paths)?;
+            Ok(json!({ "ok": true, "count": file_paths.len() }))
+        }
         "clipboard.readImage" => {
             verify_plugin_permission(paths, plugin_id, "clipboard.readImage")?;
-            let mut clipboard =
-                arboard::Clipboard::new().map_err(|e| LukitError::Clipboard(e.to_string()))?;
-            let img = clipboard
-                .get_image()
-                .map_err(|e| LukitError::Clipboard(format!("剪贴板中无可用图片：{e}")))?;
-            let base64 = rgba_to_png_base64(img.width as u32, img.height as u32, &img.bytes)?;
+            let Some((width, height, png_bytes, _)) =
+                crate::clipboard_history::read_clipboard_image_native()
+                    .map_err(|_| LukitError::Clipboard("剪贴板正被其他程序占用，请稍后重试".into()))?
+            else {
+                return Err(LukitError::Clipboard("剪贴板中无可用图片".into()));
+            };
+            let base64 = BASE64_STANDARD.encode(&png_bytes);
             Ok(json!({
-                "width": img.width,
-                "height": img.height,
+                "width": width,
+                "height": height,
                 "base64": base64,
                 "dataUrl": format!("data:image/png;base64,{base64}"),
             }))

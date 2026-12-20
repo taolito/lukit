@@ -9,22 +9,28 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
-use crate::plugin::gateway::rgba_to_png_bytes;
+use std::borrow::Cow;
+
+use crate::plugin::gateway::{decode_png_bytes_to_rgba, rgba_to_png_bytes};
 
 const MAX_HISTORY_ITEMS: usize = 200;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
-const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// 放宽至 20 MB，配合超大高分屏截图自动缩放兜底，避免 2K/4K 截图被静默丢弃
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_IMAGE_FALLBACK_DIMS: [u32; 2] = [2560, 1920];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipboardHistoryItem {
     pub id: String,
-    /// "text" | "image"
+    /// "text" | "image" | "files"（可扩展字符串枚举）
     pub kind: String,
     pub content_hash: String,
     #[serde(default)]
     pub text: Option<String>,
     pub preview: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ClipboardFileEntry>,
     #[serde(default)]
     pub image_file: Option<String>,
     #[serde(default)]
@@ -38,6 +44,44 @@ pub struct ClipboardHistoryItem {
     pub pinned: bool,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+/// 统一、可扩展的系统剪贴板采集快照（供后台监听、搜索框自动填充/粘贴与插件网关复用）
+#[derive(Debug, Clone)]
+pub enum ClipboardCapture {
+    Files {
+        files: Vec<ClipboardFileEntry>,
+        content_hash: String,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+        rgba_bytes: Option<Vec<u8>>,
+        content_hash: String,
+    },
+    Text {
+        text: String,
+        content_hash: String,
+    },
+}
+
+impl ClipboardCapture {
+    pub fn content_hash(&self) -> &str {
+        match self {
+            Self::Files { content_hash, .. }
+            | Self::Image { content_hash, .. }
+            | Self::Text { content_hash, .. } => content_hash,
+        }
+    }
+}
+
+/// 系统剪贴板读取结果：明确区分“成功采集”“剪贴板为空”与“瞬时占锁需重试”
+#[derive(Debug)]
+pub enum ClipboardReadOutcome {
+    Captured(ClipboardCapture),
+    Empty,
+    Busy,
 }
 
 /// 剪贴板文件/目录条目（用于搜索框文件胶囊、粘贴与插件文件规则匹配）
@@ -209,16 +253,9 @@ fn hash_clipboard_text(text: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn hash_clipboard_image(rgba: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"img:");
-    hasher.update(rgba);
-    hex::encode(hasher.finalize())
-}
-
-/// 读取系统剪贴板中的文件列表（Windows 原生 CF_HDROP）
+/// 读取系统剪贴板中的文件列表（Windows 原生 CF_HDROP），区分瞬时占锁（Err）与无文件（Ok(vec![])）
 #[cfg(target_os = "windows")]
-pub fn read_clipboard_files_native() -> Vec<ClipboardFileEntry> {
+pub fn try_read_clipboard_files_native() -> Result<Vec<ClipboardFileEntry>, ()> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     };
@@ -229,10 +266,10 @@ pub fn read_clipboard_files_native() -> Vec<ClipboardFileEntry> {
 
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP) == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Vec::new();
+            return Err(());
         }
         let mut out = Vec::new();
         let hglobal = GetClipboardData(CF_HDROP);
@@ -255,13 +292,271 @@ pub fn read_clipboard_files_native() -> Vec<ClipboardFileEntry> {
             }
         }
         let _ = CloseClipboard();
-        out
+        Ok(out)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
+pub fn try_read_clipboard_files_native() -> Result<Vec<ClipboardFileEntry>, ()> {
+    Ok(Vec::new())
+}
+
+/// 读取系统剪贴板中的文件列表（容错封装，供外部查询复用）
 pub fn read_clipboard_files_native() -> Vec<ClipboardFileEntry> {
-    Vec::new()
+    try_read_clipboard_files_native().unwrap_or_default()
+}
+
+/// 将本地文件路径列表写回系统剪贴板（Windows 原生 CF_HDROP），使资源管理器/微信等可直接粘贴文件
+#[cfg(target_os = "windows")]
+pub fn write_clipboard_files_native(paths: &[String]) -> LukitResult<()> {
+    use std::ffi::OsStr;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, POINT};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
+    use windows_sys::Win32::UI::Shell::DROPFILES;
+
+    const CF_HDROP: u32 = 15;
+
+    let clean_paths: Vec<&str> = paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_paths.is_empty() {
+        return Err(LukitError::Clipboard("没有可写入剪贴板的文件路径".into()));
+    }
+
+    // 构造 UTF-16LE 双空终止路径列表（  分隔，末尾额外  ）
+    let mut wide_chars: Vec<u16> = Vec::new();
+    for p in &clean_paths {
+        wide_chars.extend(OsStr::new(p).encode_wide());
+        wide_chars.push(0);
+    }
+    wide_chars.push(0);
+
+    let header_size = size_of::<DROPFILES>();
+    let payload_bytes = wide_chars.len() * size_of::<u16>();
+    let total_bytes = header_size + payload_bytes;
+
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
+        if hglobal.is_null() {
+            return Err(LukitError::Clipboard("分配剪贴板文件内存失败".into()));
+        }
+        let ptr = GlobalLock(hglobal) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(hglobal);
+            return Err(LukitError::Clipboard("锁定剪贴板文件内存失败".into()));
+        }
+
+        let header = DROPFILES {
+            pFiles: header_size as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: 0,
+            fWide: 1,
+        };
+        std::ptr::copy_nonoverlapping(
+            (&header as *const DROPFILES) as *const u8,
+            ptr,
+            header_size,
+        );
+        std::ptr::copy_nonoverlapping(
+            wide_chars.as_ptr() as *const u8,
+            ptr.add(header_size),
+            payload_bytes,
+        );
+        GlobalUnlock(hglobal);
+
+        // 短重试打开剪贴板，避免瞬时占锁导致写入失败
+        let mut opened = false;
+        for _ in 0..6 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !opened {
+            GlobalFree(hglobal);
+            return Err(LukitError::Clipboard("无法打开系统剪贴板（正被其他程序占用）".into()));
+        }
+
+        if EmptyClipboard() == 0 {
+            let _ = CloseClipboard();
+            GlobalFree(hglobal);
+            return Err(LukitError::Clipboard("清空系统剪贴板失败".into()));
+        }
+
+        let res = SetClipboardData(CF_HDROP, hglobal as HANDLE);
+        let _ = CloseClipboard();
+        if res.is_null() {
+            // SetClipboardData 失败时调用方仍拥有 hglobal，需要手动释放
+            GlobalFree(hglobal);
+            return Err(LukitError::Clipboard("写入系统剪贴板文件列表失败".into()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn write_clipboard_files_native(_paths: &[String]) -> LukitResult<()> {
+    Err(LukitError::Clipboard("当前平台暂不支持写回剪贴板文件列表".into()))
+}
+
+/// 读取 Windows 注册剪贴板格式 "PNG"（兼容仅写入 PNG 格式而非 CF_DIB 的浏览器/设计软件/Electron 应用）
+#[cfg(target_os = "windows")]
+fn try_read_clipboard_png_format_native() -> Result<Option<(u32, u32, Vec<u8>, Vec<u8>)>, ()> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    // "PNG " UTF-16
+    const PNG_FMT_NAME: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+
+    unsafe {
+        let fmt = RegisterClipboardFormatW(PNG_FMT_NAME.as_ptr());
+        if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 {
+            return Ok(None);
+        }
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err(());
+        }
+        let hglobal = GetClipboardData(fmt);
+        let mut raw_png: Option<Vec<u8>> = None;
+        if !hglobal.is_null() {
+            let size = GlobalSize(hglobal);
+            if size > 8 && size <= MAX_IMAGE_BYTES * 2 {
+                let ptr = GlobalLock(hglobal) as *const u8;
+                if !ptr.is_null() {
+                    let slice = std::slice::from_raw_parts(ptr, size);
+                    raw_png = Some(slice.to_vec());
+                    GlobalUnlock(hglobal);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+
+        let Some(png_bytes) = raw_png else {
+            return Ok(None);
+        };
+        let Ok((w, h, rgba)) = decode_png_bytes_to_rgba(&png_bytes) else {
+            return Ok(None);
+        };
+        if png_bytes.len() <= MAX_IMAGE_BYTES {
+            Ok(Some((w, h, png_bytes, rgba)))
+        } else if let Some((sw, sh, spng, srgba)) = encode_rgba_within_limit(w, h, &rgba) {
+            Ok(Some((sw, sh, spng, srgba)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn try_read_clipboard_png_format_native() -> Result<Option<(u32, u32, Vec<u8>, Vec<u8>)>, ()> {
+    Ok(None)
+}
+
+/// 将 RGBA 图像编码为不超过 MAX_IMAGE_BYTES 的 PNG；若 2K/4K 原图超限则自动按最大边缩放兜底
+fn encode_rgba_within_limit(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Option<(u32, u32, Vec<u8>, Vec<u8>)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if let Ok(png_bytes) = rgba_to_png_bytes(width, height, rgba) {
+        if !png_bytes.is_empty() && png_bytes.len() <= MAX_IMAGE_BYTES {
+            return Some((width, height, png_bytes, rgba.to_vec()));
+        }
+    }
+    for max_dim in MAX_IMAGE_FALLBACK_DIMS {
+        if width <= max_dim && height <= max_dim {
+            continue;
+        }
+        if let Some((tw, th, scaled_rgba)) = downscale_rgba_thumbnail(width, height, rgba, max_dim)
+        {
+            if let Ok(png_bytes) = rgba_to_png_bytes(tw, th, &scaled_rgba) {
+                if !png_bytes.is_empty() && png_bytes.len() <= MAX_IMAGE_BYTES {
+                    return Some((tw, th, png_bytes, scaled_rgba));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 统一读取系统剪贴板图片（优先 arboard CF_DIB，失败时回退 Windows 注册 "PNG" 格式，自动缩放超大截图）
+/// 返回 Err(()) 表示剪贴板正被其他进程瞬时占锁，调用方应保留序号等待重试
+pub fn read_clipboard_image_native() -> Result<Option<(u32, u32, Vec<u8>, Option<Vec<u8>>)>, ()> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|_| ())?;
+    if let Ok(img) = clipboard.get_image() {
+        let w = img.width as u32;
+        let h = img.height as u32;
+        if let Some((ew, eh, png_bytes, rgba)) = encode_rgba_within_limit(w, h, &img.bytes) {
+            return Ok(Some((ew, eh, png_bytes, Some(rgba))));
+        }
+    }
+    drop(clipboard);
+
+    match try_read_clipboard_png_format_native()? {
+        Some((w, h, png_bytes, rgba)) => Ok(Some((w, h, png_bytes, Some(rgba)))),
+        None => Ok(None),
+    }
+}
+
+/// 统一采集当前系统剪贴板内容（优先级：文件 CF_HDROP > 图片 CF_DIB/PNG > 非空文本）
+/// - 文件优先：资源管理器复制文件时优先识别为文件列表
+/// - 图片优先于文本：避免微信/浏览器/飞书/Word 复制图片时附带 URL/文件名/空串拦截图片采集
+/// - 区分 Busy 占锁：防止截图工具刚写入剪贴板时因瞬时占锁永久漏采
+pub fn capture_system_clipboard() -> ClipboardReadOutcome {
+    match try_read_clipboard_files_native() {
+        Err(()) => return ClipboardReadOutcome::Busy,
+        Ok(files) if !files.is_empty() => {
+            let content_hash = hash_clipboard_files(&files);
+            return ClipboardReadOutcome::Captured(ClipboardCapture::Files {
+                files,
+                content_hash,
+            });
+        }
+        Ok(_) => {}
+    }
+
+    match read_clipboard_image_native() {
+        Err(()) => return ClipboardReadOutcome::Busy,
+        Ok(Some((width, height, png_bytes, rgba_bytes))) => {
+            let content_hash = sha256_hex(&png_bytes);
+            return ClipboardReadOutcome::Captured(ClipboardCapture::Image {
+                width,
+                height,
+                png_bytes,
+                rgba_bytes,
+                content_hash,
+            });
+        }
+        Ok(None) => {}
+    }
+
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return ClipboardReadOutcome::Busy;
+    };
+    if let Ok(text) = clipboard.get_text() {
+        if !text.is_empty() && text.len() <= MAX_TEXT_BYTES {
+            let content_hash = hash_clipboard_text(&text);
+            return ClipboardReadOutcome::Captured(ClipboardCapture::Text { text, content_hash });
+        }
+    }
+
+    ClipboardReadOutcome::Empty
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +578,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+fn build_files_preview(files: &[ClipboardFileEntry]) -> String {
+    match files.len() {
+        0 => "(空文件列表)".to_string(),
+        1 => files[0].name.clone(),
+        n => format!("{} 等 {} 个文件", files[0].name, n),
+    }
 }
 
 fn build_text_preview(text: &str) -> String {
@@ -390,6 +693,7 @@ impl ClipboardHistoryStore {
                     content_hash: hash,
                     text: Some(text.to_string()),
                     preview: build_text_preview(text),
+                    files: Vec::new(),
                     image_file: None,
                     thumb_file: None,
                     width: None,
@@ -467,6 +771,7 @@ impl ClipboardHistoryStore {
             content_hash: hash,
             text: None,
             preview: format!("图片 {width}×{height}"),
+            files: Vec::new(),
             image_file: Some(file_name),
             thumb_file,
             width: Some(width),
@@ -485,6 +790,166 @@ impl ClipboardHistoryStore {
         };
         self.persist_snapshot(&snapshot)?;
         Ok(Some(item))
+    }
+
+    /// 记录文件/目录剪贴板条目（支持多文件，单个 PNG 图片文件额外生成缩略图便于预览）
+    pub fn record_files(
+        &self,
+        files: Vec<ClipboardFileEntry>,
+    ) -> LukitResult<Option<ClipboardHistoryItem>> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let hash = hash_clipboard_files(&files);
+        let ts = now_ms();
+
+        if let Some((updated, snapshot)) = {
+            let mut guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+            if let Some(pos) = guard
+                .iter()
+                .position(|item| item.kind == "files" && item.content_hash == hash)
+            {
+                guard[pos].updated_at = ts;
+                guard[pos].files = files.clone();
+                guard[pos].preview = build_files_preview(&files);
+                let updated = guard[pos].clone();
+                Self::sort_locked(&mut guard);
+                Some((updated, guard.clone()))
+            } else {
+                None
+            }
+        } {
+            self.persist_snapshot(&snapshot)?;
+            return Ok(Some(updated));
+        }
+
+        let id = format!("cb_{ts}_{}", &hash[..8]);
+        let size_bytes: usize = files
+            .iter()
+            .filter_map(|f| f.size)
+            .fold(0u64, |acc, s| acc.saturating_add(s))
+            .min(usize::MAX as u64) as usize;
+
+        // 若复制的是单个 PNG 图片文件，顺带生成 280px 缩略图供插件卡片预览（不改变 files 类型与文件粘贴能力）
+        let mut thumb_file = None;
+        let mut width = None;
+        let mut height = None;
+        if files.len() == 1 && !files[0].is_dir && files[0].ext.eq_ignore_ascii_case("png") {
+            if files[0].size.unwrap_or(0) <= MAX_IMAGE_BYTES as u64 {
+                if let Ok(raw_bytes) = fs::read(&files[0].path) {
+                    if let Ok((w, h, rgba)) = decode_png_bytes_to_rgba(&raw_bytes) {
+                        width = Some(w);
+                        height = Some(h);
+                        let img_dir = self.paths.clipboard_history_images_dir();
+                        let _ = fs::create_dir_all(&img_dir);
+                        let thumb_png = if w > 280 || h > 280 {
+                            downscale_rgba_thumbnail(w, h, &rgba, 280)
+                                .and_then(|(tw, th, tr)| rgba_to_png_bytes(tw, th, &tr).ok())
+                        } else {
+                            Some(raw_bytes)
+                        };
+                        if let Some(bytes) = thumb_png {
+                            let thumb_name = format!("{id}_thumb.png");
+                            if fs::write(img_dir.join(&thumb_name), &bytes).is_ok() {
+                                thumb_file = Some(thumb_name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let item = ClipboardHistoryItem {
+            id,
+            kind: "files".to_string(),
+            content_hash: hash,
+            text: None,
+            preview: build_files_preview(&files),
+            files,
+            image_file: None,
+            thumb_file,
+            width,
+            height,
+            size_bytes,
+            pinned: false,
+            created_at: ts,
+            updated_at: ts,
+        };
+        let snapshot = {
+            let mut guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
+            guard.insert(0, item.clone());
+            Self::sort_locked(&mut guard);
+            self.prune_locked(&mut guard);
+            guard.clone()
+        };
+        self.persist_snapshot(&snapshot)?;
+        Ok(Some(item))
+    }
+
+    /// 统一可扩展入库入口：将任意 ClipboardCapture 分发至对应记录逻辑
+    pub fn record_capture(
+        &self,
+        capture: ClipboardCapture,
+    ) -> LukitResult<Option<ClipboardHistoryItem>> {
+        match capture {
+            ClipboardCapture::Files { files, .. } => self.record_files(files),
+            ClipboardCapture::Image {
+                width,
+                height,
+                png_bytes,
+                rgba_bytes,
+                ..
+            } => self.record_png_image(width, height, &png_bytes, rgba_bytes.as_deref()),
+            ClipboardCapture::Text { text, .. } => self.record_text(&text),
+        }
+    }
+
+    /// 统一将历史条目写回系统剪贴板（供 clipboardHistory.copy / paste 及后续扩展动作复用）
+    pub fn restore_item_to_clipboard(&self, id: &str) -> LukitResult<ClipboardHistoryItem> {
+        let item = self
+            .get_item(id)?
+            .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
+
+        match item.kind.as_str() {
+            "image" => {
+                let (_, _, png_bytes) = self.get_image_bytes(id, false)?;
+                let (w, h, rgba) = decode_png_bytes_to_rgba(&png_bytes)?;
+                let mut clipboard =
+                    arboard::Clipboard::new().map_err(|e| LukitError::Clipboard(e.to_string()))?;
+                clipboard
+                    .set_image(arboard::ImageData {
+                        width: w as usize,
+                        height: h as usize,
+                        bytes: Cow::Owned(rgba),
+                    })
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            }
+            "files" => {
+                let existing_paths: Vec<String> = item
+                    .files
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .filter(|p| std::path::Path::new(p).exists())
+                    .collect();
+                if existing_paths.is_empty() {
+                    return Err(LukitError::Clipboard(
+                        "该记录关联的文件已不存在或已被移动".into(),
+                    ));
+                }
+                write_clipboard_files_native(&existing_paths)?;
+            }
+            _ => {
+                if let Some(ref text) = item.text {
+                    let mut clipboard = arboard::Clipboard::new()
+                        .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+                    clipboard
+                        .set_text(text.clone())
+                        .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+                }
+            }
+        }
+
+        Ok(item)
     }
 
     pub fn list(
@@ -523,6 +988,11 @@ impl ClipboardHistoryStore {
                         .text
                         .as_deref()
                         .map_or(false, |t| t.to_lowercase().contains(&q))
+                    || item.files.iter().any(|f| {
+                        f.name.to_lowercase().contains(&q)
+                            || f.path.to_lowercase().contains(&q)
+                            || f.ext.to_lowercase().contains(&q)
+                    })
             })
             .take(limit)
             .cloned()
@@ -539,13 +1009,25 @@ impl ClipboardHistoryStore {
             .get_item(id)?
             .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
         let file = if prefer_thumb {
-            item.thumb_file.or(item.image_file)
+            item.thumb_file.clone().or_else(|| item.image_file.clone())
         } else {
-            item.image_file
+            item.image_file.clone().or_else(|| item.thumb_file.clone())
+        };
+        if let Some(f) = file {
+            let bytes = fs::read(self.paths.clipboard_history_images_dir().join(f))?;
+            return Ok((item.width.unwrap_or(0), item.height.unwrap_or(0), bytes));
         }
-        .ok_or_else(|| LukitError::InvalidPluginAction("该剪贴板记录不是图片类型".into()))?;
-        let bytes = fs::read(self.paths.clipboard_history_images_dir().join(file))?;
-        Ok((item.width.unwrap_or(0), item.height.unwrap_or(0), bytes))
+        if item.kind == "files"
+            && item.files.len() == 1
+            && !item.files[0].is_dir
+            && item.files[0].ext.eq_ignore_ascii_case("png")
+        {
+            let bytes = fs::read(&item.files[0].path)?;
+            return Ok((item.width.unwrap_or(0), item.height.unwrap_or(0), bytes));
+        }
+        Err(LukitError::InvalidPluginAction(
+            "该剪贴板记录不是图片类型".into(),
+        ))
     }
 
     pub fn get_image_base64(&self, id: &str, prefer_thumb: bool) -> LukitResult<(u32, u32, String)> {
@@ -630,21 +1112,22 @@ impl ClipboardHistoryStore {
         &self,
         width: u32,
         height: u32,
-        rgba: &[u8],
+        png_bytes: &[u8],
+        rgba: Option<&[u8]>,
+        content_hash: String,
     ) -> Option<(String, ClipboardAttachment)> {
-        let png_bytes = rgba_to_png_bytes(width, height, rgba).ok()?;
-        if png_bytes.len() > MAX_IMAGE_BYTES {
+        if png_bytes.is_empty() || png_bytes.len() > MAX_IMAGE_BYTES {
             return None;
         }
-        let thumb_bytes = downscale_rgba_thumbnail(width, height, rgba, 96)
+        let thumb_bytes = rgba
+            .and_then(|raw| downscale_rgba_thumbnail(width, height, raw, 96))
             .and_then(|(tw, th, tr)| rgba_to_png_bytes(tw, th, &tr).ok())
-            .unwrap_or_else(|| png_bytes.clone());
-        let data_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&png_bytes));
+            .unwrap_or_else(|| png_bytes.to_vec());
+        let data_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png_bytes));
         let thumb_data_url = format!(
             "data:image/png;base64,{}",
             BASE64_STANDARD.encode(&thumb_bytes)
         );
-        let img_png_hash = sha256_hex(&png_bytes);
         let file_path = self
             .items
             .lock()
@@ -652,13 +1135,19 @@ impl ClipboardHistoryStore {
             .and_then(|guard| {
                 guard
                     .iter()
-                    .find(|it| it.kind == "image" && it.content_hash == img_png_hash)
+                    .find(|it| it.kind == "image" && it.content_hash == content_hash)
                     .and_then(|it| it.image_file.clone())
             })
-            .map(|f| self.paths.clipboard_history_images_dir().join(f).to_string_lossy().to_string());
+            .map(|f| {
+                self.paths
+                    .clipboard_history_images_dir()
+                    .join(f)
+                    .to_string_lossy()
+                    .to_string()
+            });
 
         Some((
-            hash_clipboard_image(rgba),
+            content_hash,
             ClipboardAttachment::Image {
                 width,
                 height,
@@ -669,25 +1158,35 @@ impl ClipboardHistoryStore {
         ))
     }
 
-    /// 读取当前系统剪贴板快照（优先级：文件 CF_HDROP > 非空文本 > 图片）
+    /// 复用统一剪贴板采集器读取当前快照（优先级：文件 CF_HDROP > 图片 CF_DIB/PNG > 非空文本）
     fn read_clipboard_snapshot(&self) -> Option<(String, ClipboardAttachment)> {
-        let files = read_clipboard_files_native();
-        if !files.is_empty() {
-            let h = hash_clipboard_files(&files);
-            return Some((h, ClipboardAttachment::Files { files }));
-        }
-
-        let mut clipboard = arboard::Clipboard::new().ok()?;
-        if let Ok(text) = clipboard.get_text() {
-            if !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES {
-                let h = hash_clipboard_text(&text);
-                return Some((h, ClipboardAttachment::Text { text }));
+        match capture_system_clipboard() {
+            ClipboardReadOutcome::Captured(ClipboardCapture::Files {
+                files,
+                content_hash,
+            }) => Some((content_hash, ClipboardAttachment::Files { files })),
+            ClipboardReadOutcome::Captured(ClipboardCapture::Image {
+                width,
+                height,
+                png_bytes,
+                rgba_bytes,
+                content_hash,
+            }) => self.build_image_attachment(
+                width,
+                height,
+                &png_bytes,
+                rgba_bytes.as_deref(),
+                content_hash,
+            ),
+            ClipboardReadOutcome::Captured(ClipboardCapture::Text { text, content_hash }) => {
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some((content_hash, ClipboardAttachment::Text { text }))
+                }
             }
+            ClipboardReadOutcome::Empty | ClipboardReadOutcome::Busy => None,
         }
-        if let Ok(img) = clipboard.get_image() {
-            return self.build_image_attachment(img.width as u32, img.height as u32, &img.bytes);
-        }
-        None
     }
 
     /// 显式读取当前剪贴板附件（供搜索框主动 Ctrl+V 粘贴文件或图片时调用，不受时间窗与已消费限制）
@@ -723,108 +1222,75 @@ impl ClipboardHistoryStore {
     }
 }
 
-/// 启动 Rust 宿主级剪贴板后台监听线程（仅在内容哈希变化时写盘，空闲零磁盘 IO；同步跟踪文件/图片/文本哈希供自动填充）
+/// 启动 Rust 宿主级剪贴板后台监听线程（仅在内容哈希变化时写盘，空闲零磁盘 IO；同步采集文件/图片/文本并支持占锁重试）
 pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore, app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("lukit-clipboard-watcher".into())
         .spawn(move || {
-            let mut last_files_hash = String::new();
-            let mut last_text_hash = String::new();
-            let mut last_img_hash = String::new();
+            let mut last_captured_hash = String::new();
             // 启动时先记录已有剪贴板哈希作为陈旧种子，防止应用启动前很久复制的内容干扰首次搜索
-            let initial_files = read_clipboard_files_native();
-            if !initial_files.is_empty() {
-                let h = hash_clipboard_files(&initial_files);
-                last_files_hash = h.clone();
-                store.note_clipboard_observed(h, true);
-            } else if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                if let Ok(text) = clipboard.get_text() {
-                    if !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES {
-                        let h = hash_clipboard_text(&text);
-                        last_text_hash = h.clone();
-                        store.note_clipboard_observed(h, true);
-                    } else {
-                        store.note_clipboard_observed(String::new(), true);
-                    }
-                } else if let Ok(img) = clipboard.get_image() {
-                    let h = hash_clipboard_image(&img.bytes);
-                    last_img_hash = h.clone();
+            match capture_system_clipboard() {
+                ClipboardReadOutcome::Captured(cap) => {
+                    let h = cap.content_hash().to_string();
+                    last_captured_hash = h.clone();
                     store.note_clipboard_observed(h, true);
-                } else {
+                }
+                ClipboardReadOutcome::Empty | ClipboardReadOutcome::Busy => {
                     store.note_clipboard_observed(String::new(), true);
                 }
-            } else {
-                store.note_clipboard_observed(String::new(), true);
             }
             #[cfg(target_os = "windows")]
             let mut last_seq: u32 = unsafe {
                 windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
             };
+            let mut busy_retries: u8 = 0;
 
             loop {
                 #[cfg(target_os = "windows")]
+                let current_seq: u32 = unsafe {
+                    windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+                };
+                #[cfg(target_os = "windows")]
                 {
-                    let seq = unsafe {
-                        windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
-                    };
-                    if seq != 0 && seq == last_seq {
+                    if current_seq != 0 && current_seq == last_seq {
+                        busy_retries = 0;
                         std::thread::sleep(Duration::from_millis(650));
                         continue;
                     }
-                    last_seq = seq;
                 }
 
-                let files = read_clipboard_files_native();
-                if !files.is_empty() {
-                    let h = hash_clipboard_files(&files);
-                    if h != last_files_hash {
-                        last_files_hash = h.clone();
-                        store.note_clipboard_observed(h, false);
+                match capture_system_clipboard() {
+                    ClipboardReadOutcome::Busy => {
+                        // 剪贴板正被其他进程占锁（如截图工具刚写入）：不推进 last_seq，短退避后自动重试
+                        busy_retries = busy_retries.saturating_add(1);
+                        let sleep_ms = if busy_retries <= 5 { 150 } else { 650 };
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                        continue;
                     }
-                    std::thread::sleep(Duration::from_millis(650));
-                    continue;
-                }
-
-                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    if let Ok(text) = clipboard.get_text() {
-                        if !text.is_empty() && text.len() <= MAX_TEXT_BYTES {
-                            let h = hash_clipboard_text(&text);
-                            if h != last_text_hash {
-                                last_text_hash = h.clone();
-                                store.note_clipboard_observed(h, false);
-                                if let Ok(Some(item)) = store.record_text(&text) {
-                                    crate::window::broadcast_clipboard_changed(
-                                        &app,
-                                        &item.id,
-                                        &item.kind,
-                                        item.updated_at,
-                                    );
-                                }
-                            }
+                    ClipboardReadOutcome::Empty => {
+                        busy_retries = 0;
+                        #[cfg(target_os = "windows")]
+                        {
+                            last_seq = current_seq;
                         }
-                    } else if let Ok(img) = clipboard.get_image() {
-                        let raw_hash = hash_clipboard_image(&img.bytes);
-                        if raw_hash != last_img_hash {
-                            last_img_hash = raw_hash.clone();
-                            store.note_clipboard_observed(raw_hash, false);
-                            if let Ok(png_bytes) = rgba_to_png_bytes(
-                                img.width as u32,
-                                img.height as u32,
-                                &img.bytes,
-                            ) {
-                                if let Ok(Some(item)) = store.record_png_image(
-                                    img.width as u32,
-                                    img.height as u32,
-                                    &png_bytes,
-                                    Some(&img.bytes),
-                                ) {
-                                    crate::window::broadcast_clipboard_changed(
-                                        &app,
-                                        &item.id,
-                                        &item.kind,
-                                        item.updated_at,
-                                    );
-                                }
+                    }
+                    ClipboardReadOutcome::Captured(capture) => {
+                        busy_retries = 0;
+                        #[cfg(target_os = "windows")]
+                        {
+                            last_seq = current_seq;
+                        }
+                        let h = capture.content_hash().to_string();
+                        if h != last_captured_hash {
+                            last_captured_hash = h.clone();
+                            store.note_clipboard_observed(h, false);
+                            if let Ok(Some(item)) = store.record_capture(capture) {
+                                crate::window::broadcast_clipboard_changed(
+                                    &app,
+                                    &item.id,
+                                    &item.kind,
+                                    item.updated_at,
+                                );
                             }
                         }
                     }
@@ -925,6 +1391,38 @@ mod tests {
         let (remaining, _) = store.list(10, 0, None).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, b.id);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_clipboard_history_files_record_dedup_and_search() {
+        let tmp = std::env::temp_dir().join(format!("lukit_cb_files_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = LukitPaths::from_root(tmp.clone());
+        let store = ClipboardHistoryStore::load_or_init(paths);
+
+        let files = vec![
+            ClipboardFileEntry::from_path(r"C:\docs\quarterly_report.pdf"),
+            ClipboardFileEntry::from_path(r"C:\docsudget.xlsx"),
+        ];
+        let item = store.record_files(files.clone()).unwrap().unwrap();
+        assert_eq!(item.kind, "files");
+        assert_eq!(item.files.len(), 2);
+        assert_eq!(item.preview, "quarterly_report.pdf 等 2 个文件");
+
+        // 相同文件列表去重
+        let dup = store.record_files(files).unwrap().unwrap();
+        assert_eq!(item.id, dup.id);
+
+        // 按扩展名与文件名检索
+        let hits = store.search("xlsx", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, item.id);
+
+        let (only_files, total) = store.list(10, 0, Some("files")).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(only_files[0].id, item.id);
 
         let _ = fs::remove_dir_all(&tmp);
     }
