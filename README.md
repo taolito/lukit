@@ -20,7 +20,7 @@
 Lukit 基于 **Rust + Tauri v2 + React + TypeScript** 构建，遵循 Windows 11 **Fluent Design 2（WinUI 3）** 视觉与交互规范。它将**毫秒级本地应用检索**、**智能剪贴板胶囊**、**安全隔离的插件沙箱与官方插件商店**、**页面级全局快捷键**以及**端到端加密的 WebDAV 三方合并同步**融为一体，所有数据明文或加密存放于 `~/.lukit/`，无需账号即可完整使用。
 
 <p align="center">
-  <img src="docs/images/lukit-launcher-overview.jpg" alt="Lukit 主搜索框与 7 列应用插件网格" width="100%" />
+  <img src="docs/images/lukit-launcher-overview.webp" alt="Lukit 主搜索框与 7 列应用插件网格" width="100%" />
 </p>
 
 ## 界面与核心特性
@@ -35,7 +35,7 @@ Lukit 基于 **Rust + Tauri v2 + React + TypeScript** 构建，遵循 Windows 11
 ### 2. 官方插件商店、声明式页面与沙箱安全
 
 <p align="center">
-  <img src="docs/images/lukit-plugin-store.jpg" alt="Lukit 官方插件商店、沙箱权限与页面级全局快捷键" width="100%" />
+  <img src="docs/images/lukit-plugin-store.webp" alt="Lukit 官方插件商店、沙箱权限与页面级全局快捷键" width="100%" />
 </p>
 
 - **官方社区插件商店**：内置 `taolito/lukit-store` 官方源与本地 ZIP 导入，全链路校验 **SHA-256** 完整性并防御 Zip Slip 路径穿越，支持静默自动更新。
@@ -46,7 +46,7 @@ Lukit 基于 **Rust + Tauri v2 + React + TypeScript** 构建，遵循 Windows 11
 ### 3. 自定义独立窗口与 WebDAV 端到端加密同步
 
 <p align="center">
-  <img src="docs/images/lukit-window-and-sync.jpg" alt="Lukit 贴边独立窗口与 WebDAV AES-256-GCM 端到端加密同步" width="100%" />
+  <img src="docs/images/lukit-settings-sync.webp" alt="Lukit Fluent 2 软件设置、主题材质与 WebDAV AES-256-GCM 端到端加密同步" width="100%" />
 </p>
 
 - **灵活的独立窗口几何引擎**：支持 `custom`（贴边抽屉、居中面板、鼠标随行小窗）、`fullscreen-overlay`（全屏透明取色/截图遮罩）与 `floating`（常驻悬浮窗）三种模式；可声明屏幕百分比宽高（`widthPercent` / `heightPercent`）、九宫格或 `cursor` 锚点以及 `reusable: true` 实例复用，实现零延迟秒开。
