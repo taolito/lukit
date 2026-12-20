@@ -1,100 +1,65 @@
 # @taolito/lukit-plugin-sdk
 
-零外部依赖的 [Lukit](https://github.com/taolito/lukit) 沙箱插件客户端 SDK 与官方插件脚手架 CLI，支持 TypeScript / ESM、零构建浏览器脚本以及一键生成插件工程模板。
+零依赖的 Lukit 插件开发 SDK（TypeScript / JavaScript）与插件脚手架 CLI，支持本地开发运行自动注册热重载与发布自动注册官方插件商店。
 
-## 1. 快速新建插件项目（脚手架 CLI）
-
-### 方式 A：全局安装后运行命令
+## 安装与创建插件模板
 
 ```bash
+# 直接使用 npx 创建（无需全局安装）
+npx @taolito/lukit-plugin-sdk create my-tool
+
+# 或全局安装后使用
 npm install -g @taolito/lukit-plugin-sdk
-
-# 交互式创建插件项目
-lukit-plugin create my-plugin
-# 或使用等价命令
-create-lukit-plugin my-plugin
+lukit-plugin create my-tool
+create-lukit-plugin my-tool -t react-ts -n "我的工具" -c tool,my --category dev -y
 ```
 
-### 方式 B：无需安装直接运行
+内置 3 套模板：
+- `vanilla`：零构建原生 HTML / JS / CSS，开箱即用；
+- `vite-ts`：Vite + TypeScript，完整 SDK 类型提示；
+- `react-ts`：Vite + React + TypeScript。
+
+## 本地运行自动注册与热重载
+
+在插件项目目录执行：
 
 ```bash
-npx @taolito/lukit-plugin-sdk create my-plugin
+npm run dev
+# 或全局命令
+lukit-plugin dev
 ```
 
-### 支持的模板
+执行后将自动完成：
+1. 将插件文件同步到 `~/.lukit/plugins/<id>/`（自动保留 `data.json`、`sync-data.json`、`secrets.vault.json`、`blobs/` 等用户数据）；
+2. 自动把 `<id>` 写入 `~/.lukit/community-plugins.json`；
+3. 持续监听源码/构建产物改动；运行中的 Lukit 宿主会在 ~1.5 秒内自动热重载插件并刷新商店「已安装」列表。
 
-| 模板 | 说明 |
-| --- | --- |
-| `vanilla`（默认） | 零构建原生 HTML/CSS/JS，内置 `lukit-sdk.js`，直接打 `.zip` 即可导入 Lukit |
-| `vite-ts` | Vite + TypeScript，完整 `@taolito/lukit-plugin-sdk` 类型提示与一键打包脚本 |
-| `react-ts` | Vite + React + TypeScript，预置 Fluent 2 深浅色自适应样式与一键打包脚本 |
-
-### 非交互式参数示例
+取消本地注册：
 
 ```bash
-lukit-plugin create json-tool \
-  --template react-ts \
-  --name "JSON 格式化" \
-  --desc "快速校验、格式化与压缩 JSON" \
-  --author your-name \
-  --cmd json,fmt \
-  --window embedded \
-  --yes
+npm run unlink
+# 或保留用户运行时数据
+lukit-plugin unlink --keep-data
 ```
 
-查看全部参数：
+## 发布自动注册到官方插件商店（防重复 PR）
 
-```bash
-lukit-plugin --help
-```
+每个新建模板都内置了 `.github/workflows/release-and-register.yml`：
+1. 推送 `v*` 标签后自动打包 `.zip` 并创建/更新 GitHub Release；
+2. 若配置了 `LUKIT_STORE_TOKEN` Repository Secret，会自动检查 `taolito/lukit-store/registry.json`：
+   - **已在商店注册**（匹配 `id` 或 `repo`）：跳过提 PR，并尝试触发商店同步；
+   - **已有待合并注册 PR**：跳过提 PR，避免重复；
+   - **首次发布**：自动创建分支（或外部作者自动 Fork）并向 `taolito/lukit-store` 发起单个注册 PR。
 
-## 2. 在插件中使用 SDK
-
-### TypeScript / Vite / React 项目
-
-```bash
-npm install @taolito/lukit-plugin-sdk
-```
+## SDK 基础用法
 
 ```ts
 import { createLukitClient } from "@taolito/lukit-plugin-sdk";
 
 const lukit = createLukitClient();
-
 lukit.onThemeChange((theme) => {
   document.documentElement.dataset.theme = theme.resolvedTheme;
 });
-
-lukit.onInput((value) => {
-  console.log("Search bar input:", value);
-});
-
 const { text } = await lukit.clipboard.read();
-await lukit.ui.notify(`已读取剪贴板（${text.length} 字）`);
+await lukit.ui.notify(`已读取：${text}`);
 ```
-
-### 零构建原生 HTML 插件
-
-```html
-<script src="./lukit-sdk.js"></script>
-<script>
-  const lukit = window.LukitSDK.createClient();
-  lukit.clipboard.read().then(({ text }) => console.log(text));
-</script>
-```
-
-## 3. 打包并在 Lukit 中调试
-
-在生成的插件目录中运行：
-
-```bash
-npm run pack
-```
-
-会输出 `<plugin-id>-v<version>.zip` 并在终端打印其 `SHA-256` 校验值：
-- 在 Lukit「插件商店 → 导入本地插件包」中直接选择 `.zip` 即可安装与热重载调试；
-- 提交到 `lukit-store` 时可直接填入该 `SHA-256`。
-
-## License
-
-MIT

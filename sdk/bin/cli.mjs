@@ -9,9 +9,11 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import readline from "node:readline/promises";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -23,33 +25,75 @@ const SDK_PKG = JSON.parse(
 
 const VALID_TEMPLATES = ["vanilla", "vite-ts", "react-ts"];
 const VALID_WINDOWS = ["embedded", "custom"];
+const VALID_CATEGORIES = ["dev", "productivity", "design"];
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const PRESERVED_RUNTIME_ENTRIES = new Set([
+  "data.json",
+  "sync-data.json",
+  "secrets.vault.json",
+  "blobs",
+]);
+const VANILLA_EXCLUDE_NAMES = new Set([
+  "node_modules",
+  ".git",
+  ".github",
+  ".vscode",
+  ".idea",
+  "release",
+  "dist",
+  "scripts",
+  "src",
+  "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "tsconfig.json",
+  "README.md",
+  ".gitignore",
+  ".DS_Store",
+  "Thumbs.db",
+]);
 
 function printHelp() {
   console.log(`
-@taolito/lukit-plugin-sdk v${SDK_PKG.version} — Lukit 插件模板快速创建工具
+@taolito/lukit-plugin-sdk v${SDK_PKG.version} — Lukit 插件模板创建与本地热重载工具
 
 用法:
-  lukit-plugin create [plugin-id] [options]
-  lukit-plugin init [plugin-id] [options]
-  create-lukit-plugin [plugin-id] [options]
+  lukit-plugin create [plugin-id] [options]   创建新插件项目（自带本地热重载与商店自动注册 Action）
+  lukit-plugin dev [options]                  运行后自动注册到本地 Lukit 并监听改动热重载
+  lukit-plugin link [options]                 单次同步并注册当前插件到本地 Lukit
+  lukit-plugin unlink [plugin-id] [options]   从本地 Lukit 取消注册并移除开发插件
+  create-lukit-plugin [plugin-id] [options]   等同于 lukit-plugin create
 
-选项:
+create 选项:
   -t, --template <type>   模板类型: vanilla (默认) | vite-ts | react-ts
   -d, --dir <path>        输出目录（默认与 plugin-id 同名）
   -n, --name <title>      插件展示名称（如 "JSON 格式化"）
       --desc <text>       插件简介
   -a, --author <name>     作者名（默认 "your-name"）
   -c, --cmd <a,b>         触发关键词，逗号分隔（默认使用 plugin-id）
+      --category <cat>    商店分类: productivity (默认) | dev | design
   -w, --window <mode>     窗口模式: embedded (默认内嵌) | custom (独立浮窗)
   -y, --yes               跳过交互提示，使用参数与默认值直接生成
   -f, --force             允许写入非空目标目录
+
+dev / link / unlink 选项:
+  -d, --dir <path>        插件项目根目录（默认当前目录）
+      --source <path>     指定同步源目录（默认 Vite 为 dist，原生模板为项目根目录）
+      --lukit-home <path> 指定 Lukit 数据目录（默认 $LUKIT_HOME 或 ~/.lukit）
+      --once              仅同步注册一次后退出，不持续监听
+      --no-build          跳过 Vite 构建，直接同步已有产物
+      --keep-data         unlink 时保留 data.json / blobs 等用户运行时数据
+
+通用选项:
   -v, --version           显示版本号
   -h, --help              显示帮助信息
 
 示例:
   lukit-plugin create my-tool
-  lukit-plugin create json-tool -t react-ts -n "JSON 格式化" -c json,fmt -y
+  lukit-plugin create json-tool -t react-ts -n "JSON 格式化" -c json,fmt --category dev -y
+  lukit-plugin dev
+  lukit-plugin unlink
 `);
 }
 
@@ -68,14 +112,20 @@ function parseArgs(argv) {
     command: "create",
     id: "",
     dir: "",
+    source: "",
+    lukitHome: "",
     template: "",
     name: "",
     desc: "",
     author: "",
+    category: "",
     cmds: [],
     windowMode: "",
     yes: false,
     force: false,
+    once: false,
+    noBuild: false,
+    keepData: false,
     help: false,
     version: false,
   };
@@ -91,10 +141,22 @@ function parseArgs(argv) {
       opts.yes = true;
     } else if (arg === "-f" || arg === "--force") {
       opts.force = true;
+    } else if (arg === "--once") {
+      opts.once = true;
+    } else if (arg === "--no-build") {
+      opts.noBuild = true;
+    } else if (arg === "--keep-data") {
+      opts.keepData = true;
     } else if (arg === "-t" || arg === "--template") {
       opts.template = String(argv[++i] || "").trim();
     } else if (arg === "-d" || arg === "--dir") {
       opts.dir = String(argv[++i] || "").trim();
+    } else if (arg === "--source") {
+      opts.source = String(argv[++i] || "").trim();
+    } else if (arg === "--lukit-home") {
+      opts.lukitHome = String(argv[++i] || "").trim();
+    } else if (arg === "--category") {
+      opts.category = String(argv[++i] || "").trim();
     } else if (arg === "-n" || arg === "--name") {
       opts.name = String(argv[++i] || "").trim();
     } else if (arg === "--desc" || arg === "--description") {
@@ -121,6 +183,9 @@ function parseArgs(argv) {
     const first = positionals[0].toLowerCase();
     if (first === "create" || first === "init" || first === "new") {
       opts.command = "create";
+      if (positionals[1]) opts.id = positionals[1];
+    } else if (first === "dev" || first === "link" || first === "unlink") {
+      opts.command = first;
       if (positionals[1]) opts.id = positionals[1];
     } else if (first === "help") {
       opts.help = true;
@@ -149,6 +214,7 @@ async function promptConfig(opts) {
       name: opts.name || id,
       desc: opts.desc || "Lukit 沙箱扩展插件",
       author: opts.author || "your-name",
+      category: VALID_CATEGORIES.includes(opts.category) ? opts.category : "productivity",
       cmds: opts.cmds.length > 0 ? opts.cmds : [id],
       windowMode,
     };
@@ -210,6 +276,9 @@ async function promptConfig(opts) {
       windowMode = winPick === "custom" ? "custom" : "embedded";
     }
 
+    const category = VALID_CATEGORIES.includes(opts.category)
+      ? opts.category
+      : "productivity";
     const dir = opts.dir || id;
     return {
       id,
@@ -218,6 +287,7 @@ async function promptConfig(opts) {
       name,
       desc,
       author,
+      category,
       cmds: cmds.length > 0 ? cmds : [id],
       windowMode,
     };
@@ -549,6 +619,9 @@ function buildVanillaFiles(cfg) {
     private: true,
     type: "module",
     scripts: {
+      dev: "node scripts/dev.mjs",
+      link: "node scripts/dev.mjs --once",
+      unlink: "node scripts/dev.mjs --unlink",
       pack: "node scripts/pack.mjs",
     },
   };
@@ -703,7 +776,9 @@ notifyBtn.addEventListener("click", async () => {
     "settings.html": buildSettingsHtml(cfg, true),
     "lukit-sdk.js": browserSdk,
     "package.json": `${JSON.stringify(pkg, null, 2)}\n`,
+    "scripts/dev.mjs": buildVanillaDevScript(),
     "scripts/pack.mjs": buildPackScript(false),
+    ".github/workflows/release-and-register.yml": buildReleaseAndRegisterWorkflow(cfg, false),
   };
 }
 
@@ -714,7 +789,10 @@ function buildViteTsFiles(cfg) {
     private: true,
     type: "module",
     scripts: {
-      dev: "vite",
+      dev: "lukit-plugin dev",
+      "dev:web": "vite",
+      link: "lukit-plugin link",
+      unlink: "lukit-plugin unlink",
       build: "tsc --noEmit && vite build",
       pack: "npm run build && node scripts/pack.mjs",
     },
@@ -909,6 +987,7 @@ h1 { margin: 0; font-size: 16px; font-weight: 600; }
     "tsconfig.json": `${JSON.stringify(tsconfig, null, 2)}\n`,
     "vite.config.ts": viteConfig,
     "scripts/pack.mjs": buildPackScript(true),
+    ".github/workflows/release-and-register.yml": buildReleaseAndRegisterWorkflow(cfg, true),
   };
 }
 
@@ -919,7 +998,10 @@ function buildReactTsFiles(cfg) {
     private: true,
     type: "module",
     scripts: {
-      dev: "vite",
+      dev: "lukit-plugin dev",
+      "dev:web": "vite",
+      link: "lukit-plugin link",
+      unlink: "lukit-plugin unlink",
       build: "tsc --noEmit && vite build",
       pack: "npm run build && node scripts/pack.mjs",
     },
@@ -1149,7 +1231,694 @@ h1 { margin: 0; font-size: 16px; font-weight: 600; }
     "tsconfig.json": `${JSON.stringify(tsconfig, null, 2)}\n`,
     "vite.config.ts": viteConfig,
     "scripts/pack.mjs": buildPackScript(true),
+    ".github/workflows/release-and-register.yml": buildReleaseAndRegisterWorkflow(cfg, true),
   };
+}
+
+function buildVanillaDevScript() {
+  return `#!/usr/bin/env node
+/**
+ * 零依赖本地开发脚本：自动同步当前插件至 ~/.lukit/plugins/<id> 并注册到 community-plugins.json
+ * 运行后 Lukit 客户端会在 ~1.5 秒内自动热重载，无需重启或手动导入 .zip。
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+
+const ROOT = process.cwd();
+const ARGS = new Set(process.argv.slice(2));
+const LUKIT_HOME = process.env.LUKIT_HOME || path.join(os.homedir(), ".lukit");
+const PRESERVED = new Set(["data.json", "sync-data.json", "secrets.vault.json", "blobs"]);
+const EXCLUDED = new Set([
+  "node_modules", ".git", ".github", ".vscode", ".idea", "release", "dist",
+  "scripts", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+  "README.md", ".gitignore", ".DS_Store", "Thumbs.db",
+]);
+
+function readManifest() {
+  const raw = fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8");
+  const m = JSON.parse(raw);
+  if (!m.id || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(m.id)) {
+    throw new Error(\`无效的 manifest.json id: \${m.id}\`);
+  }
+  return m;
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = \`\${filePath}.tmp-\${process.pid}-\${Date.now()}\`;
+  fs.writeFileSync(tmp, \`\${JSON.stringify(data, null, 2)}\\n\`, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+function updateCommunityPlugins(id, enabled) {
+  const file = path.join(LUKIT_HOME, "community-plugins.json");
+  let list = [];
+  if (fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (Array.isArray(parsed)) list = parsed.filter((x) => typeof x === "string");
+    } catch {}
+  }
+  const has = list.includes(id);
+  if (enabled && !has) {
+    list.push(id);
+    writeJsonAtomic(file, list);
+    return true;
+  }
+  if (!enabled && has) {
+    list = list.filter((x) => x !== id);
+    writeJsonAtomic(file, list);
+    return true;
+  }
+  return false;
+}
+
+function collectFiles(dir, rel = "") {
+  const out = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (EXCLUDED.has(ent.name) || PRESERVED.has(ent.name) || ent.name.endsWith(".zip")) continue;
+    const nextRel = rel ? \`\${rel}/\${ent.name}\` : ent.name;
+    const abs = path.join(dir, ent.name);
+    if (ent.isDirectory()) out.push(...collectFiles(abs, nextRel));
+    else if (ent.isFile()) out.push(nextRel);
+  }
+  return out;
+}
+
+function removeStaleFiles(targetDir, validSet, rel = "") {
+  if (!fs.existsSync(targetDir)) return;
+  for (const ent of fs.readdirSync(targetDir, { withFileTypes: true })) {
+    if (!rel && PRESERVED.has(ent.name)) continue;
+    const nextRel = rel ? \`\${rel}/\${ent.name}\` : ent.name;
+    const abs = path.join(targetDir, ent.name);
+    if (ent.isDirectory()) {
+      removeStaleFiles(abs, validSet, nextRel);
+      if (fs.readdirSync(abs).length === 0) fs.rmdirSync(abs);
+    } else if (!validSet.has(nextRel)) {
+      fs.unlinkSync(abs);
+    }
+  }
+}
+
+function syncOnce() {
+  const manifest = readManifest();
+  const targetDir = path.join(LUKIT_HOME, "plugins", manifest.id);
+  fs.mkdirSync(targetDir, { recursive: true });
+  const files = collectFiles(ROOT);
+  const validSet = new Set(files);
+  removeStaleFiles(targetDir, validSet);
+  for (const rel of files) {
+    if (rel === "manifest.json") continue;
+    const dst = path.join(targetDir, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, rel), dst);
+  }
+  if (validSet.has("manifest.json")) {
+    fs.copyFileSync(path.join(ROOT, "manifest.json"), path.join(targetDir, "manifest.json"));
+  }
+  const newlyRegistered = updateCommunityPlugins(manifest.id, true);
+  const now = new Date().toLocaleTimeString();
+  console.log(\`[\${now}] ✅ 已同步 \${manifest.id} v\${manifest.version || "0.1.0"} -> \${targetDir}\${newlyRegistered ? "（已自动注册到 Lukit）" : ""}\`);
+}
+
+if (ARGS.has("--unlink")) {
+  const manifest = readManifest();
+  updateCommunityPlugins(manifest.id, false);
+  const targetDir = path.join(LUKIT_HOME, "plugins", manifest.id);
+  if (fs.existsSync(targetDir)) {
+    fs.rmSync(targetDir, { recursive: true, force: true });
+  }
+  console.log(\`✅ 已从本地 Lukit 取消注册并移除 \${manifest.id}\`);
+  process.exit(0);
+}
+
+syncOnce();
+if (ARGS.has("--once")) process.exit(0);
+
+console.log("👀 正在监听文件变更，保存后 Lukit 将自动热重载（按 Ctrl+C 退出）...");
+let timer = null;
+const scheduleSync = () => {
+  if (timer) clearTimeout(timer);
+  timer = setTimeout(() => {
+    try {
+      syncOnce();
+    } catch (err) {
+      console.error("同步失败:", err instanceof Error ? err.message : String(err));
+    }
+  }, 250);
+};
+fs.watch(ROOT, { recursive: process.platform === "win32" || process.platform === "darwin" }, (_evt, filename) => {
+  if (!filename) return;
+  const top = String(filename).split(/[\\\\/]/)[0];
+  if (EXCLUDED.has(top) || PRESERVED.has(top)) return;
+  scheduleSync();
+});
+`;
+}
+
+function buildReleaseAndRegisterWorkflow(cfg, needsInstall) {
+  const category = VALID_CATEGORIES.includes(cfg.category) ? cfg.category : "productivity";
+  const installStep = needsInstall
+    ? `      - name: Install dependencies
+        run: npm ci || npm install
+`
+    : "";
+  return `name: Release & Auto-Register to Lukit Store
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      category:
+        description: "Lukit 插件商店分类 (dev | productivity | design)"
+        required: false
+        default: "${category}"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Pack & GitHub Release
+    runs-on: ubuntu-latest
+    outputs:
+      plugin_id: \${{ steps.pack.outputs.plugin_id }}
+      version: \${{ steps.pack.outputs.version }}
+      category: \${{ steps.pack.outputs.category }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+${installStep}      - name: Pack plugin archive
+        id: pack
+        shell: bash
+        run: |
+          npm run pack
+          PLUGIN_ID=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("manifest.json","utf8")).id)')
+          VERSION=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("manifest.json","utf8")).version)')
+          ZIP_PATH="release/\${PLUGIN_ID}-v\${VERSION}.zip"
+          if [ ! -f "$ZIP_PATH" ]; then
+            echo "::error::未找到插件压缩包: $ZIP_PATH"
+            exit 1
+          fi
+          SHA256=$(sha256sum "$ZIP_PATH" | awk '{print $1}')
+          CATEGORY="\${{ github.event.inputs.category || '${category}' }}"
+          echo "plugin_id=$PLUGIN_ID" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "zip_path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "category=$CATEGORY" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: \${{ github.token }}
+          TAG_NAME: \${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.pack.outputs.version) }}
+          ZIP_PATH: \${{ steps.pack.outputs.zip_path }}
+          SHA256: \${{ steps.pack.outputs.sha256 }}
+          PLUGIN_ID: \${{ steps.pack.outputs.plugin_id }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$ZIP_PATH" --clobber
+          else
+            gh release create "$TAG_NAME" "$ZIP_PATH" \\
+              --title "\${PLUGIN_ID} \${TAG_NAME}" \\
+              --notes "SHA-256: \`\${SHA256}\`"
+          fi
+
+  register-to-store:
+    name: Auto-Register to taolito/lukit-store (Idempotent)
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Register plugin if not already in store
+        env:
+          LUKIT_STORE_TOKEN: \${{ secrets.LUKIT_STORE_TOKEN }}
+          STORE_REPO: taolito/lukit-store
+          PLUGIN_ID: \${{ needs.release.outputs.plugin_id }}
+          PLUGIN_REPO: \${{ github.repository }}
+          PLUGIN_CATEGORY: \${{ needs.release.outputs.category }}
+        run: |
+          node - << 'EOF'
+          const token = (process.env.LUKIT_STORE_TOKEN || "").trim();
+          const storeRepo = process.env.STORE_REPO || "taolito/lukit-store";
+          const pluginId = (process.env.PLUGIN_ID || "").trim();
+          const pluginRepo = (process.env.PLUGIN_REPO || "").trim();
+          const category = (process.env.PLUGIN_CATEGORY || "productivity").trim();
+
+          if (!token) {
+            console.log("ℹ️ 未配置 LUKIT_STORE_TOKEN Secret，跳过自动向 taolito/lukit-store 注册。");
+            console.log("   如需开启首次发布自动提 PR，请在仓库 Settings → Secrets and variables → Actions 中添加 LUKIT_STORE_TOKEN。");
+            process.exit(0);
+          }
+
+          const headers = {
+            Authorization: \`Bearer \${token}\`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "lukit-plugin-auto-register",
+          };
+
+          async function gh(path, init = {}) {
+            const res = await fetch(\`https://api.github.com\${path}\`, {
+              ...init,
+              headers: { ...headers, ...(init.headers || {}) },
+            });
+            const text = await res.text();
+            let data = null;
+            try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+            return { ok: res.ok, status: res.status, data };
+          }
+
+          async function main() {
+            // 1. 检查 registry.json 是否已收录该插件（按 id 或 repo 判重）
+            const regRes = await gh(\`/repos/\${storeRepo}/contents/registry.json?ref=main\`);
+            if (!regRes.ok) {
+              throw new Error(\`读取 \${storeRepo}/registry.json 失败: HTTP \${regRes.status}\`);
+            }
+            const decoded = Buffer.from(regRes.data.content, "base64").toString("utf8");
+            const parsed = JSON.parse(decoded);
+            const isArrayRoot = Array.isArray(parsed);
+            const list = isArrayRoot ? parsed : Array.isArray(parsed.plugins) ? parsed.plugins : [];
+
+            const existing = list.find(
+              (item) =>
+                item &&
+                (String(item.id || "").toLowerCase() === pluginId.toLowerCase() ||
+                  String(item.repo || "").toLowerCase() === pluginRepo.toLowerCase())
+            );
+            if (existing) {
+              console.log(\`✅ 插件 "\${pluginId}" (\${pluginRepo}) 已在 \${storeRepo}/registry.json 中注册，跳过重复提 PR。\`);
+              // 可选：尝试触发商店同步工作流，若无 workflow 权限则静默等待商店定时同步
+              const dispatch = await gh(\`/repos/\${storeRepo}/actions/workflows/sync-store.yml/dispatches\`, {
+                method: "POST",
+                body: JSON.stringify({ ref: "main" }),
+              });
+              if (dispatch.ok) {
+                console.log("🚀 已触发 taolito/lukit-store 立即同步最新 Release。");
+              }
+              return;
+            }
+
+            // 2. 检查是否已存在该插件的未合并 PR，避免重复提 PR
+            const branchName = \`register-plugin/\${pluginId}\`;
+            const prsRes = await gh(\`/repos/\${storeRepo}/pulls?state=open&per_page=100\`);
+            if (prsRes.ok && Array.isArray(prsRes.data)) {
+              const dupPr = prsRes.data.find(
+                (pr) =>
+                  pr.head?.ref === branchName ||
+                  String(pr.title || "").toLowerCase().includes(pluginId.toLowerCase()) ||
+                  String(pr.body || "").toLowerCase().includes(pluginRepo.toLowerCase())
+              );
+              if (dupPr) {
+                console.log(\`ℹ️ \${storeRepo} 已存在待合并注册 PR #\${dupPr.number} (\${dupPr.html_url})，跳过重复提 PR。\`);
+                return;
+              }
+            }
+
+            // 3. 决定推送目标仓库（有直接写权限则用主仓库，否则自动 Fork）
+            const storeInfo = await gh(\`/repos/\${storeRepo}\`);
+            if (!storeInfo.ok) throw new Error(\`读取 \${storeRepo} 信息失败: HTTP \${storeInfo.status}\`);
+            const defaultBranch = storeInfo.data.default_branch || "main";
+            const canPushDirect = Boolean(storeInfo.data.permissions?.push);
+
+            const meRes = await gh("/user");
+            if (!meRes.ok) throw new Error(\`读取当前 Token 用户失败: HTTP \${meRes.status}\`);
+            const meLogin = meRes.data.login;
+
+            let targetRepo = storeRepo;
+            let headRef = branchName;
+            if (!canPushDirect) {
+              const forkRes = await gh(\`/repos/\${storeRepo}/forks\`, { method: "POST" });
+              if (!forkRes.ok && forkRes.status !== 202) {
+                throw new Error(\`Fork \${storeRepo} 失败: HTTP \${forkRes.status}\`);
+              }
+              targetRepo = \`\${meLogin}/\${storeRepo.split("/")[1]}\`;
+              headRef = \`\${meLogin}:\${branchName}\`;
+              await new Promise((r) => setTimeout(r, 3000));
+            }
+
+            // 4. 基于上游 main 创建或更新分支
+            const mainRef = await gh(\`/repos/\${storeRepo}/git/ref/heads/\${defaultBranch}\`);
+            if (!mainRef.ok) throw new Error(\`获取 \${defaultBranch} SHA 失败: HTTP \${mainRef.status}\`);
+            const baseSha = mainRef.data.object.sha;
+
+            const existingBranch = await gh(\`/repos/\${targetRepo}/git/ref/heads/\${branchName}\`);
+            if (existingBranch.ok) {
+              await gh(\`/repos/\${targetRepo}/git/refs/heads/\${branchName}\`, {
+                method: "PATCH",
+                body: JSON.stringify({ sha: baseSha, force: true }),
+              });
+            } else {
+              const created = await gh(\`/repos/\${targetRepo}/git/refs\`, {
+                method: "POST",
+                body: JSON.stringify({ ref: \`refs/heads/\${branchName}\`, sha: baseSha }),
+              });
+              if (!created.ok) throw new Error(\`创建分支 \${branchName} 失败: HTTP \${created.status}\`);
+            }
+
+            // 5. 追加新插件条目并提交 registry.json
+            const nextEntry = { id: pluginId, repo: pluginRepo, category };
+            const nextList = [...list, nextEntry];
+            const nextDoc = isArrayRoot ? nextList : { ...parsed, plugins: nextList };
+            const nextContent = Buffer.from(\`\${JSON.stringify(nextDoc, null, 2)}\\n\`, "utf8").toString("base64");
+
+            const branchFile = await gh(\`/repos/\${targetRepo}/contents/registry.json?ref=\${branchName}\`);
+            const putRes = await gh(\`/repos/\${targetRepo}/contents/registry.json\`, {
+              method: "PUT",
+              body: JSON.stringify({
+                message: \`feat(registry): register plugin \${pluginId}\`,
+                content: nextContent,
+                sha: branchFile.ok ? branchFile.data.sha : regRes.data.sha,
+                branch: branchName,
+              }),
+            });
+            if (!putRes.ok) throw new Error(\`更新 registry.json 失败: HTTP \${putRes.status}\`);
+
+            // 6. 发起单个 PR
+            const prRes = await gh(\`/repos/\${storeRepo}/pulls\`, {
+              method: "POST",
+              body: JSON.stringify({
+                title: \`feat(registry): register plugin \${pluginId}\`,
+                head: headRef,
+                base: defaultBranch,
+                body: [
+                  \`自动注册插件 **\${pluginId}** 至 Lukit 官方插件商店：\`,
+                  "",
+                  "\`\`\`json",
+                  JSON.stringify(nextEntry, null, 2),
+                  "\`\`\`",
+                  "",
+                  \`源仓库：https://github.com/\${pluginRepo}\`,
+                ].join("\\n"),
+              }),
+            });
+            if (!prRes.ok) {
+              throw new Error(\`创建 PR 失败: HTTP \${prRes.status} \${JSON.stringify(prRes.data)}\`);
+            }
+            console.log(\`🎉 已自动向 \${storeRepo} 提交注册 PR: \${prRes.data.html_url}\`);
+          }
+
+          main().catch((err) => {
+            console.error(err instanceof Error ? err.message : String(err));
+            process.exit(1);
+          });
+          EOF
+`;
+}
+
+function resolveLukitHome(opts) {
+  return path.resolve(
+    opts.lukitHome || process.env.LUKIT_HOME || path.join(os.homedir(), ".lukit")
+  );
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+function updateCommunityPluginsList(lukitHome, pluginId, enabled) {
+  const filePath = path.join(lukitHome, "community-plugins.json");
+  let list = [];
+  if (fs.existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (Array.isArray(parsed)) {
+        list = parsed.filter((item) => typeof item === "string");
+      }
+    } catch {
+      list = [];
+    }
+  }
+  const exists = list.includes(pluginId);
+  if (enabled && !exists) {
+    list.push(pluginId);
+    writeJsonAtomic(filePath, list);
+    return true;
+  }
+  if (!enabled && exists) {
+    list = list.filter((item) => item !== pluginId);
+    writeJsonAtomic(filePath, list);
+    return true;
+  }
+  return false;
+}
+
+function collectSyncFiles(dir, isBuiltDist, rel = "") {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === ".DS_Store" || ent.name === "Thumbs.db") continue;
+    if (!rel && PRESERVED_RUNTIME_ENTRIES.has(ent.name)) continue;
+    if (!isBuiltDist) {
+      if (VANILLA_EXCLUDE_NAMES.has(ent.name) || ent.name.endsWith(".zip")) continue;
+    }
+    const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
+    const abs = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      out.push(...collectSyncFiles(abs, isBuiltDist, nextRel));
+    } else if (ent.isFile()) {
+      out.push(nextRel);
+    }
+  }
+  return out;
+}
+
+function removeStaleTargetFiles(targetDir, validSet, rel = "") {
+  if (!fs.existsSync(targetDir)) return;
+  for (const ent of fs.readdirSync(targetDir, { withFileTypes: true })) {
+    if (!rel && PRESERVED_RUNTIME_ENTRIES.has(ent.name)) continue;
+    const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
+    const abs = path.join(targetDir, ent.name);
+    if (ent.isDirectory()) {
+      removeStaleTargetFiles(abs, validSet, nextRel);
+      if (fs.existsSync(abs) && fs.readdirSync(abs).length === 0) {
+        fs.rmdirSync(abs);
+      }
+    } else if (!validSet.has(nextRel)) {
+      fs.unlinkSync(abs);
+    }
+  }
+}
+
+function readPluginManifestFromDir(sourceDir, projectDir) {
+  const candidates = [
+    path.join(sourceDir, "manifest.json"),
+    path.join(projectDir, "manifest.json"),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+      if (!parsed.id || !PLUGIN_ID_RE.test(parsed.id)) {
+        throw new Error(`manifest.json 中的插件 ID 无效: "${parsed.id || ""}"`);
+      }
+      return { manifest: parsed, manifestPath: p };
+    }
+  }
+  throw new Error(`未在 ${sourceDir} 或 ${projectDir} 找到 manifest.json`);
+}
+
+function syncPluginToLukit({ projectDir, sourceDir, lukitHome, isBuiltDist }) {
+  const { manifest, manifestPath } = readPluginManifestFromDir(sourceDir, projectDir);
+  const targetDir = path.join(lukitHome, "plugins", manifest.id);
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  const files = collectSyncFiles(sourceDir, isBuiltDist);
+  const validSet = new Set(files);
+  validSet.add("manifest.json");
+  removeStaleTargetFiles(targetDir, validSet);
+
+  for (const rel of files) {
+    if (rel === "manifest.json") continue;
+    const dst = path.join(targetDir, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(path.join(sourceDir, rel), dst);
+  }
+  fs.copyFileSync(manifestPath, path.join(targetDir, "manifest.json"));
+
+  const newlyRegistered = updateCommunityPluginsList(lukitHome, manifest.id, true);
+  return {
+    id: manifest.id,
+    name: manifest.name || manifest.id,
+    version: manifest.version || "0.1.0",
+    targetDir,
+    newlyRegistered,
+    fileCount: validSet.size,
+  };
+}
+
+function detectViteProject(projectDir) {
+  return (
+    fs.existsSync(path.join(projectDir, "vite.config.ts")) ||
+    fs.existsSync(path.join(projectDir, "vite.config.js")) ||
+    fs.existsSync(path.join(projectDir, "vite.config.mjs"))
+  );
+}
+
+function resolveViteCommand(projectDir) {
+  const binName = process.platform === "win32" ? "vite.cmd" : "vite";
+  const localBin = path.join(projectDir, "node_modules", ".bin", binName);
+  if (fs.existsSync(localBin)) {
+    return { cmd: localBin, prefixArgs: [] };
+  }
+  return {
+    cmd: process.platform === "win32" ? "npx.cmd" : "npx",
+    prefixArgs: ["vite"],
+  };
+}
+
+async function runDevCommand(opts) {
+  const projectDir = path.resolve(process.cwd(), opts.dir || ".");
+  const lukitHome = resolveLukitHome(opts);
+  const isVite = detectViteProject(projectDir);
+  const isBuiltDist = Boolean(opts.source)
+    ? path.basename(path.resolve(projectDir, opts.source)) === "dist"
+    : isVite;
+  const sourceDir = opts.source
+    ? path.resolve(projectDir, opts.source)
+    : isVite
+    ? path.join(projectDir, "dist")
+    : projectDir;
+
+  const logSync = (info) => {
+    const now = new Date().toLocaleTimeString();
+    const regNote = info.newlyRegistered ? "（已自动注册到 Lukit）" : "";
+    console.log(
+      `[${now}] ✅ 已同步 ${info.id} v${info.version} (${info.fileCount} 个文件) -> ${info.targetDir}${regNote}`
+    );
+  };
+
+  if (isVite && !opts.noBuild) {
+    const { cmd, prefixArgs } = resolveViteCommand(projectDir);
+    if (opts.once) {
+      const res = spawnSync(cmd, [...prefixArgs, "build"], {
+        cwd: projectDir,
+        stdio: "inherit",
+        shell: process.platform === "win32",
+      });
+      if (res.status !== 0) {
+        process.exit(res.status || 1);
+      }
+      logSync(syncPluginToLukit({ projectDir, sourceDir, lukitHome, isBuiltDist: true }));
+      return;
+    }
+
+    // 首次构建并同步
+    const initRes = spawnSync(cmd, [...prefixArgs, "build"], {
+      cwd: projectDir,
+      stdio: "inherit",
+      shell: process.platform === "win32",
+    });
+    if (initRes.status !== 0) {
+      process.exit(initRes.status || 1);
+    }
+    logSync(syncPluginToLukit({ projectDir, sourceDir, lukitHome, isBuiltDist: true }));
+
+    console.log("👀 正在启动 Vite watch 并监听 dist/ 变更，保存后 Lukit 将自动热重载（按 Ctrl+C 退出）...");
+    const child = spawn(cmd, [...prefixArgs, "build", "--watch"], {
+      cwd: projectDir,
+      stdio: "inherit",
+      shell: process.platform === "win32",
+    });
+
+    let timer = null;
+    const watcher = fs.watch(
+      sourceDir,
+      { recursive: process.platform === "win32" || process.platform === "darwin" },
+      () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          try {
+            logSync(syncPluginToLukit({ projectDir, sourceDir, lukitHome, isBuiltDist: true }));
+          } catch (err) {
+            console.error("同步失败:", err instanceof Error ? err.message : String(err));
+          }
+        }, 250);
+      }
+    );
+
+    const cleanup = () => {
+      watcher.close();
+      child.kill();
+      process.exit(0);
+    };
+    process.on("SIGINT", cleanup);
+    process.on("SIGTERM", cleanup);
+    child.on("exit", (code) => {
+      watcher.close();
+      process.exit(code ?? 0);
+    });
+    return;
+  }
+
+  // 原生模板或 --no-build 模式
+  logSync(syncPluginToLukit({ projectDir, sourceDir, lukitHome, isBuiltDist }));
+  if (opts.once) return;
+
+  console.log("👀 正在监听插件文件变更，保存后 Lukit 将自动热重载（按 Ctrl+C 退出）...");
+  let timer = null;
+  const watcher = fs.watch(
+    sourceDir,
+    { recursive: process.platform === "win32" || process.platform === "darwin" },
+    (_evt, filename) => {
+      if (filename) {
+        const top = String(filename).split(/[\\/]/)[0];
+        if (!isBuiltDist && (VANILLA_EXCLUDE_NAMES.has(top) || PRESERVED_RUNTIME_ENTRIES.has(top))) {
+          return;
+        }
+      }
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        try {
+          logSync(syncPluginToLukit({ projectDir, sourceDir, lukitHome, isBuiltDist }));
+        } catch (err) {
+          console.error("同步失败:", err instanceof Error ? err.message : String(err));
+        }
+      }, 250);
+    }
+  );
+  const cleanup = () => {
+    watcher.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", cleanup);
+  process.on("SIGTERM", cleanup);
+}
+
+function runUnlinkCommand(opts) {
+  const projectDir = path.resolve(process.cwd(), opts.dir || ".");
+  const lukitHome = resolveLukitHome(opts);
+  let pluginId = opts.id;
+  if (!pluginId) {
+    const { manifest } = readPluginManifestFromDir(projectDir, projectDir);
+    pluginId = manifest.id;
+  }
+  if (!PLUGIN_ID_RE.test(pluginId)) {
+    throw new Error(`无效的插件 ID: "${pluginId}"`);
+  }
+  updateCommunityPluginsList(lukitHome, pluginId, false);
+  const targetDir = path.join(lukitHome, "plugins", pluginId);
+  if (fs.existsSync(targetDir)) {
+    if (opts.keepData) {
+      removeStaleTargetFiles(targetDir, new Set());
+    } else {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+    }
+  }
+  console.log(
+    `✅ 已从本地 Lukit (${lukitHome}) 取消注册并移除插件 "${pluginId}"${opts.keepData ? "（已保留运行时数据）" : ""}`
+  );
 }
 
 function buildReadme(cfg) {
@@ -1160,7 +1929,7 @@ function buildReadme(cfg) {
 
 基于 \`@taolito/lukit-plugin-sdk\`（\`${cfg.template}\` 模板）创建的 Lukit 插件项目。
 
-## 快速开始
+## 本地运行与自动注册热重载
 
 ${
   needsInstall
@@ -1168,18 +1937,31 @@ ${
 npm install
 npm run dev
 \`\`\``
-    : `零构建模板无需安装依赖，直接编辑 \`index.html\` / \`main.js\` / \`style.css\` 即可。`
+    : `\`\`\`bash
+npm run dev
+\`\`\``
 }
 
-## 打包与本地导入调试
+运行后会自动将插件同步到 \`~/.lukit/plugins/${cfg.id}\` 并写入 \`~/.lukit/community-plugins.json\`；若 Lukit 正在运行，约 1.5 秒内会自动热重载，保存代码即时生效。
+
+如需取消本地开发注册：
+
+\`\`\`bash
+npm run unlink
+\`\`\`
+
+## 打包与发布到官方插件商店
 
 \`\`\`bash
 npm run pack
 \`\`\`
 
-执行后会在 \`release/\` 目录生成 \`${cfg.id}-v0.1.0.zip\` 并输出 \`SHA-256\`：
-1. 打开 Lukit → 插件商店 → **导入本地插件包**，选择该 \`.zip\` 即可安装并热重载；
-2. 触发关键词：${cfg.cmds.map((c) => `\`${c}\``).join(" / ")}。
+项目内置 \`.github/workflows/release-and-register.yml\`：
+1. 推送 \`v*\` 标签（如 \`git tag v0.1.0 && git push origin v0.1.0\`）后会自动打包并发布 GitHub Release；
+2. 若在仓库 Secrets 中配置了 \`LUKIT_STORE_TOKEN\`，首次发布会自动向 \`taolito/lukit-store\` 发起注册 PR；
+3. **自动防重**：若插件已在 \`taolito/lukit-store/registry.json\` 中注册或已有未合并 PR，将自动跳过提 PR（不会产生重复 PR）。
+
+触发关键词：${cfg.cmds.map((c) => `\`${c}\``).join(" / ")}。
 `;
 }
 
@@ -1191,6 +1973,19 @@ async function main() {
   }
   if (opts.version) {
     console.log(SDK_PKG.version);
+    return;
+  }
+
+  if (opts.command === "dev") {
+    await runDevCommand(opts);
+    return;
+  }
+  if (opts.command === "link") {
+    await runDevCommand({ ...opts, once: true });
+    return;
+  }
+  if (opts.command === "unlink") {
+    runUnlinkCommand(opts);
     return;
   }
 
@@ -1232,6 +2027,7 @@ async function main() {
   if (cfg.template !== "vanilla") {
     console.log("  npm install");
   }
+  console.log("  npm run dev    # 自动注册到本地 Lukit 并开启热重载");
   console.log("  npm run pack   # 生成可导入 Lukit 的 .zip 插件包与 SHA-256\n");
 }
 

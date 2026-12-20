@@ -543,7 +543,9 @@ pub fn run() {
                     });
                 }
                 commands::spawn_background_auto_sync(app.handle().clone());
+                let watcher_paths = prewarm_paths.clone();
                 store::spawn_store_catalog_prewarm(app.handle().clone(), prewarm_paths);
+                plugin::watcher::spawn_local_plugins_watcher(app.handle().clone(), watcher_paths);
                 spawn_clipboard_watcher(clipboard_watcher_store, app.handle().clone());
                 Ok(())
             });

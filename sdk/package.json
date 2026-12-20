@@ -16,8 +16,8 @@
     "./source": "./lukit-sdk.ts"
   },
   "bin": {
-    "lukit-plugin": "./bin/cli.mjs",
-    "create-lukit-plugin": "./bin/cli.mjs"
+    "lukit-plugin": "bin/cli.mjs",
+    "create-lukit-plugin": "bin/cli.mjs"
   },
   "files": [
     "dist/",
@@ -47,7 +47,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/taolito/lukit.git",
+    "url": "git+https://github.com/taolito/lukit.git",
     "directory": "sdk"
   },
   "homepage": "https://github.com/taolito/lukit#readme",

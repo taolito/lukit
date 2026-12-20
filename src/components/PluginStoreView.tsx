@@ -600,11 +600,25 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         }
       }
     );
+    const unlistenLocalPlugins = listen("lukit://local-plugins-changed", async () => {
+      if (!active) return;
+      try {
+        const instList = await invoke<InstalledPluginSummary[]>(
+          "list_installed_plugins"
+        );
+        if (active) {
+          setInstalled(instList);
+        }
+      } catch {
+        // 静默忽略本地开发热重载刷新失败
+      }
+    });
     return () => {
       active = false;
       unlistenCatalog.then((fn) => fn()).catch(() => {});
       unlistenProgress.then((fn) => fn()).catch(() => {});
       unlistenAutoUpdated.then((fn) => fn()).catch(() => {});
+      unlistenLocalPlugins.then((fn) => fn()).catch(() => {});
     };
   }, []);
 
