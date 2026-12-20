@@ -44,7 +44,7 @@
   --warn-bg: rgba(245, 185, 113, 0.12);
   --warn-text: #f5b971;
 
-  --shadow-window: 0 22px 54px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.05) inset;
+  --shadow-window: 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
   --code-bg: rgba(0, 0, 0, 0.28);
 
   --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
@@ -91,7 +91,7 @@
   --warn-bg: rgba(217, 119, 6, 0.1);
   --warn-text: #b45309;
 
-  --shadow-window: 0 18px 46px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(255, 255, 255, 0.72) inset;
+  --shadow-window: 0 0 0 1px rgba(255, 255, 255, 0.72) inset;
   --code-bg: rgba(15, 23, 42, 0.04);
 }
 
