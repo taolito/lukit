@@ -165,11 +165,21 @@ pub fn run() {
     let clipboard_history = ClipboardHistoryStore::load_or_init(paths.clone());
     let clipboard_watcher_store = clipboard_history.clone();
     let protocol_paths = paths.clone();
+    let media_cache_paths = paths.clone();
+    let prewarm_paths = paths.clone();
 
     let mut builder = tauri::Builder::default()
         .register_uri_scheme_protocol("plugin", move |_ctx, request| {
             let uri = request.uri().to_string();
             handle_plugin_request(&protocol_paths, &uri)
+        })
+        .register_asynchronous_uri_scheme_protocol("storemedia", move |_ctx, request, responder| {
+            let uri = request.uri().to_string();
+            store::media_cache::handle_store_media_request_async(
+                media_cache_paths.clone(),
+                uri,
+                responder,
+            );
         })
         .manage(AppState {
             search_engine: Mutex::new(search_engine),
@@ -215,6 +225,7 @@ pub fn run() {
             commands::encrypt_sync_secret,
             commands::decrypt_sync_secret,
             commands::fetch_store_plugins,
+            commands::fetch_store_plugin_detail,
             commands::install_store_plugin,
             commands::import_local_plugin_package,
             commands::list_installed_plugins,
@@ -532,6 +543,7 @@ pub fn run() {
                     });
                 }
                 commands::spawn_background_auto_sync(app.handle().clone());
+                store::spawn_store_catalog_prewarm(app.handle().clone(), prewarm_paths);
                 spawn_clipboard_watcher(clipboard_watcher_store, app.handle().clone());
                 Ok(())
             });

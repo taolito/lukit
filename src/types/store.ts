@@ -77,9 +77,12 @@ export interface StorePluginEntry {
   cmds?: string[];
   regexCmds?: string[];
   detailDescription?: string;
+  detailPath?: string | null;
+  detailUrl?: string | null;
   iconUrl?: string | null;
   downloads?: number | null;
   screenshots?: string[];
+  screenshotThumbs?: string[];
   highlights?: string[];
   homepage?: string | null;
 }
@@ -133,4 +136,19 @@ export interface InstalledPluginSummary {
   settingsEntry?: string | null;
   boundShortcut?: string | null;
   features?: InstalledPluginFeatureSummary[];
+}
+
+export interface StorePluginDetail {
+  detailDescription?: string | null;
+  highlights: string[];
+  screenshots: string[];
+  screenshotThumbs: string[];
+}
+
+export interface PluginInstallProgress {
+  pluginId: string;
+  downloaded: number;
+  total?: number | null;
+  percent?: number | null;
+  phase: "downloading" | "verifying" | "installing" | string;
 }

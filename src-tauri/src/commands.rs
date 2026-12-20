@@ -29,7 +29,9 @@ use crate::scanner;
 use crate::secrets::{self, SecretMetadata};
 use crate::search::engine::{SearchEngine, SearchAttachmentContext, SearchOptions, SearchResult, SearchableTarget};
 use crate::store::{
-    download_and_install_plugin, fetch_default_store_catalog, StoreCatalogResponse, StorePluginEntry,
+    download_and_install_plugin, fetch_default_store_catalog,
+    fetch_store_plugin_detail as fetch_store_detail_impl, StoreCatalogResponse, StorePluginDetail,
+    StorePluginEntry,
 };
 use crate::window;
 
@@ -804,6 +806,7 @@ pub fn resize_window(height: f64, app: AppHandle) -> LukitResult<()> {
 #[tauri::command]
 pub async fn fetch_store_plugins(
     force_refresh: Option<bool>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<StoreCatalogResponse> {
     let installed_ids: HashSet<String> = scan_installed_manifests(&state.paths)
@@ -813,9 +816,29 @@ pub async fn fetch_store_plugins(
     let enabled_ids: HashSet<String> = load_enabled_plugins(&state.paths)?.into_iter().collect();
 
     fetch_default_store_catalog(
+        Some(&app),
+        &state.paths,
         &installed_ids,
         &enabled_ids,
         force_refresh.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn fetch_store_plugin_detail(
+    plugin_id: String,
+    version: String,
+    detail_path: Option<String>,
+    detail_url: Option<String>,
+    state: State<'_, AppState>,
+) -> LukitResult<StorePluginDetail> {
+    fetch_store_detail_impl(
+        &state.paths,
+        &plugin_id,
+        &version,
+        detail_path.as_deref(),
+        detail_url.as_deref(),
     )
     .await
 }
@@ -827,7 +850,7 @@ pub async fn install_store_plugin(
     state: State<'_, AppState>,
 ) -> LukitResult<InstalledPluginSummary> {
     let paths = state.paths.clone();
-    let manifest = download_and_install_plugin(&paths, &plugin).await?;
+    let manifest = download_and_install_plugin(Some(&app), &paths, &plugin).await?;
 
     let mut enabled = load_enabled_plugins(&paths)?;
     if !enabled.iter().any(|id| id == &manifest.id) {

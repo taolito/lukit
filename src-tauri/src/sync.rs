@@ -750,7 +750,7 @@ pub async fn auto_install_missing_plugins(
     }
 
     let empty = HashSet::new();
-    let Ok(catalog) = store::fetch_default_store_catalog(&empty, &empty, false).await else {
+    let Ok(catalog) = store::fetch_default_store_catalog(None, paths, &empty, &empty, false).await else {
         return (Vec::new(), missing_ids);
     };
 
@@ -759,7 +759,7 @@ pub async fn auto_install_missing_plugins(
 
     for id in missing_ids {
         if let Some(view) = catalog.plugins.iter().find(|p| p.entry.id == id) {
-            match store::download_and_install_plugin(paths, &view.entry).await {
+            match store::download_and_install_plugin(None, paths, &view.entry).await {
                 Ok(_) => auto_installed.push(id),
                 Err(err) => {
                     eprintln!("[lukit] auto-install missing plugin '{id}' failed: {err}");

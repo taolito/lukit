@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   ArrowLeft,
   Check,
@@ -35,8 +36,10 @@ import type {
   InstalledPluginSummary,
   PluginWindowSpec,
   PluginSettingField,
+  PluginInstallProgress,
   PluginSettingsPayload,
   StoreCatalogResponse,
+  StorePluginDetail,
   StorePluginView,
 } from "../types/store";
 
@@ -48,9 +51,12 @@ interface UnifiedPluginModel {
   version: string;
   description: string;
   detailDescription: string;
+  detailPath: string | null;
+  detailUrl: string | null;
   iconUrl: string | null;
   downloads: number | null;
   screenshots: string[];
+  screenshotThumbs: string[];
   highlights: string[];
   homepage: string | null;
   author: string;
@@ -277,6 +283,8 @@ function isSafeImageUrl(raw?: string | null): raw is string {
     lower.startsWith("https://") ||
     lower.startsWith("http://plugin.localhost/") ||
     lower.startsWith("plugin://") ||
+    lower.startsWith("http://storemedia.localhost/") ||
+    lower.startsWith("storemedia://") ||
     lower.startsWith("data:image/")
   );
 }
@@ -459,6 +467,13 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const [installed, setInstalled] = useState<InstalledPluginSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
+  const [installProgress, setInstallProgress] = useState<
+    Record<string, PluginInstallProgress>
+  >({});
+  const [detailCache, setDetailCache] = useState<
+    Record<string, StorePluginDetail>
+  >({});
+  const [loadingDetail, setLoadingDetail] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [uninstallingId, setUninstallingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -501,6 +516,37 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    let active = true;
+    const unlistenCatalog = listen("lukit://store-catalog-updated", async () => {
+      try {
+        const cat = await invoke<StoreCatalogResponse>("fetch_store_plugins", {
+          forceRefresh: false,
+        });
+        if (active) {
+          setCatalog(cat);
+        }
+      } catch {
+        // 静默忽略后台 SWR 刷新失败
+      }
+    });
+    const unlistenProgress = listen<PluginInstallProgress>(
+      "lukit://plugin-install-progress",
+      (event) => {
+        if (!active || !event.payload?.pluginId) return;
+        setInstallProgress((prev) => ({
+          ...prev,
+          [event.payload.pluginId]: event.payload,
+        }));
+      }
+    );
+    return () => {
+      active = false;
+      unlistenCatalog.then((fn) => fn()).catch(() => {});
+      unlistenProgress.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
+
   // 合并远端商店与本地已安装插件的完整视图模型
   const installedMap = useMemo(() => {
     const map = new Map<string, InstalledPluginSummary>();
@@ -528,6 +574,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           local?.detailDescription ||
           p.description ||
           "暂无详细介绍",
+        detailPath: p.detailPath ?? null,
+        detailUrl: p.detailUrl ?? null,
         iconUrl:
           (isSafeImageUrl(p.iconUrl) ? p.iconUrl : null) ??
           (isSafeImageUrl(local?.iconUrl) ? local?.iconUrl ?? null : null),
@@ -540,6 +588,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             ? p.screenshots
             : local?.screenshots ?? []
         ).filter((u) => isSafeImageUrl(u)),
+        screenshotThumbs: (p.screenshotThumbs ?? []).filter((u) =>
+          isSafeImageUrl(u)
+        ),
         highlights:
           p.highlights && p.highlights.length > 0
             ? p.highlights
@@ -592,6 +643,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           remote?.detailDescription ||
           item.description ||
           "本地已安装插件",
+        detailPath: remote?.detailPath ?? null,
+        detailUrl: remote?.detailUrl ?? null,
         iconUrl:
           (isSafeImageUrl(item.iconUrl) ? item.iconUrl : null) ??
           (isSafeImageUrl(remote?.iconUrl) ? remote?.iconUrl ?? null : null),
@@ -605,6 +658,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             ? item.screenshots
             : remote?.screenshots ?? []
         ).filter((u) => isSafeImageUrl(u)),
+        screenshotThumbs: (remote?.screenshotThumbs ?? []).filter((u) =>
+          isSafeImageUrl(u)
+        ),
         highlights:
           item.highlights && item.highlights.length > 0
             ? item.highlights
@@ -699,10 +755,100 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     );
   }, [selectedPluginId, discoverModels, installedModels]);
 
-  const validScreenshots = useMemo(() => {
+  const selectedDetailKey = selectedPlugin
+    ? `${selectedPlugin.id}@${selectedPlugin.version}`
+    : null;
+  const selectedDetail = selectedDetailKey
+    ? detailCache[selectedDetailKey] ?? null
+    : null;
+
+  useEffect(() => {
+    if (!selectedPlugin || !selectedDetailKey) {
+      setLoadingDetail(false);
+      return;
+    }
+    if (!selectedPlugin.detailPath && !selectedPlugin.detailUrl) {
+      setLoadingDetail(false);
+      return;
+    }
+    if (detailCache[selectedDetailKey]) {
+      setLoadingDetail(false);
+      return;
+    }
+    let active = true;
+    setLoadingDetail(true);
+    invoke<StorePluginDetail>("fetch_store_plugin_detail", {
+      pluginId: selectedPlugin.id,
+      version: selectedPlugin.version,
+      detailPath: selectedPlugin.detailPath,
+      detailUrl: selectedPlugin.detailUrl,
+    })
+      .then((detail) => {
+        if (!active) return;
+        setDetailCache((prev) => ({ ...prev, [selectedDetailKey]: detail }));
+      })
+      .catch(() => {
+        // 降级保留精简清单字段
+      })
+      .finally(() => {
+        if (active) setLoadingDetail(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    selectedPlugin?.id,
+    selectedPlugin?.version,
+    selectedPlugin?.detailPath,
+    selectedPlugin?.detailUrl,
+    selectedDetailKey,
+    detailCache,
+  ]);
+
+  const effectiveDetailDescription = useMemo(() => {
+    if (!selectedPlugin) return "";
+    return (
+      selectedDetail?.detailDescription?.trim() ||
+      selectedPlugin.detailDescription
+    );
+  }, [selectedPlugin, selectedDetail]);
+
+  const effectiveHighlights = useMemo(() => {
     if (!selectedPlugin) return [];
-    return selectedPlugin.screenshots.filter((url) => !failedScreenshots[url]);
-  }, [selectedPlugin, failedScreenshots]);
+    if (selectedDetail && selectedDetail.highlights.length > 0) {
+      return selectedDetail.highlights;
+    }
+    return selectedPlugin.highlights;
+  }, [selectedPlugin, selectedDetail]);
+
+  const validScreenshotPairs = useMemo(() => {
+    if (!selectedPlugin) return [] as Array<{ full: string; thumb: string }>;
+    const fullList = (
+      selectedDetail && selectedDetail.screenshots.length > 0
+        ? selectedDetail.screenshots
+        : selectedPlugin.screenshots
+    ).filter((u) => isSafeImageUrl(u));
+    const thumbList = (
+      selectedDetail && selectedDetail.screenshotThumbs.length > 0
+        ? selectedDetail.screenshotThumbs
+        : selectedPlugin.screenshotThumbs
+    ).filter((u) => isSafeImageUrl(u));
+    const pairs: Array<{ full: string; thumb: string }> = [];
+    for (let i = 0; i < fullList.length; i += 1) {
+      const full = fullList[i];
+      if (failedScreenshots[full]) continue;
+      const rawThumb = thumbList[i];
+      const thumb =
+        rawThumb && !failedScreenshots[rawThumb] ? rawThumb : full;
+      pairs.push({ full, thumb });
+    }
+    return pairs;
+  }, [selectedPlugin, selectedDetail, failedScreenshots]);
+
+  const validScreenshots = useMemo(
+    () => validScreenshotPairs.map((item) => item.full),
+    [validScreenshotPairs]
+  );
 
   useEffect(() => {
     setCarouselIndex(0);
@@ -710,8 +856,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   }, [selectedPluginId]);
 
   const activeCarouselIndex =
-    validScreenshots.length > 0
-      ? Math.min(carouselIndex, validScreenshots.length - 1)
+    validScreenshotPairs.length > 0
+      ? Math.min(carouselIndex, validScreenshotPairs.length - 1)
       : 0;
 
   useEffect(() => {
@@ -894,9 +1040,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           cmds: plugin.remoteEntry.cmds ?? [],
           regexCmds: plugin.remoteEntry.regexCmds ?? [],
           detailDescription: plugin.remoteEntry.detailDescription ?? null,
+          detailPath: plugin.remoteEntry.detailPath ?? null,
+          detailUrl: plugin.remoteEntry.detailUrl ?? null,
           iconUrl: plugin.remoteEntry.iconUrl ?? null,
           downloads: plugin.remoteEntry.downloads ?? null,
           screenshots: plugin.remoteEntry.screenshots ?? [],
+          screenshotThumbs: plugin.remoteEntry.screenshotThumbs ?? [],
           highlights: plugin.remoteEntry.highlights ?? [],
           homepage: plugin.remoteEntry.homepage ?? null,
         },
@@ -907,7 +1056,30 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       setNotice(`安装失败：${String(err)}`);
     } finally {
       setInstallingId(null);
+      setInstallProgress((prev) => {
+        if (!(plugin.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[plugin.id];
+        return next;
+      });
     }
+  };
+
+  const formatInstallLabel = (pluginId: string, compact = false): string => {
+    const prog = installProgress[pluginId];
+    if (!prog) return compact ? "安装中..." : "校验安装中...";
+    if (prog.phase === "downloading") {
+      if (typeof prog.percent === "number") {
+        return compact ? `${prog.percent}%` : `下载中 ${prog.percent}%`;
+      }
+      if (prog.downloaded > 0) {
+        const kb = Math.max(1, Math.round(prog.downloaded / 1024));
+        return compact ? `${kb}KB` : `下载中 ${kb} KB`;
+      }
+      return "下载中...";
+    }
+    if (prog.phase === "verifying") return "校验中...";
+    return "安装中...";
   };
 
   const handleImportLocalPackage = async () => {
@@ -1102,7 +1274,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                     <Download size={13} />
                     <span>
                       {installingId === selectedPlugin.id
-                        ? "校验安装中..."
+                        ? formatInstallLabel(selectedPlugin.id, false)
                         : "获取并安装"}
                     </span>
                   </button>
@@ -1252,16 +1424,17 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                     title={`点击查看大图 (${activeCarouselIndex + 1}/${validScreenshots.length})`}
                   >
                     <img
-                      key={validScreenshots[activeCarouselIndex]}
-                      src={validScreenshots[activeCarouselIndex]}
+                      key={validScreenshotPairs[activeCarouselIndex]?.thumb}
+                      src={validScreenshotPairs[activeCarouselIndex]?.thumb}
                       alt={`${selectedPlugin.name} 预览图 ${activeCarouselIndex + 1}`}
                       loading="lazy"
+                      decoding="async"
                       onError={() => {
-                        const failedUrl = validScreenshots[activeCarouselIndex];
-                        if (failedUrl) {
+                        const pair = validScreenshotPairs[activeCarouselIndex];
+                        if (pair?.thumb) {
                           setFailedScreenshots((prev) => ({
                             ...prev,
-                            [failedUrl]: true,
+                            [pair.thumb]: true,
                           }));
                         }
                       }}
@@ -1306,11 +1479,11 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             <div className="store-detail-columns">
               {/* 左栏：核心亮点 + 功能介绍 + 触发指令 */}
               <div className="fluent-card store-detail-card">
-                {selectedPlugin.highlights.length > 0 && (
+                {effectiveHighlights.length > 0 && (
                   <div className="store-highlights-block">
                     <div className="store-detail-card-title">核心亮点</div>
                     <ul className="store-highlights-list">
-                      {selectedPlugin.highlights.map((hl, idx) => (
+                      {effectiveHighlights.map((hl, idx) => (
                         <li key={idx}>
                           <Check size={12} className="store-highlight-check" />
                           <span>{renderInlineRichText(hl)}</span>
@@ -1319,8 +1492,22 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                     </ul>
                   </div>
                 )}
-                <div className="store-detail-card-title">功能介绍</div>
-                {renderRichDescription(selectedPlugin.detailDescription)}
+                <div className="store-detail-card-title">
+                  功能介绍
+                  {loadingDetail && (
+                    <span
+                      style={{
+                        marginLeft: 8,
+                        fontSize: 11,
+                        fontWeight: 400,
+                        color: "var(--text-tertiary)",
+                      }}
+                    >
+                      加载完整详情中...
+                    </span>
+                  )}
+                </div>
+                {renderRichDescription(effectiveDetailDescription)}
 
                 <div
                   className="store-detail-card-title"
@@ -1982,7 +2169,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                           disabled={installingId === p.id}
                           onClick={(e) => handleInstall(p, e)}
                         >
-                          {installingId === p.id ? "安装中..." : "获取"}
+                          {installingId === p.id
+                            ? formatInstallLabel(p.id, true)
+                            : "获取"}
                         </button>
                       )}
                     </div>
