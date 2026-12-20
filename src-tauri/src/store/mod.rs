@@ -1,16 +1,24 @@
+pub mod media_cache;
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter};
 use zip::ZipArchive;
+
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
+
+pub const EVENT_STORE_CATALOG_UPDATED: &str = "lukit://store-catalog-updated";
+pub const EVENT_PLUGIN_INSTALL_PROGRESS: &str = "lukit://plugin-install-progress";
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -20,7 +28,14 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// 静态 store.json 协议中的单条插件描述
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 静态 store.min.json / store.json 协议中的单条插件描述
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorePluginEntry {
@@ -45,15 +60,24 @@ pub struct StorePluginEntry {
     pub regex_cmds: Vec<String>,
     #[serde(default)]
     pub detail_description: Option<String>,
-    /// 插件自定义图标 URL（支持 https:// 或 data:image/）
+    /// 两级拆分详情相对路径（如 `details/clipboard.json`）
+    #[serde(default)]
+    pub detail_path: Option<String>,
+    /// 两级拆分详情绝对地址
+    #[serde(default)]
+    pub detail_url: Option<String>,
+    /// 插件自定义图标 URL（支持 https://、相对路径或 data:image/）
     #[serde(default)]
     pub icon_url: Option<String>,
     /// 插件累计下载量（可由官方源定期汇总 Release 下载数写入）
     #[serde(default)]
     pub downloads: Option<u64>,
-    /// 插件功能预览图 URL 列表
+    /// 插件功能预览图高清 URL 列表（灯箱使用）
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub screenshots: Vec<String>,
+    /// 插件功能预览图缩略图 URL 列表（640px WebP，详情轮播使用）
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub screenshot_thumbs: Vec<String>,
     /// 结构化核心功能亮点列表
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub highlights: Vec<String>,
@@ -65,6 +89,38 @@ pub struct StorePluginEntry {
     pub signature: Option<String>,
     #[serde(default)]
     pub signing_key_id: Option<String>,
+}
+
+/// 详情页按需懒加载数据（来自 `details/<id>.json`）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorePluginDetail {
+    #[serde(default)]
+    pub detail_description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub highlights: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub screenshots: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub screenshot_thumbs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskStoreDetailCache {
+    version: String,
+    active_base: Option<String>,
+    detail: StorePluginDetail,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInstallProgressEvent {
+    pub plugin_id: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub percent: Option<u8>,
+    pub phase: String,
 }
 
 const MAX_ZIP_ENTRIES: usize = 500;
@@ -81,8 +137,15 @@ struct RemoteStoreDocument {
 }
 
 pub const DEFAULT_STORE_NAME: &str = "Lukit 官方社区源";
-const DEFAULT_STORE_URL: &str =
-    "https://raw.githubusercontent.com/taolito/lukit-store/main/store.json";
+
+/// 多源 CDN 节点（按优先级错峰竞速：1.2s 无响应即并发回退下一节点，并记住本次会话最快节点）
+const OFFICIAL_STORE_BASES: &[&str] = &[
+    "https://taolito.github.io/lukit-store/",
+    "https://cdn.jsdelivr.net/gh/taolito/lukit-store@main/",
+    "https://raw.githubusercontent.com/taolito/lukit-store/main/",
+];
+
+const CDN_STAGGER_MS: u64 = 1200;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,19 +171,33 @@ pub struct StoreCatalogResponse {
     pub errors: Vec<StoreFetchError>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskStoreCatalog {
+    source_name: String,
+    etag: Option<String>,
+    active_base: Option<String>,
+    saved_at_ms: u64,
+    plugins: Vec<StorePluginEntry>,
+}
+
 const STORE_CATALOG_CACHE_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 struct CachedStoreCatalog {
     fetched_at: Instant,
-    plugins: Vec<StorePluginView>,
-    errors: Vec<StoreFetchError>,
+    source_name: String,
+    etag: Option<String>,
+    active_base: Option<String>,
+    plugins: Vec<StorePluginEntry>,
 }
 
 static SHARED_STORE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static STORE_CATALOG_CACHE: OnceLock<RwLock<Option<CachedStoreCatalog>>> = OnceLock::new();
+static FASTEST_STORE_BASE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static SWR_REFRESH_INFLIGHT: AtomicBool = AtomicBool::new(false);
 
-fn shared_http_client() -> &'static reqwest::Client {
+pub(crate) fn shared_http_client() -> &'static reqwest::Client {
     SHARED_STORE_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -135,58 +212,303 @@ fn catalog_cache() -> &'static RwLock<Option<CachedStoreCatalog>> {
     STORE_CATALOG_CACHE.get_or_init(|| RwLock::new(None))
 }
 
-/// 从内置默认官方源拉取插件目录（2 分钟目录缓存 + 实时叠加本地安装/启用状态）
-pub async fn fetch_default_store_catalog(
+fn fastest_base_lock() -> &'static RwLock<Option<String>> {
+    FASTEST_STORE_BASE.get_or_init(|| RwLock::new(None))
+}
+
+fn get_ordered_store_bases() -> Vec<String> {
+    let preferred = fastest_base_lock()
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let mut bases: Vec<String> = Vec::with_capacity(OFFICIAL_STORE_BASES.len() + 1);
+    if let Some(pref) = preferred {
+        bases.push(pref);
+    }
+    for &b in OFFICIAL_STORE_BASES {
+        if !bases.iter().any(|existing| existing == b) {
+            bases.push(b.to_string());
+        }
+    }
+    bases
+}
+
+fn remember_fastest_base(base: &str) {
+    if let Ok(mut guard) = fastest_base_lock().write() {
+        *guard = Some(base.to_string());
+    }
+}
+
+fn resolve_store_asset_url(base_url: Option<&str>, raw: &str, proxy_media: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let absolute = if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("data:image/")
+        || lower.starts_with("plugin://")
+        || lower.starts_with("storemedia://")
+    {
+        trimmed.to_string()
+    } else if let Some(base) = base_url {
+        format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            trimmed.trim_start_matches('/')
+        )
+    } else {
+        trimmed.to_string()
+    };
+
+    if proxy_media {
+        media_cache::build_store_media_proxy_url(&absolute)
+    } else {
+        absolute
+    }
+}
+
+fn normalize_entry_for_client(mut entry: StorePluginEntry, active_base: Option<&str>) -> StorePluginEntry {
+    entry.icon_url = entry
+        .icon_url
+        .as_deref()
+        .map(|u| resolve_store_asset_url(active_base, u, true))
+        .filter(|u| !u.is_empty());
+    entry.screenshots = entry
+        .screenshots
+        .iter()
+        .map(|u| resolve_store_asset_url(active_base, u, true))
+        .filter(|u| !u.is_empty())
+        .collect();
+    entry.screenshot_thumbs = entry
+        .screenshot_thumbs
+        .iter()
+        .map(|u| resolve_store_asset_url(active_base, u, true))
+        .filter(|u| !u.is_empty())
+        .collect();
+    if entry.detail_url.is_none() {
+        if let Some(ref dp) = entry.detail_path {
+            let resolved = resolve_store_asset_url(active_base, dp, false);
+            if !resolved.is_empty() {
+                entry.detail_url = Some(resolved);
+            }
+        }
+    }
+    entry
+}
+
+fn normalize_detail_for_client(mut detail: StorePluginDetail, active_base: Option<&str>) -> StorePluginDetail {
+    detail.screenshots = detail
+        .screenshots
+        .iter()
+        .map(|u| resolve_store_asset_url(active_base, u, true))
+        .filter(|u| !u.is_empty())
+        .collect();
+    detail.screenshot_thumbs = detail
+        .screenshot_thumbs
+        .iter()
+        .map(|u| resolve_store_asset_url(active_base, u, true))
+        .filter(|u| !u.is_empty())
+        .collect();
+    detail
+}
+
+fn build_catalog_response(
+    source_name: &str,
+    active_base: Option<&str>,
+    raw_entries: &[StorePluginEntry],
     installed_ids: &HashSet<String>,
     enabled_ids: &HashSet<String>,
-    force_refresh: bool,
-) -> LukitResult<StoreCatalogResponse> {
-    if !force_refresh {
-        if let Ok(guard) = catalog_cache().read() {
-            if let Some(cached) = guard.as_ref() {
-                if cached.fetched_at.elapsed() < STORE_CATALOG_CACHE_TTL {
-                    let plugins = cached
-                        .plugins
-                        .iter()
-                        .cloned()
-                        .map(|mut p| {
-                            p.installed = installed_ids.contains(&p.entry.id);
-                            p.enabled = enabled_ids.contains(&p.entry.id);
-                            p
-                        })
-                        .collect();
-                    return Ok(StoreCatalogResponse {
-                        plugins,
-                        errors: cached.errors.clone(),
-                    });
+    errors: Vec<StoreFetchError>,
+) -> StoreCatalogResponse {
+    let plugins = raw_entries
+        .iter()
+        .cloned()
+        .map(|entry| {
+            let normalized = normalize_entry_for_client(entry, active_base);
+            let installed = installed_ids.contains(&normalized.id);
+            let enabled = enabled_ids.contains(&normalized.id);
+            StorePluginView {
+                entry: normalized,
+                source_name: source_name.to_string(),
+                installed,
+                enabled,
+            }
+        })
+        .collect();
+    StoreCatalogResponse { plugins, errors }
+}
+
+fn disk_catalog_path(paths: &LukitPaths) -> PathBuf {
+    paths.cache_dir.join("store-catalog.json")
+}
+
+fn load_disk_catalog(paths: &LukitPaths) -> Option<DiskStoreCatalog> {
+    let raw = fs::read_to_string(disk_catalog_path(paths)).ok()?;
+    serde_json::from_str::<DiskStoreCatalog>(&raw).ok()
+}
+
+fn save_disk_catalog(paths: &LukitPaths, catalog: &DiskStoreCatalog) {
+    let target = disk_catalog_path(paths);
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = target.with_extension("json.tmp");
+    if let Ok(serialized) = serde_json::to_string(catalog) {
+        if fs::write(&tmp, serialized).is_ok() {
+            let _ = fs::rename(&tmp, &target);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+enum CdnFetchOutcome {
+    NotModified {
+        base: String,
+    },
+    Ok {
+        base: String,
+        etag: Option<String>,
+        body: String,
+    },
+}
+
+/// 错峰多源 CDN 竞速拉取：主节点立即可达直接返回，1.2s 无响应则并发唤醒下一节点
+async fn fetch_from_cdn_race(
+    rel_paths: &[&str],
+    etag: Option<&str>,
+) -> Result<CdnFetchOutcome, String> {
+    let bases = get_ordered_store_bases();
+    let rels: Vec<String> = rel_paths.iter().map(|s| s.to_string()).collect();
+    let etag_owned = etag.map(str::to_string);
+    let done = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = tauri::async_runtime::channel::<Result<CdnFetchOutcome, String>>(bases.len());
+
+    for (idx, base) in bases.into_iter().enumerate() {
+        let tx = tx.clone();
+        let done = done.clone();
+        let rels = rels.clone();
+        let etag_clone = etag_owned.clone();
+
+        tauri::async_runtime::spawn(async move {
+            if idx > 0 {
+                let delay = Duration::from_millis(CDN_STAGGER_MS * idx as u64);
+                let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(delay)).await;
+            }
+            if done.load(Ordering::Acquire) {
+                return;
+            }
+
+            let mut last_err = String::new();
+            for rel in &rels {
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+                let url = format!("{}{}", base, rel.trim_start_matches('/'));
+                let mut req = shared_http_client().get(&url);
+                if let Some(ref tag) = etag_clone {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+                }
+                match req.send().await {
+                    Ok(resp) => {
+                        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+                            let _ = tx.send(Ok(CdnFetchOutcome::NotModified { base: base.clone() })).await;
+                            return;
+                        }
+                        if resp.status() == reqwest::StatusCode::NOT_FOUND && rels.len() > 1 {
+                            last_err = format!("404 ({url})");
+                            continue;
+                        }
+                        match resp.error_for_status() {
+                            Ok(ok_resp) => {
+                                let resp_etag = ok_resp
+                                    .headers()
+                                    .get(reqwest::header::ETAG)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_string);
+                                match ok_resp.text().await {
+                                    Ok(body) => {
+                                        let _ = tx
+                                            .send(Ok(CdnFetchOutcome::Ok {
+                                                base: base.clone(),
+                                                etag: resp_etag,
+                                                body,
+                                            }))
+                                            .await;
+                                        return;
+                                    }
+                                    Err(err) => {
+                                        last_err = format!("读取响应内容失败: {err}");
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                last_err = format!("HTTP 状态异常: {err}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        last_err = format!("网络请求失败: {err}");
+                    }
+                }
+            }
+            let _ = tx.send(Err(last_err)).await;
+        });
+    }
+    drop(tx);
+
+    let mut errors = Vec::new();
+    while let Some(res) = rx.recv().await {
+        match res {
+            Ok(outcome) => {
+                done.store(true, Ordering::Release);
+                match &outcome {
+                    CdnFetchOutcome::NotModified { base } | CdnFetchOutcome::Ok { base, .. } => {
+                        remember_fastest_base(base);
+                    }
+                }
+                return Ok(outcome);
+            }
+            Err(err) => {
+                if !err.is_empty() {
+                    errors.push(err);
                 }
             }
         }
     }
 
-    let result = match shared_http_client().get(DEFAULT_STORE_URL).send().await {
-        Ok(resp) => match resp.error_for_status() {
-            Ok(ok_resp) => match ok_resp.text().await {
-                Ok(body) => match serde_json::from_str::<RemoteStoreDocument>(&body) {
-                    Ok(doc) => Ok(doc),
-                    Err(err) => Err(format!("清单 JSON 解析失败: {err}")),
-                },
-                Err(err) => Err(format!("读取响应内容失败: {err}")),
-            },
-            Err(err) => Err(format!("HTTP 状态异常: {err}")),
-        },
-        Err(err) => Err(format!("网络请求失败: {err}")),
-    };
+    Err(errors
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "所有商店镜像节点均不可达".to_string()))
+}
 
-    let mut plugins = Vec::new();
-    let mut errors = Vec::new();
-    let mut seen_ids = HashSet::new();
-
-    match result {
-        Ok(doc) => {
-            let source_label = doc
+/// 执行一次远端目录拉取（支持 ETag 304 与多源 CDN 竞速），返回 Some(更新后的目录) 或 Ok(None) 表示 304 无变更
+async fn fetch_remote_catalog_and_persist(
+    paths: &LukitPaths,
+    current_etag: Option<&str>,
+) -> Result<Option<CachedStoreCatalog>, String> {
+    let outcome = fetch_from_cdn_race(&["store.min.json", "store.json"], current_etag).await?;
+    match outcome {
+        CdnFetchOutcome::NotModified { base } => {
+            if let Ok(mut guard) = catalog_cache().write() {
+                if let Some(ref mut cached) = *guard {
+                    cached.fetched_at = Instant::now();
+                    cached.active_base = Some(base);
+                }
+            }
+            Ok(None)
+        }
+        CdnFetchOutcome::Ok { base, etag, body } => {
+            let doc: RemoteStoreDocument =
+                serde_json::from_str(&body).map_err(|err| format!("清单 JSON 解析失败: {err}"))?;
+            let source_name = doc
                 .name
                 .unwrap_or_else(|| DEFAULT_STORE_NAME.to_string());
+            let mut seen_ids = HashSet::new();
+            let mut plugins = Vec::new();
             for entry in doc.plugins {
                 if validate_plugin_id(&entry.id).is_err() {
                     continue;
@@ -194,35 +516,245 @@ pub async fn fetch_default_store_catalog(
                 if !seen_ids.insert(entry.id.clone()) {
                     continue;
                 }
-                let installed = installed_ids.contains(&entry.id);
-                let enabled = enabled_ids.contains(&entry.id);
-                plugins.push(StorePluginView {
-                    entry,
-                    source_name: source_label.clone(),
-                    installed,
-                    enabled,
-                });
+                plugins.push(entry);
+            }
+
+            let disk = DiskStoreCatalog {
+                source_name: source_name.clone(),
+                etag: etag.clone(),
+                active_base: Some(base.clone()),
+                saved_at_ms: now_epoch_ms(),
+                plugins: plugins.clone(),
+            };
+            save_disk_catalog(paths, &disk);
+
+            let cached = CachedStoreCatalog {
+                fetched_at: Instant::now(),
+                source_name,
+                etag,
+                active_base: Some(base),
+                plugins,
+            };
+            if let Ok(mut guard) = catalog_cache().write() {
+                *guard = Some(cached.clone());
+            }
+            Ok(Some(cached))
+        }
+    }
+}
+
+fn spawn_swr_background_refresh(app: Option<AppHandle>, paths: LukitPaths, etag: Option<String>) {
+    if SWR_REFRESH_INFLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let updated = fetch_remote_catalog_and_persist(&paths, etag.as_deref()).await;
+        SWR_REFRESH_INFLIGHT.store(false, Ordering::Release);
+        if let Ok(Some(_)) = updated {
+            if let Some(app_handle) = app {
+                let _ = app_handle.emit(EVENT_STORE_CATALOG_UPDATED, ());
+            }
+        }
+    });
+}
+
+/// 启动完成后延迟 9 秒做一次低优先级 ETag 预热，确保首次点开商店即可秒开
+pub fn spawn_store_catalog_prewarm(app: AppHandle, paths: LukitPaths) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(9));
+        let disk_etag = load_disk_catalog(&paths).and_then(|d| {
+            if let Some(ref b) = d.active_base {
+                remember_fastest_base(b);
+            }
+            d.etag
+        });
+        spawn_swr_background_refresh(Some(app), paths, disk_etag);
+    });
+}
+
+/// 从内置官方源拉取插件目录：
+/// - 支持本地磁盘持久化缓存 + SWR 秒开（<20ms 返回缓存，同时后台携带 ETag 静默校验并推送刷新）
+/// - 多源 CDN 错峰竞速（GitHub Pages -> jsDelivr -> GitHub Raw）+ gzip/brotli 压缩传输
+pub async fn fetch_default_store_catalog(
+    app: Option<&AppHandle>,
+    paths: &LukitPaths,
+    installed_ids: &HashSet<String>,
+    enabled_ids: &HashSet<String>,
+    force_refresh: bool,
+) -> LukitResult<StoreCatalogResponse> {
+    // 1. 先尝试命中内存缓存或磁盘持久化缓存
+    let existing_cache: Option<(CachedStoreCatalog, bool)> = {
+        let mem = catalog_cache().read().ok().and_then(|g| g.clone());
+        if let Some(c) = mem {
+            let is_fresh = c.fetched_at.elapsed() < STORE_CATALOG_CACHE_TTL;
+            Some((c, is_fresh))
+        } else if let Some(disk) = load_disk_catalog(paths) {
+            if let Some(ref base) = disk.active_base {
+                remember_fastest_base(base);
+            }
+            let hydrated = CachedStoreCatalog {
+                fetched_at: Instant::now()
+                    .checked_sub(STORE_CATALOG_CACHE_TTL)
+                    .unwrap_or_else(Instant::now),
+                source_name: disk.source_name,
+                etag: disk.etag,
+                active_base: disk.active_base,
+                plugins: disk.plugins,
+            };
+            if let Ok(mut guard) = catalog_cache().write() {
+                *guard = Some(hydrated.clone());
+            }
+            Some((hydrated, false))
+        } else {
+            None
+        }
+    };
+
+    if !force_refresh {
+        if let Some((cached, is_fresh)) = existing_cache {
+            if !is_fresh {
+                spawn_swr_background_refresh(app.cloned(), paths.clone(), cached.etag.clone());
+            }
+            return Ok(build_catalog_response(
+                &cached.source_name,
+                cached.active_base.as_deref(),
+                &cached.plugins,
+                installed_ids,
+                enabled_ids,
+                Vec::new(),
+            ));
+        }
+    }
+
+    // 2. 强制刷新或首次冷启动无缓存：直接走多源 CDN 竞速 + ETag 校验
+    let prev_etag = existing_cache.as_ref().and_then(|(c, _)| c.etag.clone());
+    match fetch_remote_catalog_and_persist(paths, prev_etag.as_deref()).await {
+        Ok(Some(updated)) => Ok(build_catalog_response(
+            &updated.source_name,
+            updated.active_base.as_deref(),
+            &updated.plugins,
+            installed_ids,
+            enabled_ids,
+            Vec::new(),
+        )),
+        Ok(None) => {
+            if let Some((cached, _)) = existing_cache {
+                Ok(build_catalog_response(
+                    &cached.source_name,
+                    cached.active_base.as_deref(),
+                    &cached.plugins,
+                    installed_ids,
+                    enabled_ids,
+                    Vec::new(),
+                ))
+            } else {
+                Ok(StoreCatalogResponse {
+                    plugins: Vec::new(),
+                    errors: Vec::new(),
+                })
             }
         }
         Err(error) => {
-            errors.push(StoreFetchError {
+            let err_item = StoreFetchError {
                 source_name: DEFAULT_STORE_NAME.to_string(),
                 error,
-            });
+            };
+            if let Some((cached, _)) = existing_cache {
+                Ok(build_catalog_response(
+                    &cached.source_name,
+                    cached.active_base.as_deref(),
+                    &cached.plugins,
+                    installed_ids,
+                    enabled_ids,
+                    vec![err_item],
+                ))
+            } else {
+                Ok(StoreCatalogResponse {
+                    plugins: Vec::new(),
+                    errors: vec![err_item],
+                })
+            }
+        }
+    }
+}
+
+/// 按需懒加载插件详情元数据（`details/<id>.json`），按 `version` 持久化缓存至 `~/.lukit/.cache/store-details/`
+pub async fn fetch_store_plugin_detail(
+    paths: &LukitPaths,
+    plugin_id: &str,
+    version: &str,
+    detail_path: Option<&str>,
+    detail_url: Option<&str>,
+) -> LukitResult<StorePluginDetail> {
+    validate_plugin_id(plugin_id)?;
+
+    let cache_dir = paths.cache_dir.join("store-details");
+    let cache_file = cache_dir.join(format!("{plugin_id}.json"));
+    if let Ok(raw) = fs::read_to_string(&cache_file) {
+        if let Ok(cached) = serde_json::from_str::<DiskStoreDetailCache>(&raw) {
+            if cached.version == version {
+                return Ok(normalize_detail_for_client(
+                    cached.detail,
+                    cached.active_base.as_deref(),
+                ));
+            }
         }
     }
 
-    if errors.is_empty() || !plugins.is_empty() {
-        if let Ok(mut guard) = catalog_cache().write() {
-            *guard = Some(CachedStoreCatalog {
-                fetched_at: Instant::now(),
-                plugins: plugins.clone(),
-                errors: errors.clone(),
-            });
+    let mut fetched_body: Option<(String, Option<String>)> = None;
+    let rel = detail_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("details/{plugin_id}.json"));
+
+    if let Ok(CdnFetchOutcome::Ok { base, body, .. }) = fetch_from_cdn_race(&[rel.as_str()], None).await {
+        fetched_body = Some((body, Some(base)));
+    }
+
+    if fetched_body.is_none() {
+        if let Some(url) = detail_url.map(str::trim).filter(|u| {
+            let l = u.to_ascii_lowercase();
+            l.starts_with("https://") || l.starts_with("http://")
+        }) {
+            if let Ok(resp) = shared_http_client().get(url).send().await {
+                if let Ok(ok_resp) = resp.error_for_status() {
+                    if let Ok(body) = ok_resp.text().await {
+                        let base = fastest_base_lock().read().ok().and_then(|g| g.clone());
+                        fetched_body = Some((body, base));
+                    }
+                }
+            }
         }
     }
 
-    Ok(StoreCatalogResponse { plugins, errors })
+    let Some((body, active_base)) = fetched_body else {
+        return Ok(StorePluginDetail::default());
+    };
+
+    let detail: StorePluginDetail = serde_json::from_str(&body)
+        .map_err(|err| LukitError::InvalidPluginAction(format!("详情 JSON 解析失败: {err}")))?;
+
+    if fs::create_dir_all(&cache_dir).is_ok() {
+        let disk = DiskStoreDetailCache {
+            version: version.to_string(),
+            active_base: active_base.clone(),
+            detail: detail.clone(),
+        };
+        if let Ok(serialized) = serde_json::to_string(&disk) {
+            let tmp = cache_file.with_extension("json.tmp");
+            if fs::write(&tmp, serialized).is_ok() {
+                let _ = fs::rename(&tmp, &cache_file);
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    Ok(normalize_detail_for_client(detail, active_base.as_deref()))
 }
 
 /// 强制校验下载包的 SHA-256 哈希值
@@ -245,23 +777,135 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> LukitResult<()> {
     Ok(())
 }
 
-/// 下载 `.zip`、强制 SHA-256 校验、原子解压至 `~/.lukit/plugins/<id>/`
+fn emit_install_progress(
+    app: Option<&AppHandle>,
+    plugin_id: &str,
+    downloaded: u64,
+    total: Option<u64>,
+    phase: &str,
+) {
+    if let Some(app_handle) = app {
+        let percent = total.and_then(|t| {
+            if t > 0 {
+                Some(((downloaded.saturating_mul(100)) / t).min(100) as u8)
+            } else {
+                None
+            }
+        });
+        let _ = app_handle.emit(
+            EVENT_PLUGIN_INSTALL_PROGRESS,
+            PluginInstallProgressEvent {
+                plugin_id: plugin_id.to_string(),
+                downloaded,
+                total,
+                percent,
+                phase: phase.to_string(),
+            },
+        );
+    }
+}
+
+fn build_download_candidates(raw_url: &str) -> Vec<String> {
+    let trimmed = raw_url.trim();
+    let mut urls = vec![trimmed.to_string()];
+    if trimmed.starts_with("https://github.com/") && trimmed.contains("/releases/download/") {
+        urls.push(format!("https://ghfast.top/{trimmed}"));
+    }
+    urls
+}
+
+/// 流式下载 `.zip`（推送百分比进度 + GitHub Release 镜像兜底）、强制 SHA-256 校验、原子解压至 `~/.lukit/plugins/<id>/`
 pub async fn download_and_install_plugin(
+    app: Option<&AppHandle>,
     paths: &LukitPaths,
     entry: &StorePluginEntry,
 ) -> LukitResult<PluginManifest> {
     validate_plugin_id(&entry.id)?;
 
     let client = shared_http_client();
-    let bytes = client
-        .get(&entry.download_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let candidates = build_download_candidates(&entry.download_url);
+    let mut last_err: Option<LukitError> = None;
+    let mut downloaded_bytes: Option<Vec<u8>> = None;
+
+    for url in candidates {
+        emit_install_progress(app, &entry.id, 0, None, "downloading");
+        let resp = match client.get(&url).timeout(Duration::from_secs(45)).send().await {
+            Ok(r) => match r.error_for_status() {
+                Ok(ok) => ok,
+                Err(err) => {
+                    last_err = Some(err.into());
+                    continue;
+                }
+            },
+            Err(err) => {
+                last_err = Some(err.into());
+                continue;
+            }
+        };
+
+        let total = resp.content_length();
+        let mut resp = resp;
+        let mut buf = Vec::with_capacity(total.unwrap_or(65_536).min(16 * 1024 * 1024) as usize);
+        let mut last_emit = Instant::now();
+        let mut last_pct: Option<u8> = None;
+        let mut failed = false;
+
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    buf.extend_from_slice(&chunk);
+                    let cur_len = buf.len() as u64;
+                    let cur_pct = total.and_then(|t| {
+                        if t > 0 {
+                            Some(((cur_len.saturating_mul(100)) / t).min(100) as u8)
+                        } else {
+                            None
+                        }
+                    });
+                    let should_emit = last_emit.elapsed() >= Duration::from_millis(120)
+                        || cur_pct
+                            .zip(last_pct)
+                            .map(|(a, b)| a.saturating_sub(b) >= 5)
+                            .unwrap_or(cur_pct.is_some());
+                    if should_emit {
+                        emit_install_progress(app, &entry.id, cur_len, total, "downloading");
+                        last_emit = Instant::now();
+                        last_pct = cur_pct;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    last_err = Some(err.into());
+                    failed = true;
+                    break;
+                }
+            }
+        }
+
+        if !failed && !buf.is_empty() {
+            emit_install_progress(app, &entry.id, buf.len() as u64, total.or(Some(buf.len() as u64)), "verifying");
+            downloaded_bytes = Some(buf);
+            break;
+        }
+    }
+
+    let bytes = match downloaded_bytes {
+        Some(b) => b,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                LukitError::InvalidPluginAction("下载插件包失败".to_string())
+            }));
+        }
+    };
 
     verify_sha256(&bytes, &entry.sha256)?;
+    emit_install_progress(
+        app,
+        &entry.id,
+        bytes.len() as u64,
+        Some(bytes.len() as u64),
+        "installing",
+    );
     install_plugin_from_zip_bytes(paths, &entry.id, &bytes)
 }
 
@@ -495,7 +1139,6 @@ mod tests {
 
     #[test]
     fn test_store_plugin_entry_minimal_fields() {
-        // 仅含必填字段的精简 store.json 条目必须可正常反序列化
         let legacy_json = r#"{
             "id": "legacy-tool",
             "name": "Legacy Tool",
@@ -514,7 +1157,6 @@ mod tests {
         assert!(legacy.regex_cmds.is_empty());
         assert!(legacy.detail_description.is_none());
 
-        // 新版 store.json（包含全部扩展字段）
         let extended_json = r#"{
             "id": "json-formatter",
             "name": "JSON 格式化",
@@ -528,7 +1170,9 @@ mod tests {
             "size": "18 KB",
             "cmds": ["json", "format"],
             "regexCmds": ["^\\s*[\\{\\[].*[\\}\\]]\\s*$"],
-            "detailDescription": "支持一键美化、压缩与语法错误定位。"
+            "detailDescription": "支持一键美化、压缩与语法错误定位。",
+            "detailPath": "details/json-formatter.json",
+            "screenshotThumbs": ["assets/media/json-formatter/shot-1-thumb.webp"]
         }"#;
         let ext: StorePluginEntry = serde_json::from_str(extended_json).expect("parse extended");
         assert_eq!(ext.category.as_deref(), Some("dev"));
@@ -536,6 +1180,8 @@ mod tests {
         assert_eq!(ext.cmds, vec!["json", "format"]);
         assert_eq!(ext.regex_cmds.len(), 1);
         assert!(ext.detail_description.is_some());
+        assert_eq!(ext.detail_path.as_deref(), Some("details/json-formatter.json"));
+        assert_eq!(ext.screenshot_thumbs.len(), 1);
     }
 
     #[test]
@@ -557,7 +1203,6 @@ mod tests {
         assert_eq!(m1.id, "local-qr");
         assert!(!upgraded1);
 
-        // 模拟写入用户私有数据
         fs::write(paths.plugin_dir("local-qr").join("data.json"), r#"{"size":320}"#)
             .expect("write user data");
 
