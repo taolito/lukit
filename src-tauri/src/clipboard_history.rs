@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -565,6 +566,104 @@ pub fn capture_system_clipboard() -> ClipboardReadOutcome {
     ClipboardReadOutcome::Empty
 }
 
+/// 统一的图片预览载荷（可供剪贴板历史、搜索框胶囊及后续任意文件/媒体插件复用）
+#[derive(Debug, Clone)]
+pub struct ImagePreviewData {
+    pub width: u32,
+    pub height: u32,
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl ImagePreviewData {
+    pub fn to_base64(&self) -> String {
+        BASE64_STANDARD.encode(&self.bytes)
+    }
+
+    pub fn to_data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.to_base64())
+    }
+}
+
+/// 统一的常见图片扩展名 -> MIME 类型映射（单一事实来源）
+pub fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" | "jfif" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "ico" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+/// 统一读取本地图片文件并生成带 MIME 的预览字节：
+/// - 读取前先校验文件体积上限，防止大文件撑爆内存；
+/// - PNG 在指定 `max_thumb_edge` 时自动等比缩放并回填准确宽高；
+/// - 其余常见格式由 WebView2 原生解码，直接返回原始字节与准确 MIME。
+pub fn load_local_image_preview(
+    path: &Path,
+    ext_hint: &str,
+    max_bytes: usize,
+    max_thumb_edge: Option<u32>,
+) -> LukitResult<ImagePreviewData> {
+    let ext = if !ext_hint.trim().is_empty() {
+        ext_hint.trim().to_string()
+    } else {
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let mime = image_mime_for_ext(&ext)
+        .ok_or_else(|| LukitError::InvalidPluginAction("该文件不是支持预览的图片格式".into()))?;
+
+    let meta = fs::metadata(path)?;
+    let len = meta.len();
+    if len == 0 || len > max_bytes as u64 {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "图片文件体积超出预览上限（{} MB）",
+            (max_bytes / (1024 * 1024)).max(1)
+        )));
+    }
+
+    let raw = fs::read(path)?;
+    if mime == "image/png" {
+        if let Ok((w, h, rgba)) = decode_png_bytes_to_rgba(&raw) {
+            if let Some(edge) = max_thumb_edge {
+                if w > edge || h > edge {
+                    if let Some((tw, th, tr)) = downscale_rgba_thumbnail(w, h, &rgba, edge) {
+                        if let Ok(thumb_png) = rgba_to_png_bytes(tw, th, &tr) {
+                            return Ok(ImagePreviewData {
+                                width: w,
+                                height: h,
+                                mime,
+                                bytes: thumb_png,
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(ImagePreviewData {
+                width: w,
+                height: h,
+                mime,
+                bytes: raw,
+            });
+        }
+    }
+
+    Ok(ImagePreviewData {
+        width: 0,
+        height: 0,
+        mime,
+        bytes: raw,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ClipboardHistoryStore {
     paths: LukitPaths,
@@ -1042,6 +1141,60 @@ impl ClipboardHistoryStore {
         Ok((w, h, b64))
     }
 
+    /// 统一获取剪贴板记录的图片预览（带真实 MIME）：
+    /// - 优先读取截图/剪贴板原生图片（image 类型，返回 image/png）；
+    /// - 若为 files 类型，按可选 `file_index` 或首个可预览图片文件读取原始字节（支持 PNG/JPG/WebP/GIF/BMP/SVG/ICO/AVIF 等 WebView2 原生格式）。
+    pub fn get_image_preview(
+        &self,
+        id: &str,
+        prefer_thumb: bool,
+        file_index: Option<usize>,
+    ) -> LukitResult<ImagePreviewData> {
+        let item = self
+            .get_item(id)?
+            .ok_or_else(|| LukitError::ItemNotFound(id.to_string()))?;
+
+        let stored_file = if prefer_thumb {
+            item.thumb_file.clone().or_else(|| item.image_file.clone())
+        } else {
+            item.image_file.clone().or_else(|| item.thumb_file.clone())
+        };
+        if let Some(f) = stored_file {
+            let bytes = fs::read(self.paths.clipboard_history_images_dir().join(f))?;
+            return Ok(ImagePreviewData {
+                width: item.width.unwrap_or(0),
+                height: item.height.unwrap_or(0),
+                mime: "image/png",
+                bytes,
+            });
+        }
+
+        if item.kind == "files" {
+            let candidate = if let Some(idx) = file_index {
+                item.files
+                    .get(idx)
+                    .filter(|f| !f.is_dir && image_mime_for_ext(&f.ext).is_some())
+            } else {
+                item.files
+                    .iter()
+                    .find(|f| !f.is_dir && image_mime_for_ext(&f.ext).is_some())
+            };
+            if let Some(entry) = candidate {
+                let thumb_edge = if prefer_thumb { Some(240) } else { None };
+                return load_local_image_preview(
+                    Path::new(&entry.path),
+                    &entry.ext,
+                    MAX_IMAGE_BYTES,
+                    thumb_edge,
+                );
+            }
+        }
+
+        Err(LukitError::InvalidPluginAction(
+            "该剪贴板记录不是图片类型".into(),
+        ))
+    }
+
     pub fn set_pinned(&self, id: &str, pinned: bool) -> LukitResult<ClipboardHistoryItem> {
         let (updated, snapshot) = {
             let mut guard = self.items.lock().map_err(|_| LukitError::StateLock)?;
@@ -1164,49 +1317,20 @@ impl ClipboardHistoryStore {
         ))
     }
 
-    /// 为本地图片文件生成轻量化预览 Data URL（供搜索框胶囊直接显示图片内容）
+    /// 为本地图片文件生成轻量化预览 Data URL（复用统一本地图片预览加载器）
     fn build_image_file_preview_data_url(entry: &ClipboardFileEntry) -> Option<String> {
         if entry.is_dir {
             return None;
         }
-        let ext = entry.ext.to_ascii_lowercase();
-        let file_size = entry.size.unwrap_or(0);
-        if ext == "png" {
-            if file_size > MAX_IMAGE_BYTES as u64 {
-                return None;
-            }
-            let raw = fs::read(&entry.path).ok()?;
-            if let Ok((w, h, rgba)) = decode_png_bytes_to_rgba(&raw) {
-                let thumb = if w > 96 || h > 96 {
-                    downscale_rgba_thumbnail(w, h, &rgba, 96)
-                        .and_then(|(tw, th, tr)| rgba_to_png_bytes(tw, th, &tr).ok())
-                        .unwrap_or(raw)
-                } else {
-                    raw
-                };
-                return Some(format!(
-                    "data:image/png;base64,{}",
-                    BASE64_STANDARD.encode(&thumb)
-                ));
-            }
-            return None;
-        }
-        let mime = match ext.as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            "bmp" => "image/bmp",
-            "ico" => "image/x-icon",
-            "svg" => "image/svg+xml",
-            "avif" => "image/avif",
-            _ => return None,
+        const MAX_PILL_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+        let max_bytes = if entry.ext.eq_ignore_ascii_case("png") {
+            MAX_IMAGE_BYTES
+        } else {
+            MAX_PILL_PREVIEW_BYTES
         };
-        const MAX_PREVIEW_FILE_BYTES: u64 = 4 * 1024 * 1024;
-        if file_size == 0 || file_size > MAX_PREVIEW_FILE_BYTES {
-            return None;
-        }
-        let raw = fs::read(&entry.path).ok()?;
-        Some(format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&raw)))
+        load_local_image_preview(Path::new(&entry.path), &entry.ext, max_bytes, Some(96))
+            .ok()
+            .map(|preview| preview.to_data_url())
     }
 
     /// 复用统一剪贴板采集器读取当前快照（优先级：文件 CF_HDROP > 图片 CF_DIB/PNG > 非空文本）

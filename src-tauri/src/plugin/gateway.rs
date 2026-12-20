@@ -1313,13 +1313,19 @@ pub async fn dispatch_plugin_action_async(
                 .get("full")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let (width, height, base64) = history.get_image_base64(id, !full)?;
+            let file_index = payload
+                .get("fileIndex")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let preview = history.get_image_preview(id, !full, file_index)?;
+            let base64 = preview.to_base64();
             Ok(json!({
                 "id": id,
-                "width": width,
-                "height": height,
+                "width": preview.width,
+                "height": preview.height,
+                "mime": preview.mime,
                 "base64": base64,
-                "dataUrl": format!("data:image/png;base64,{base64}"),
+                "dataUrl": format!("data:{};base64,{base64}", preview.mime),
             }))
         }
         "clipboardHistory.pin" => {
