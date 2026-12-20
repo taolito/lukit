@@ -145,6 +145,12 @@ pub enum ClipboardAttachment {
     },
     Files {
         files: Vec<ClipboardFileEntry>,
+        #[serde(
+            rename = "previewDataUrl",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        preview_data_url: Option<String>,
     },
 }
 
@@ -1158,13 +1164,69 @@ impl ClipboardHistoryStore {
         ))
     }
 
+    /// 为本地图片文件生成轻量化预览 Data URL（供搜索框胶囊直接显示图片内容）
+    fn build_image_file_preview_data_url(entry: &ClipboardFileEntry) -> Option<String> {
+        if entry.is_dir {
+            return None;
+        }
+        let ext = entry.ext.to_ascii_lowercase();
+        let file_size = entry.size.unwrap_or(0);
+        if ext == "png" {
+            if file_size > MAX_IMAGE_BYTES as u64 {
+                return None;
+            }
+            let raw = fs::read(&entry.path).ok()?;
+            if let Ok((w, h, rgba)) = decode_png_bytes_to_rgba(&raw) {
+                let thumb = if w > 96 || h > 96 {
+                    downscale_rgba_thumbnail(w, h, &rgba, 96)
+                        .and_then(|(tw, th, tr)| rgba_to_png_bytes(tw, th, &tr).ok())
+                        .unwrap_or(raw)
+                } else {
+                    raw
+                };
+                return Some(format!(
+                    "data:image/png;base64,{}",
+                    BASE64_STANDARD.encode(&thumb)
+                ));
+            }
+            return None;
+        }
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "ico" => "image/x-icon",
+            "svg" => "image/svg+xml",
+            "avif" => "image/avif",
+            _ => return None,
+        };
+        const MAX_PREVIEW_FILE_BYTES: u64 = 4 * 1024 * 1024;
+        if file_size == 0 || file_size > MAX_PREVIEW_FILE_BYTES {
+            return None;
+        }
+        let raw = fs::read(&entry.path).ok()?;
+        Some(format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&raw)))
+    }
+
     /// 复用统一剪贴板采集器读取当前快照（优先级：文件 CF_HDROP > 图片 CF_DIB/PNG > 非空文本）
     fn read_clipboard_snapshot(&self) -> Option<(String, ClipboardAttachment)> {
         match capture_system_clipboard() {
             ClipboardReadOutcome::Captured(ClipboardCapture::Files {
                 files,
                 content_hash,
-            }) => Some((content_hash, ClipboardAttachment::Files { files })),
+            }) => {
+                let preview_data_url = files
+                    .first()
+                    .and_then(Self::build_image_file_preview_data_url);
+                Some((
+                    content_hash,
+                    ClipboardAttachment::Files {
+                        files,
+                        preview_data_url,
+                    },
+                ))
+            }
             ClipboardReadOutcome::Captured(ClipboardCapture::Image {
                 width,
                 height,

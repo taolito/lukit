@@ -216,7 +216,7 @@ body,
   gap: 6px;
   height: 34px;
   max-width: 280px;
-  padding: 0 6px 0 12px;
+  padding: 0 6px 0 8px;
   border-radius: 10px;
   border: 1px solid transparent;
   background: rgba(255, 255, 255, 0.095);
@@ -278,6 +278,110 @@ body,
   justify-content: center;
   color: var(--accent);
   flex-shrink: 0;
+}
+
+.clipboard-attachment-ext-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 21px;
+  min-width: 28px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+  user-select: none;
+  background: rgba(96, 205, 255, 0.16);
+  color: #7cd4ff;
+  border: 1px solid rgba(96, 205, 255, 0.24);
+}
+
+.clipboard-attachment-ext-badge.is-compact {
+  font-size: 8.5px;
+  padding: 0 4px;
+  letter-spacing: 0;
+}
+
+.clipboard-attachment-ext-badge.is-pdf {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.28);
+}
+
+.clipboard-attachment-ext-badge.is-doc {
+  background: rgba(96, 165, 250, 0.16);
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+.clipboard-attachment-ext-badge.is-sheet {
+  background: rgba(74, 222, 128, 0.16);
+  color: #86efac;
+  border-color: rgba(74, 222, 128, 0.28);
+}
+
+.clipboard-attachment-ext-badge.is-archive {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.28);
+}
+
+.clipboard-attachment-ext-badge.is-media {
+  background: rgba(192, 132, 252, 0.16);
+  color: #d8b4fe;
+  border-color: rgba(192, 132, 252, 0.28);
+}
+
+.clipboard-attachment-ext-badge.is-code {
+  background: rgba(45, 212, 191, 0.16);
+  color: #5eead4;
+  border-color: rgba(45, 212, 191, 0.28);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-ext-badge {
+  background: rgba(0, 103, 192, 0.10);
+  color: #005a9e;
+  border-color: rgba(0, 103, 192, 0.22);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-ext-badge.is-pdf {
+  background: rgba(220, 38, 38, 0.10);
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.22);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-ext-badge.is-doc {
+  background: rgba(37, 99, 235, 0.10);
+  color: #1d4ed8;
+  border-color: rgba(37, 99, 235, 0.22);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-ext-badge.is-sheet {
+  background: rgba(22, 163, 74, 0.10);
+  color: #15803d;
+  border-color: rgba(22, 163, 74, 0.22);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-ext-badge.is-archive {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.24);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-ext-badge.is-media {
+  background: rgba(147, 51, 234, 0.10);
+  color: #7e22ce;
+  border-color: rgba(147, 51, 234, 0.22);
+}
+
+:root[data-resolved-theme="light"] .clipboard-attachment-ext-badge.is-code {
+  background: rgba(13, 148, 136, 0.10);
+  color: #0f766e;
+  border-color: rgba(13, 148, 136, 0.22);
 }
 
 .clipboard-attachment-meta {
