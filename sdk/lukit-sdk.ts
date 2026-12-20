@@ -1,5 +1,5 @@
 /**
- * @lukit/plugin-sdk — Lukit 沙箱插件客户端 SDK（TypeScript）
+ * @taolito/lukit-plugin-sdk — Lukit 沙箱插件客户端 SDK（TypeScript）
  *
  * 零外部依赖，封装与 Lukit 宿主（PluginHostView + Rust 权限网关）之间的
  * postMessage 通信协议，完整覆盖 P0 / P1 / P2-P3 全部宿主能力。

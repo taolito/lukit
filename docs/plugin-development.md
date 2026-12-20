@@ -114,7 +114,7 @@ Lukit 插件是运行在安全隔离沙箱中的轻量化前端/原生扩展模�
 
 ---
 
-## 3. `@lukit/plugin-sdk` 接入方式
+## 3. `@taolito/lukit-plugin-sdk` 接入方式
 
 项目在 `sdk/` 目录下提供零外部依赖的 TypeScript 与浏览器 JS 客户端：
 

@@ -25,7 +25,7 @@ Lukit 是一款基于 **Rust + Tauri v2 + React + TypeScript** 打造的跨平�
 ## 文档导航
 
 - **[系统架构与核心机制](docs/architecture.md)**：前后端模块划分、`~/.lukit/` 目录结构、无阻塞启动、智能剪贴板胶囊及 WebDAV 三方合并同步设计。
-- **[插件开发指南](docs/plugin-development.md)**：`manifest.json` 完整字段、`@lukit/plugin-sdk` 权限与 API、独立设置页、快捷键绑定 API 与自定义独立窗口几何声明。
+- **[插件开发指南](docs/plugin-development.md)**：`manifest.json` 完整字段、`@taolito/lukit-plugin-sdk` 权限与 API、独立设置页、快捷键绑定 API 与自定义独立窗口几何声明。
 
 ## 目录结构
 
@@ -49,7 +49,7 @@ lukit/
 │       ├── search/             # 应用扫描、拼音/正则模糊检索引擎与图标缓存
 │       ├── plugin/             # Manifest 解析、权限网关、凭证库与 Sidecar
 │       └── store/              # 官方社区源拉取与 SHA-256 安全解压安装
-├── sdk/                        # @lukit/plugin-sdk（零依赖 TS / JS 客户端）
+├── sdk/                        # @taolito/lukit-plugin-sdk（零依赖 TS / JS 客户端）
 └── docs/                       # 架构文档与插件开发手册
 ```
 
