@@ -126,6 +126,7 @@ export function App() {
   const [dataRoot, setDataRoot] = useState<string>("~/.lukit");
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const queryRef = useRef(query);
   const clipboardAttachmentRef = useRef<ClipboardAttachment | null>(
     clipboardAttachment
@@ -411,17 +412,24 @@ export function App() {
     runSearch(effectiveQuery, pluginsFirst, clipboardAttachment);
   }, [mode, committedQuery, clipboardAttachment, runSearch]);
 
-  // 确定性一步到位调整窗口高度，避免首屏数据未就绪时触发无意义 resize 导致 WebView2 SwapChain 重复重建
+  // 确定性一步到位调整窗口高度：自适应搜索态优先贴合 .lukit-shell 实际渲染高度，彻底消除底部多余空白区域
   useLayoutEffect(() => {
     if (!bootstrapped) return;
-    const target = computeWindowHeight(
+    const estimated = computeWindowHeight(
       mode,
       hasQuery,
       displayedItems.length,
       Boolean(statusMessage),
       menuOpen
     );
-    syncWindowHeight(target);
+    if (mode === "search" && !menuOpen && shellRef.current) {
+      const measured = Math.ceil(shellRef.current.getBoundingClientRect().height);
+      if (measured >= 62 && measured <= EXPANDED_PLUGIN_HEIGHT) {
+        syncWindowHeight(measured);
+        return;
+      }
+    }
+    syncWindowHeight(estimated);
   }, [bootstrapped, mode, hasQuery, displayedItems.length, statusMessage, menuOpen, syncWindowHeight]);
 
   useEffect(() => {
@@ -867,6 +875,7 @@ export function App() {
 
   return (
     <div
+      ref={shellRef}
       className={`lukit-shell ${isGlobalSearch ? "is-adaptive" : "is-expanded"}`}
     >
       <SearchBar

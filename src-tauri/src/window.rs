@@ -2217,11 +2217,11 @@ pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f6
             .map(|sz| sz.height as i32)
             .unwrap_or_else(|| (MAIN_WINDOW_FIXED_HEIGHT * scale).ceil() as i32)
             .max(100);
-        // 留出 2px 透明余量防止高分屏（125%/150%）小数舍入裁切底部 1px 圆角描边
+        // 仅留 1px 透明防裁切余量，防止高分屏小数舍入裁切底部 1px 描边
         let target_h = if clamped >= MAIN_WINDOW_FIXED_HEIGHT {
             max_phys_h
         } else {
-            ((clamped + 2.0) * scale).ceil() as i32
+            ((clamped + 1.0) * scale).ceil() as i32
         }
         .clamp(1, max_phys_h);
 
