@@ -333,8 +333,9 @@ pub fn run() {
                                                         // 插件级「默认入口热键」默认进入主界面（仅全屏覆盖层类插件仍走独立窗口）
                                                         is_fullscreen_overlay
                                                     } else {
-                                                        // 功能级快捷键：支持独立窗口的功能直接弹出独立窗口
+                                                        // 功能级快捷键：声明了 windowMode 或拥有 window.create 权限的功能直接弹出独立窗口
                                                         effective_spec.is_some()
+                                                            || manifest.permissions.iter().any(|p| p == "window.create")
                                                     }
                                                 }
                                             };

@@ -348,6 +348,7 @@ pub fn build_installed_summary(
         .or_else(|| plugin_shortcuts.get(&m.id))
         .or_else(|| plugin_shortcuts.get(&win_key))
         .cloned();
+    let has_window_create = m.permissions.iter().any(|p| p == "window.create");
     let any_feat_has_window = m.features.iter().any(|f| f.window_mode.is_some());
     let plugin_is_fullscreen_overlay = m
         .window_mode
@@ -365,7 +366,13 @@ pub fn build_installed_summary(
             let effective_window_mode = if any_feat_has_window {
                 f.window_mode.clone()
             } else if idx == 0 && !plugin_is_fullscreen_overlay {
-                m.window_mode.clone()
+                m.window_mode.clone().or_else(|| {
+                    if has_window_create {
+                        Some(PluginWindowSpec::default_custom())
+                    } else {
+                        None
+                    }
+                })
             } else {
                 None
             };
