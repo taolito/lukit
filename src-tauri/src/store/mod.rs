@@ -10,15 +10,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use zip::ZipArchive;
 
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
-use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
+use crate::plugin::manifest::{scan_installed_manifests, validate_plugin_id, PluginManifest};
 
 pub const EVENT_STORE_CATALOG_UPDATED: &str = "lukit://store-catalog-updated";
 pub const EVENT_PLUGIN_INSTALL_PROGRESS: &str = "lukit://plugin-install-progress";
+pub const EVENT_PLUGINS_AUTO_UPDATED: &str = "lukit://plugins-auto-updated";
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -196,6 +197,143 @@ static SHARED_STORE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static STORE_CATALOG_CACHE: OnceLock<RwLock<Option<CachedStoreCatalog>>> = OnceLock::new();
 static FASTEST_STORE_BASE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 static SWR_REFRESH_INFLIGHT: AtomicBool = AtomicBool::new(false);
+static AUTO_UPDATE_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn parse_semver_core(raw: &str) -> (Vec<u64>, bool) {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let base = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, is_prerelease) = match base.split_once('-') {
+        Some((c, pre)) => (c, !pre.trim().is_empty()),
+        None => (base, false),
+    };
+    let nums = core
+        .split('.')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().unwrap_or(0)
+        })
+        .collect();
+    (nums, is_prerelease)
+}
+
+/// 判断远端版本 `remote` 是否严格高于本地已安装版本 `local`
+pub fn is_newer_version(remote: &str, local: &str) -> bool {
+    let r = remote.trim();
+    let l = local.trim();
+    if r.is_empty() || l.is_empty() {
+        return false;
+    }
+    let (r_nums, r_pre) = parse_semver_core(r);
+    let (l_nums, l_pre) = parse_semver_core(l);
+    let max_len = r_nums.len().max(l_nums.len());
+    for i in 0..max_len {
+        let rv = r_nums.get(i).copied().unwrap_or(0);
+        let lv = l_nums.get(i).copied().unwrap_or(0);
+        if rv != lv {
+            return rv > lv;
+        }
+    }
+    // 同主版本号下，正式版高于预发布版
+    !r_pre && l_pre
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoUpdatedPluginInfo {
+    pub id: String,
+    pub name: String,
+    pub from_version: String,
+    pub to_version: String,
+}
+
+fn is_auto_update_enabled(app: &AppHandle, paths: &LukitPaths) -> bool {
+    if let Some(state) = app.try_state::<crate::commands::AppState>() {
+        if let Ok(guard) = state.config.lock() {
+            return guard.auto_update_plugins;
+        }
+    }
+    crate::config::load_config(paths).auto_update_plugins
+}
+
+/// 当配置开启 `auto_update_plugins` 时，在后台静默检查并自动升级已安装且存在新版本的插件。
+pub fn spawn_auto_update_plugins_if_enabled(
+    app: AppHandle,
+    paths: LukitPaths,
+    entries: Vec<StorePluginEntry>,
+) {
+    if entries.is_empty() || !is_auto_update_enabled(&app, &paths) {
+        return;
+    }
+    if AUTO_UPDATE_INFLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let mut updated_plugins: Vec<AutoUpdatedPluginInfo> = Vec::new();
+        let installed = scan_installed_manifests(&paths);
+        if !installed.is_empty() {
+            for local in installed {
+                if !is_auto_update_enabled(&app, &paths) {
+                    break;
+                }
+                let Some(remote) = entries.iter().find(|e| e.id == local.id) else {
+                    continue;
+                };
+                if remote.download_url.trim().is_empty() || remote.sha256.trim().is_empty() {
+                    continue;
+                }
+                if !is_newer_version(&remote.version, &local.version) {
+                    continue;
+                }
+                match download_and_install_plugin(Some(&app), &paths, remote).await {
+                    Ok(manifest) => {
+                        crate::window::invalidate_plugin_runtime(&app, &manifest.id);
+                        updated_plugins.push(AutoUpdatedPluginInfo {
+                            id: manifest.id,
+                            name: manifest.name,
+                            from_version: local.version,
+                            to_version: manifest.version,
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[lukit] auto-update plugin {} ({} -> {}) failed: {}",
+                            local.id, local.version, remote.version, err
+                        );
+                    }
+                }
+            }
+        }
+        AUTO_UPDATE_INFLIGHT.store(false, Ordering::Release);
+
+        if !updated_plugins.is_empty() {
+            if let Err(err) = crate::commands::hot_reload_plugins_for_app(&app) {
+                eprintln!("[lukit] hot reload after plugin auto-update failed: {}", err);
+            }
+            let _ = app.emit(EVENT_PLUGINS_AUTO_UPDATED, &updated_plugins);
+        }
+    });
+}
+
+/// 当用户在设置中重新打开「插件自动更新」时，立即利用本地缓存或后台刷新触发一次检查
+pub fn trigger_auto_update_from_cache(app: AppHandle, paths: LukitPaths) {
+    if let Some(cached) = catalog_cache().read().ok().and_then(|g| g.clone()) {
+        if !cached.plugins.is_empty() {
+            spawn_auto_update_plugins_if_enabled(app, paths, cached.plugins);
+            return;
+        }
+    }
+    if let Some(disk) = load_disk_catalog(&paths) {
+        if !disk.plugins.is_empty() {
+            spawn_auto_update_plugins_if_enabled(app.clone(), paths.clone(), disk.plugins);
+            spawn_swr_background_refresh(Some(app), paths, disk.etag);
+            return;
+        }
+    }
+    spawn_swr_background_refresh(Some(app), paths, None);
+}
 
 pub(crate) fn shared_http_client() -> &'static reqwest::Client {
     SHARED_STORE_HTTP_CLIENT.get_or_init(|| {
@@ -553,9 +691,25 @@ fn spawn_swr_background_refresh(app: Option<AppHandle>, paths: LukitPaths, etag:
     tauri::async_runtime::spawn(async move {
         let updated = fetch_remote_catalog_and_persist(&paths, etag.as_deref()).await;
         SWR_REFRESH_INFLIGHT.store(false, Ordering::Release);
-        if let Ok(Some(_)) = updated {
-            if let Some(app_handle) = app {
-                let _ = app_handle.emit(EVENT_STORE_CATALOG_UPDATED, ());
+        if let Some(app_handle) = app {
+            match updated {
+                Ok(Some(cat)) => {
+                    let _ = app_handle.emit(EVENT_STORE_CATALOG_UPDATED, ());
+                    spawn_auto_update_plugins_if_enabled(app_handle, paths, cat.plugins);
+                }
+                Ok(None) => {
+                    // 304 Not Modified：远端无变更，但本地已安装版本可能落后于缓存目录，仍检查一次自动更新
+                    let plugins = catalog_cache()
+                        .read()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|c| c.plugins.clone()))
+                        .or_else(|| load_disk_catalog(&paths).map(|d| d.plugins))
+                        .unwrap_or_default();
+                    if !plugins.is_empty() {
+                        spawn_auto_update_plugins_if_enabled(app_handle, paths, plugins);
+                    }
+                }
+                Err(_) => {}
             }
         }
     });
@@ -617,6 +771,12 @@ pub async fn fetch_default_store_catalog(
         if let Some((cached, is_fresh)) = existing_cache {
             if !is_fresh {
                 spawn_swr_background_refresh(app.cloned(), paths.clone(), cached.etag.clone());
+            } else if let Some(app_handle) = app {
+                spawn_auto_update_plugins_if_enabled(
+                    app_handle.clone(),
+                    paths.clone(),
+                    cached.plugins.clone(),
+                );
             }
             return Ok(build_catalog_response(
                 &cached.source_name,
@@ -632,16 +792,32 @@ pub async fn fetch_default_store_catalog(
     // 2. 强制刷新或首次冷启动无缓存：直接走多源 CDN 竞速 + ETag 校验
     let prev_etag = existing_cache.as_ref().and_then(|(c, _)| c.etag.clone());
     match fetch_remote_catalog_and_persist(paths, prev_etag.as_deref()).await {
-        Ok(Some(updated)) => Ok(build_catalog_response(
-            &updated.source_name,
-            updated.active_base.as_deref(),
-            &updated.plugins,
-            installed_ids,
-            enabled_ids,
-            Vec::new(),
-        )),
+        Ok(Some(updated)) => {
+            if let Some(app_handle) = app {
+                spawn_auto_update_plugins_if_enabled(
+                    app_handle.clone(),
+                    paths.clone(),
+                    updated.plugins.clone(),
+                );
+            }
+            Ok(build_catalog_response(
+                &updated.source_name,
+                updated.active_base.as_deref(),
+                &updated.plugins,
+                installed_ids,
+                enabled_ids,
+                Vec::new(),
+            ))
+        }
         Ok(None) => {
             if let Some((cached, _)) = existing_cache {
+                if let Some(app_handle) = app {
+                    spawn_auto_update_plugins_if_enabled(
+                        app_handle.clone(),
+                        paths.clone(),
+                        cached.plugins.clone(),
+                    );
+                }
                 Ok(build_catalog_response(
                     &cached.source_name,
                     cached.active_base.as_deref(),
@@ -1182,6 +1358,19 @@ mod tests {
         assert!(ext.detail_description.is_some());
         assert_eq!(ext.detail_path.as_deref(), Some("details/json-formatter.json"));
         assert_eq!(ext.screenshot_thumbs.len(), 1);
+    }
+
+    #[test]
+    fn test_is_newer_version_semver() {
+        assert!(is_newer_version("0.2.5", "0.2.4"));
+        assert!(is_newer_version("v0.2.5", "0.2.4"));
+        assert!(is_newer_version("0.2.10", "0.2.9"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(is_newer_version("0.2.5", "0.2.5-beta.1"));
+        assert!(!is_newer_version("0.2.4", "0.2.4"));
+        assert!(!is_newer_version("0.2.4", "0.2.5"));
+        assert!(!is_newer_version("0.2.5-beta.1", "0.2.5"));
+        assert!(!is_newer_version("", "0.2.4"));
     }
 
     #[test]

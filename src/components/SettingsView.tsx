@@ -557,6 +557,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     });
   };
 
+  const handleAutoUpdatePluginsChange = (autoUpdatePlugins: boolean) => {
+    onUpdateConfig({
+      ...config,
+      autoUpdatePlugins,
+    });
+  };
+
   const handlePinyinChange = (pinyin: boolean) => {
     onUpdateConfig({
       ...config,
@@ -1202,6 +1209,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   checked={config.window.hideOnBlur}
                   onChange={handleHideOnBlurChange}
                   ariaLabel="失焦时自动隐藏窗口"
+                />
+              }
+            />
+
+            <SettingsCard
+              icon={<RefreshCw size={16} />}
+              title="插件自动更新"
+              description="检测到已安装插件存在商店新版本时自动静默升级；关闭后需在插件商店手动更新"
+              action={
+                <WinToggleSwitch
+                  checked={config.autoUpdatePlugins ?? true}
+                  onChange={handleAutoUpdatePluginsChange}
+                  ariaLabel="插件自动更新"
                 />
               }
             />

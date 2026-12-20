@@ -156,6 +156,11 @@ fn hot_reload_plugins(app: &AppHandle, state: &AppState) -> LukitResult<()> {
     Ok(())
 }
 
+pub(crate) fn hot_reload_plugins_for_app(app: &AppHandle) -> LukitResult<()> {
+    let state = app.state::<AppState>();
+    hot_reload_plugins(app, &state)
+}
+
 fn resolve_plugin_session(
     paths: &LukitPaths,
     plugin_id: &str,
@@ -393,16 +398,20 @@ pub fn update_config(
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
     save_config(&state.paths, &config)?;
-    let (custom_apps_changed, regex_rules_changed, appearance_changed) = {
+    let (custom_apps_changed, regex_rules_changed, appearance_changed, auto_update_enabled_now) = {
         let mut guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
         let apps_changed = guard.custom_apps != config.custom_apps;
         let rules_changed = guard.custom_regex_rules != config.custom_regex_rules;
         let appear_changed = guard.theme != config.theme || guard.material != config.material;
+        let auto_update_now = !guard.auto_update_plugins && config.auto_update_plugins;
         *guard = config.clone();
-        (apps_changed, rules_changed, appear_changed)
+        (apps_changed, rules_changed, appear_changed, auto_update_now)
     };
     if appearance_changed {
         window::broadcast_theme_changed(&app, &config.theme, &config.material);
+    }
+    if auto_update_enabled_now {
+        crate::store::trigger_auto_update_from_cache(app.clone(), state.paths.clone());
     }
     if custom_apps_changed || regex_rules_changed {
         let app_count = {

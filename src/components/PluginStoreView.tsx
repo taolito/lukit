@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   ArrowLeft,
+  ArrowUpCircle,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -45,10 +46,47 @@ import type {
 
 type StoreNavKey = "all" | "installed" | string;
 
+interface AutoUpdatedPluginInfo {
+  id: string;
+  name: string;
+  fromVersion: string;
+  toVersion: string;
+}
+
+function parseSemverCore(raw: string): { nums: number[]; isPrerelease: boolean } {
+  const cleaned = raw.trim().replace(/^[vV]/, "").split("+")[0] ?? "";
+  const dashIdx = cleaned.indexOf("-");
+  const core = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+  const isPrerelease = dashIdx >= 0 && cleaned.slice(dashIdx + 1).trim().length > 0;
+  const nums = core.split(".").map((part) => {
+    const m = /^(\d+)/.exec(part);
+    return m ? Number(m[1]) : 0;
+  });
+  return { nums, isPrerelease };
+}
+
+function isNewerVersion(remote?: string | null, local?: string | null): boolean {
+  const r = (remote ?? "").trim();
+  const l = (local ?? "").trim();
+  if (!r || !l) return false;
+  const rv = parseSemverCore(r);
+  const lv = parseSemverCore(l);
+  const maxLen = Math.max(rv.nums.length, lv.nums.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const a = rv.nums[i] ?? 0;
+    const b = lv.nums[i] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return !rv.isPrerelease && lv.isPrerelease;
+}
+
 interface UnifiedPluginModel {
   id: string;
   name: string;
   version: string;
+  installedVersion: string | null;
+  latestVersion: string | null;
+  hasUpdate: boolean;
   description: string;
   detailDescription: string;
   detailPath: string | null;
@@ -540,10 +578,33 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         }));
       }
     );
+    const unlistenAutoUpdated = listen<AutoUpdatedPluginInfo[]>(
+      "lukit://plugins-auto-updated",
+      async (event) => {
+        if (!active) return;
+        try {
+          const instList = await invoke<InstalledPluginSummary[]>(
+            "list_installed_plugins"
+          );
+          if (!active) return;
+          setInstalled(instList);
+          const items = event.payload ?? [];
+          if (items.length > 0) {
+            const summary = items
+              .map((u) => `${u.name} (v${u.fromVersion} → v${u.toVersion})`)
+              .join("、");
+            setNotice(`已自动更新插件：${summary}`);
+          }
+        } catch {
+          // 静默忽略后台刷新失败
+        }
+      }
+    );
     return () => {
       active = false;
       unlistenCatalog.then((fn) => fn()).catch(() => {});
       unlistenProgress.then((fn) => fn()).catch(() => {});
+      unlistenAutoUpdated.then((fn) => fn()).catch(() => {});
     };
   }, []);
 
@@ -564,10 +625,22 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         p.regexCmds && p.regexCmds.length > 0
           ? p.regexCmds
           : local?.regexCmds ?? [];
+      const installedVersion = local?.version ?? null;
+      const latestVersion = p.version || null;
+      const isInstalled = Boolean(local) || p.installed;
+      const hasUpdate = Boolean(
+        isInstalled &&
+          installedVersion &&
+          latestVersion &&
+          isNewerVersion(latestVersion, installedVersion)
+      );
       return {
         id: p.id,
         name: p.name,
         version: p.version,
+        installedVersion,
+        latestVersion,
+        hasUpdate,
         description: p.description || "Lukit 扩展插件",
         detailDescription:
           p.detailDescription ||
@@ -633,10 +706,18 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         item.regexCmds && item.regexCmds.length > 0
           ? item.regexCmds
           : remote?.regexCmds ?? [];
+      const installedVersion = item.version;
+      const latestVersion = remote?.version ?? null;
+      const hasUpdate = Boolean(
+        latestVersion && isNewerVersion(latestVersion, installedVersion)
+      );
       return {
         id: item.id,
         name: item.name,
         version: item.version,
+        installedVersion,
+        latestVersion,
+        hasUpdate,
         description: item.description || item.id,
         detailDescription:
           item.detailDescription ||
@@ -755,15 +836,18 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     );
   }, [selectedPluginId, discoverModels, installedModels]);
 
-  const selectedDetailKey = selectedPlugin
-    ? `${selectedPlugin.id}@${selectedPlugin.version}`
-    : null;
+  const selectedDetailVersion =
+    selectedPlugin?.latestVersion ?? selectedPlugin?.version ?? null;
+  const selectedDetailKey =
+    selectedPlugin && selectedDetailVersion
+      ? `${selectedPlugin.id}@${selectedDetailVersion}`
+      : null;
   const selectedDetail = selectedDetailKey
     ? detailCache[selectedDetailKey] ?? null
     : null;
 
   useEffect(() => {
-    if (!selectedPlugin || !selectedDetailKey) {
+    if (!selectedPlugin || !selectedDetailKey || !selectedDetailVersion) {
       setLoadingDetail(false);
       return;
     }
@@ -779,7 +863,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     setLoadingDetail(true);
     invoke<StorePluginDetail>("fetch_store_plugin_detail", {
       pluginId: selectedPlugin.id,
-      version: selectedPlugin.version,
+      version: selectedDetailVersion,
       detailPath: selectedPlugin.detailPath,
       detailUrl: selectedPlugin.detailUrl,
     })
@@ -1022,8 +1106,13 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   ) => {
     e?.stopPropagation();
     if (!plugin.remoteEntry || installingId === plugin.id) return;
+    const isUpdate = plugin.installed && plugin.hasUpdate;
     setInstallingId(plugin.id);
-    setNotice(`正在下载并校验 ${plugin.name} 的 SHA-256...`);
+    setNotice(
+      isUpdate
+        ? `正在下载并更新 ${plugin.name} 至 v${plugin.remoteEntry.version}...`
+        : `正在下载并校验 ${plugin.name} 的 SHA-256...`
+    );
     try {
       await invoke<InstalledPluginSummary>("install_store_plugin", {
         plugin: {
@@ -1050,10 +1139,14 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           homepage: plugin.remoteEntry.homepage ?? null,
         },
       });
-      setNotice(`已通过 SHA-256 校验并安装 ${plugin.name}`);
+      setNotice(
+        isUpdate
+          ? `已更新 ${plugin.name} 至 v${plugin.remoteEntry.version}`
+          : `已通过 SHA-256 校验并安装 ${plugin.name}`
+      );
       await loadAll();
     } catch (err) {
-      setNotice(`安装失败：${String(err)}`);
+      setNotice(`${isUpdate ? "更新" : "安装"}失败：${String(err)}`);
     } finally {
       setInstallingId(null);
       setInstallProgress((prev) => {
@@ -1244,7 +1337,18 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                 <div className="store-detail-meta">
                   <div className="store-detail-title-row">
                     <h3>{selectedPlugin.name}</h3>
-                    <span className="store-pill">v{selectedPlugin.version}</span>
+                    <span className="store-pill">
+                      v{selectedPlugin.installed && selectedPlugin.installedVersion
+                        ? selectedPlugin.installedVersion
+                        : selectedPlugin.version}
+                    </span>
+                    {selectedPlugin.installed &&
+                      selectedPlugin.hasUpdate &&
+                      selectedPlugin.latestVersion && (
+                        <span className="store-pill is-update">
+                          可更新至 v{selectedPlugin.latestVersion}
+                        </span>
+                      )}
                   </div>
                   <div className="store-detail-sub">
                     <span>@{selectedPlugin.author}</span>
@@ -1280,9 +1384,30 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                   </button>
                 ) : (
                   <>
+                    {selectedPlugin.hasUpdate && selectedPlugin.remoteEntry && (
+                      <button
+                        type="button"
+                        className="fluent-btn primary"
+                        disabled={installingId === selectedPlugin.id}
+                        onClick={() => handleInstall(selectedPlugin)}
+                      >
+                        <ArrowUpCircle size={13} />
+                        <span>
+                          {installingId === selectedPlugin.id
+                            ? formatInstallLabel(selectedPlugin.id, false)
+                            : selectedPlugin.latestVersion
+                            ? `更新至 v${selectedPlugin.latestVersion}`
+                            : "更新"}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="fluent-btn primary"
+                      className={
+                        selectedPlugin.hasUpdate && selectedPlugin.remoteEntry
+                          ? "fluent-btn"
+                          : "fluent-btn primary"
+                      }
                       disabled={!selectedPlugin.enabled}
                       title={
                         selectedPlugin.enabled
@@ -2150,7 +2275,26 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                           </span>
                         )}
                       </span>
-                      {p.installed ? (
+                      {p.installed && p.hasUpdate && p.remoteEntry ? (
+                        <button
+                          type="button"
+                          className="store-quick-btn is-update"
+                          disabled={installingId === p.id}
+                          title={
+                            p.latestVersion
+                              ? `点击更新至 v${p.latestVersion}`
+                              : "点击更新插件"
+                          }
+                          onClick={(e) => handleInstall(p, e)}
+                        >
+                          <ArrowUpCircle size={11} />
+                          <span>
+                            {installingId === p.id
+                              ? formatInstallLabel(p.id, true)
+                              : "有更新"}
+                          </span>
+                        </button>
+                      ) : p.installed ? (
                         <button
                           type="button"
                           className="store-quick-btn is-installed"
