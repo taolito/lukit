@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * @lukit/plugin-sdk CLI — Lukit 插件模板快速创建工具（零外部依赖，Node.js >= 18）
+ * @taolito/lukit-plugin-sdk CLI — Lukit 插件模板快速创建工具（零外部依赖，Node.js >= 18）
  *
  * 用法：
  *   lukit-plugin create [plugin-id] [options]
  *   create-lukit-plugin [plugin-id] [options]
- *   npx @lukit/plugin-sdk create [plugin-id] [options]
+ *   npx @taolito/lukit-plugin-sdk create [plugin-id] [options]
  */
 
 import fs from "node:fs";
@@ -27,7 +27,7 @@ const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 function printHelp() {
   console.log(`
-@lukit/plugin-sdk v${SDK_PKG.version} — Lukit 插件模板快速创建工具
+@taolito/lukit-plugin-sdk v${SDK_PKG.version} — Lukit 插件模板快速创建工具
 
 用法:
   lukit-plugin create [plugin-id] [options]
@@ -166,7 +166,7 @@ async function promptConfig(opts) {
   };
 
   try {
-    console.log(`\n✨ 创建新的 Lukit 插件项目 (@lukit/plugin-sdk v${SDK_PKG.version})\n`);
+    console.log(`\n✨ 创建新的 Lukit 插件项目 (@taolito/lukit-plugin-sdk v${SDK_PKG.version})\n`);
 
     let id = sanitizePluginId(opts.id || "my-lukit-plugin");
     while (true) {
@@ -445,7 +445,7 @@ console.log(\`SHA-256 : \${sha256}\\n\`);
 function buildSettingsHtml(cfg, useBrowserSdk) {
   const sdkScript = useBrowserSdk
     ? '<script src="./lukit-sdk.js"></script>'
-    : '<script type="module">\n      import { createLukitClient } from "@lukit/plugin-sdk";\n      window.LukitSDK = { createClient: createLukitClient };\n    </script>';
+    : '<script type="module">\n      import { createLukitClient } from "@taolito/lukit-plugin-sdk";\n      window.LukitSDK = { createClient: createLukitClient };\n    </script>';
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -580,7 +580,7 @@ function buildVanillaFiles(cfg) {
           <button id="readClipBtn" class="btn primary" type="button">读取剪贴板</button>
           <button id="notifyBtn" class="btn" type="button">发送通知</button>
         </div>
-        <pre id="output" class="output">点击上方按钮体验 @lukit/plugin-sdk 宿主能力。</pre>
+        <pre id="output" class="output">点击上方按钮体验 @taolito/lukit-plugin-sdk 宿主能力。</pre>
       </section>
     </main>
 
@@ -719,7 +719,7 @@ function buildViteTsFiles(cfg) {
       pack: "npm run build && node scripts/pack.mjs",
     },
     dependencies: {
-      "@lukit/plugin-sdk": `^${SDK_PKG.version}`,
+      "@taolito/lukit-plugin-sdk": `^${SDK_PKG.version}`,
     },
     devDependencies: {
       typescript: "^5.7.2",
@@ -773,7 +773,7 @@ export default defineConfig({
 </html>
 `;
 
-  const mainTs = `import { createLukitClient } from "@lukit/plugin-sdk";
+  const mainTs = `import { createLukitClient } from "@taolito/lukit-plugin-sdk";
 import "./style.css";
 
 const lukit = createLukitClient();
@@ -797,7 +797,7 @@ root.innerHTML = \`
         <button id="readClipBtn" class="btn primary" type="button">读取剪贴板</button>
         <button id="notifyBtn" class="btn" type="button">发送通知</button>
       </div>
-      <pre id="output" class="output">点击上方按钮体验 @lukit/plugin-sdk 宿主能力。</pre>
+      <pre id="output" class="output">点击上方按钮体验 @taolito/lukit-plugin-sdk 宿主能力。</pre>
     </section>
   </main>
 \`;
@@ -924,7 +924,7 @@ function buildReactTsFiles(cfg) {
       pack: "npm run build && node scripts/pack.mjs",
     },
     dependencies: {
-      "@lukit/plugin-sdk": `^${SDK_PKG.version}`,
+      "@taolito/lukit-plugin-sdk": `^${SDK_PKG.version}`,
       react: "^18.3.1",
       "react-dom": "^18.3.1",
     },
@@ -999,12 +999,12 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
 `;
 
   const appTsx = `import React, { useEffect, useMemo, useState } from "react";
-import { createLukitClient } from "@lukit/plugin-sdk";
+import { createLukitClient } from "@taolito/lukit-plugin-sdk";
 
 export const App: React.FC = () => {
   const lukit = useMemo(() => createLukitClient(), []);
   const [query, setQuery] = useState("");
-  const [output, setOutput] = useState("点击上方按钮体验 @lukit/plugin-sdk 宿主能力。");
+  const [output, setOutput] = useState("点击上方按钮体验 @taolito/lukit-plugin-sdk 宿主能力。");
 
   useEffect(() => {
     const offTheme = lukit.onThemeChange((theme) => {
@@ -1158,7 +1158,7 @@ function buildReadme(cfg) {
 
 > ${cfg.desc}
 
-基于 \`@lukit/plugin-sdk\`（\`${cfg.template}\` 模板）创建的 Lukit 插件项目。
+基于 \`@taolito/lukit-plugin-sdk\`（\`${cfg.template}\` 模板）创建的 Lukit 插件项目。
 
 ## 快速开始
 

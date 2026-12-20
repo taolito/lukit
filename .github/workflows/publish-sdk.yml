@@ -55,9 +55,9 @@ jobs:
             PKG_VERSION="${{ inputs.version }}"
           fi
           echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
-          echo "Resolved @lukit/plugin-sdk version: $PKG_VERSION"
+          echo "Resolved @taolito/lukit-plugin-sdk version: $PKG_VERSION"
 
-      - name: Build @lukit/plugin-sdk
+      - name: Build @taolito/lukit-plugin-sdk
         run: |
           npx tsc -p sdk/tsconfig.json
           ls -la sdk/dist/
@@ -80,7 +80,7 @@ jobs:
         working-directory: sdk
         run: npm publish --access public --dry-run
 
-      - name: Publish @lukit/plugin-sdk to npm
+      - name: Publish @taolito/lukit-plugin-sdk to npm
         if: ${{ inputs.dry_run != true }}
         working-directory: sdk
         env:

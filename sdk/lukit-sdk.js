@@ -1,5 +1,5 @@
 /**
- * @lukit/plugin-sdk — Lukit 沙箱插件客户端 SDK（零构建浏览器版 JS）
+ * @taolito/lukit-plugin-sdk — Lukit 沙箱插件客户端 SDK（零构建浏览器版 JS）
  *
  * 用法（无需打包器，直接在插件 index.html 中引入）：
  *   <script src="lukit-sdk.js"></script>

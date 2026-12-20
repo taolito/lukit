@@ -1,4 +1,4 @@
-# @lukit/plugin-sdk
+# @taolito/lukit-plugin-sdk
 
 零外部依赖的 [Lukit](https://github.com/taolito/lukit) 沙箱插件客户端 SDK 与官方插件脚手架 CLI，支持 TypeScript / ESM、零构建浏览器脚本以及一键生成插件工程模板。
 
@@ -7,7 +7,7 @@
 ### 方式 A：全局安装后运行命令
 
 ```bash
-npm install -g @lukit/plugin-sdk
+npm install -g @taolito/lukit-plugin-sdk
 
 # 交互式创建插件项目
 lukit-plugin create my-plugin
@@ -18,7 +18,7 @@ create-lukit-plugin my-plugin
 ### 方式 B：无需安装直接运行
 
 ```bash
-npx @lukit/plugin-sdk create my-plugin
+npx @taolito/lukit-plugin-sdk create my-plugin
 ```
 
 ### 支持的模板
@@ -26,7 +26,7 @@ npx @lukit/plugin-sdk create my-plugin
 | 模板 | 说明 |
 | --- | --- |
 | `vanilla`（默认） | 零构建原生 HTML/CSS/JS，内置 `lukit-sdk.js`，直接打 `.zip` 即可导入 Lukit |
-| `vite-ts` | Vite + TypeScript，完整 `@lukit/plugin-sdk` 类型提示与一键打包脚本 |
+| `vite-ts` | Vite + TypeScript，完整 `@taolito/lukit-plugin-sdk` 类型提示与一键打包脚本 |
 | `react-ts` | Vite + React + TypeScript，预置 Fluent 2 深浅色自适应样式与一键打包脚本 |
 
 ### 非交互式参数示例
@@ -53,11 +53,11 @@ lukit-plugin --help
 ### TypeScript / Vite / React 项目
 
 ```bash
-npm install @lukit/plugin-sdk
+npm install @taolito/lukit-plugin-sdk
 ```
 
 ```ts
-import { createLukitClient } from "@lukit/plugin-sdk";
+import { createLukitClient } from "@taolito/lukit-plugin-sdk";
 
 const lukit = createLukitClient();
 
