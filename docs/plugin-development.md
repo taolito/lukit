@@ -1,19 +1,74 @@
 # Lukit 插件开发指南
 
-Lukit 插件是运行在安全隔离沙箱中的轻量化前端/原生扩展模块，遵循 **Local-First（本地优先）** 与 **最小权限原则**：所有插件文件、配置、加密凭证与同步数据都位于 `~/.lukit/plugins/<plugin_id>/`，宿主能力统一经由 Rust 权限网关鉴权调用。
+Lukit 插件是运行在安全隔离沙箱中的轻量化前端/原生扩展模块，遵循 **Local-First（本地优先）**、**声明式页面规范** 与 **最小权限原则**：所有插件文件、配置、加密凭证与同步数据都位于 `~/.lukit/plugins/<plugin_id>/`，宿主能力统一经由 Rust 权限网关鉴权调用。
 
----
+## 1. 快速开始（官方 CLI 脚手架与本地热重载）
 
-## 1. 插件目录结构
+推荐直接使用官方 CLI `@taolito/lukit-plugin-sdk` 初始化项目，无需手工配置打包脚本或调试环境。
 
-每个插件独立存放在 `~/.lukit/plugins/<plugin_id>/` 下，典型结构如下：
+### 1.1 创建插件项目
+
+```bash
+# 交互式创建（推荐）
+npx @taolito/lukit-plugin-sdk create my-tool
+
+# 或一键非交互创建
+npx @taolito/lukit-plugin-sdk create my-tool \
+  -t react-ts \
+  -n "我的效率工具" \
+  -c tool,my \
+  --category dev \
+  -w custom \
+  -y
+```
+
+内置 3 套工程模板（`-t` / `--template`）：
+
+| 模板 | 技术栈 | 适用场景 |
+| --- | --- | --- |
+| `vanilla`（默认） | 零构建原生 HTML / CSS / JS | 轻量工具、快速原型，无需打包即可运行 |
+| `vite-ts` | Vite + TypeScript | 中小型工具，具备完整 SDK 类型提示 |
+| `react-ts` | Vite + React + TypeScript | 复杂交互界面、多 Tab/子页面或独立工具窗口 |
+
+### 1.2 本地运行自动注册与热重载
+
+在插件项目根目录运行：
+
+```bash
+npm run dev
+# 或使用全局命令
+lukit-plugin dev
+```
+
+`dev` 命令会自动完成以下流程：
+1. 将插件源码（或构建产物 `dist/`）同步至 `~/.lukit/plugins/<plugin_id>/`，并自动保留 `data.json`、`sync-data.json`、`secrets.vault.json`、`blobs/` 等运行时数据。
+2. 自动把 `<plugin_id>` 注册并启用写入 `~/.lukit/community-plugins.json`。
+3. 持续监听源码变动；运行中的 Lukit 宿主内置了文件监听器，约 **1.5 秒内** 自动热重载插件清单、刷新插件商店「已安装」列表与搜索索引，无需重启 Lukit。
+
+其他常用本地管理命令：
+
+```bash
+# 仅执行一次同步注册（不开启监听）
+lukit-plugin link
+
+# 取消本地注册并清理插件目录
+lukit-plugin unlink
+
+# 取消本地注册但保留 data.json / secrets 等用户数据
+lukit-plugin unlink --keep-data
+```
+
+## 2. 插件目录结构
+
+每个插件独立存放在 `~/.lukit/plugins/<plugin_id>/` 下：
 
 ```text
-~/.lukit/plugins/my-clipboard-bar/
-├── manifest.json          # 必填：插件元数据、功能入口、权限、窗口与设置声明
-├── index.html             # 独立窗口或主页面入口 HTML
+~/.lukit/plugins/my-clipboard/
+├── manifest.json          # 必填：插件元数据、pages 页面声明、功能入口、权限与设置
+├── index.html             # 默认主页面入口 HTML
 ├── settings.html          # 可选：自定义独立设置页（manifest.settingsEntry）
-├── lukit-sdk.js           # 可选：直接引入零构建浏览器版 SDK（sdk/lukit-sdk.js）
+├── icon.svg               # 推荐：插件图标（SVG / PNG）
+├── lukit-sdk.js           # 可选：零构建模板直接引入的浏览器版 SDK
 ├── assets/                # 可选：脚本、样式与静态资源
 ├── bin/                   # 可选：Sidecar 原生可执行文件（仅允许置于 bin/ 内）
 ├── data.json              # 运行时生成：插件本地私有持久化数据
@@ -21,22 +76,22 @@ Lukit 插件是运行在安全隔离沙箱中的轻量化前端/原生扩展模�
 └── secrets.vault.json     # 运行时生成：宿主加密隔离凭证库
 ```
 
-> 插件 ID 仅允许小写字母、数字、`-` 与 `_`（例如 `clipboard-bar`、`json_tools`），且不可包含路径分隔符。
+> 插件 ID 必须以小写字母或数字开头，仅允许小写字母、数字、`-` 与 `_`（例如 `clipboard-bar`、`timestamp-converter`），不可包含路径分隔符。
 
----
+## 3. `manifest.json` 规范与声明式 `pages` 标准
 
-## 2. `manifest.json` 完整规范
+### 3.1 完整示例
 
 ```json
 {
-  "id": "clipboard-bar",
-  "name": "屏幕底部剪贴板",
-  "version": "1.2.0",
-  "description": "快捷呼出屏幕底部横向剪贴板历史条，支持一键粘贴与置顶",
+  "id": "clipboard-notes",
+  "name": "剪贴板与灵感笔记",
+  "version": "1.0.0",
+  "description": "剪贴板历史管理与贴边快捷粘贴抽屉",
   "author": "your-name",
+  "icon": "icon.svg",
   "entry": "index.html",
   "settingsEntry": "settings.html",
-  "suggestedShortcut": "Ctrl+Shift+V",
   "permissions": [
     "window.create",
     "window.overlay",
@@ -50,40 +105,61 @@ Lukit 插件是运行在安全隔离沙箱中的轻量化前端/原生扩展模�
     "sync.write",
     "ui.notify"
   ],
-  "windowMode": {
-    "mode": "custom",
-    "entry": "index.html",
-    "widthPercent": 92,
-    "height": 236,
-    "anchor": "bottom",
-    "margin": 14,
-    "transparent": true,
-    "alwaysOnTop": true,
-    "hideOnBlur": true,
-    "hideMainWindow": true,
-    "decorations": false,
-    "skipTaskbar": true,
-    "reusable": true
-  },
-  "features": [
+  "pages": [
     {
-      "code": "clipboard-bar",
-      "explain": "呼出底部剪贴板条",
-      "cmds": ["clip", "剪贴板", "history"],
-      "regexCmds": [],
-      "suggestedShortcut": "Ctrl+Shift+V",
+      "id": "main",
+      "title": "主界面",
+      "kind": "main",
+      "default": true,
+      "route": "/",
+      "shortcut": {
+        "allow": true
+      }
+    },
+    {
+      "id": "favorites",
+      "title": "收藏夹",
+      "kind": "main",
+      "route": "/favorites",
+      "params": {
+        "tab": "favorites"
+      },
+      "shortcut": {
+        "allow": true
+      }
+    },
+    {
+      "id": "drawer",
+      "title": "快捷抽屉窗口",
+      "kind": "window",
+      "entry": "index.html",
       "windowMode": {
         "mode": "custom",
         "entry": "index.html",
-        "widthPercent": 92,
-        "height": 236,
-        "anchor": "bottom",
-        "margin": 14,
+        "width": 420,
+        "heightPercent": 96,
+        "anchor": "right",
+        "margin": 12,
         "transparent": true,
         "alwaysOnTop": true,
         "hideOnBlur": true,
-        "hideMainWindow": true
+        "hideMainWindow": true,
+        "decorations": false,
+        "skipTaskbar": true,
+        "reusable": true
+      },
+      "shortcut": {
+        "allow": true,
+        "suggested": "Alt+Shift+V"
       }
+    }
+  ],
+  "features": [
+    {
+      "code": "clipboard-notes",
+      "explain": "剪贴板历史",
+      "cmds": ["clip", "剪贴板", "history"],
+      "regexCmds": []
     }
   ],
   "settingsSchema": [
@@ -98,32 +174,55 @@ Lukit 插件是运行在安全隔离沙箱中的轻量化前端/原生扩展模�
 }
 ```
 
-### 顶层关键字段说明
+### 3.2 声明式 `pages` 标准与严格权限校验
+
+Lukit 强制要求插件通过 `pages` 数组显式声明全部可直达页面，宿主据此统一渲染 **插件详情页快捷键**、**设置 → 快捷键下拉选项** 以及执行 **运行时窗口鉴权**：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `id` | `string` | 是 | 页面唯一标识（仅允许字母、数字、`-`、`_`），用于快捷键目标键 `<plugin_id>:<page_id>` 与 `window.open({ pageId })`。 |
+| `title` | `string` | 是 | 页面展示名称（如 `"主界面"`、`"收藏夹"`、`"快捷抽屉窗口"`）。 |
+| `kind` | `"main" \| "window"` | 是 | `"main"` 表示在 Lukit 主搜索框内嵌打开；`"window"` 表示弹出独立原生窗口。 |
+| `default` | `boolean` | 否 | 标记为默认入口页。 |
+| `entry` | `string` | 否 | 可选独立 HTML 入口（相对插件根目录，覆盖顶层 `entry`）。 |
+| `route` | `string` | 否 | 主界面子页面或 Tab 路由标识（如 `"/favorites"`），触发快捷键时通过 `lukit:route` 下发给插件。 |
+| `params` | `object` | 否 | 跳转该页面时透传给插件的参数对象，宿主会自动注入 `pageId`。 |
+| `windowMode` | `PluginWindowSpec` | `kind: "window"` 时必填 | 独立窗口尺寸、锚点与行为规格。 |
+| `shortcut` | `{ allow?: boolean, suggested?: string }` | 否 | `allow` 默认 `true`；设为 `false` 则不出现在快捷键绑定列表中；`suggested` 为推荐组合键。 |
+
+**严格安全规则（零隐式兼容）**：
+1. 若 `manifest.json` 未声明 `pages`（或为空数组），宿主仅为其生成 1 个隐式默认主界面 `{ id: "main", title: "主界面", kind: "main", default: true }`，且**严格禁止**该插件创建任何独立窗口。
+2. 任何 `kind: "window"` 页面必须同时满足：在 `pages` 中显式声明 `windowMode` + 在 `permissions` 中声明 `"window.create"`（若使用 `fullscreen-overlay` 须同时声明 `"window.overlay"`）。
+3. 运行时调用 `lukit.window.open({ pageId: "drawer", ... })` 时，Rust 权限网关会核验 `pageId` 是否为 `manifest.pages` 中已声明的 `kind: "window"` 页面；未声明的页面将被直接拒绝。
+4. 仅有 1 个可绑定页面的插件在「设置 → 快捷键」中不会显示多余的页面下拉框；声明了多个页面（含主界面子 Tab 页或独立窗口页）的插件，宿主会自动展示每个页面并标注 `主界面` 或 `独立窗口`。
+
+### 3.3 其他顶层字段说明
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `id` / `name` / `version` | `string` | 必填。插件唯一标识、展示名称与语义化版本号。 |
-| `entry` | `string` | 插件主页面入口 HTML（默认 `main.js` / 推荐 `index.html`）。 |
-| `settingsEntry` | `string` | 可选。独立设置页入口 HTML（如 `settings.html`）。声明后，插件详情页会显示「插件设置」按钮，点击即可在宿主内打开该页面。 |
-| `permissions` | `string[]` | 声明所需宿主权限，未声明的 API 调用将被 Rust 网关直接拒绝。 |
-| `features` | `PluginFeature[]` | 功能入口列表，支持关键词 `cmds`、正则自动匹配 `regexCmds`（命中剪贴板或用户输入时透传内容）、功能级 `windowMode` 与 `suggestedShortcut`。 |
-| `windowMode` | `PluginWindowSpec` | 插件级默认独立窗口规格。 |
-| `suggestedShortcut` | `string` | 插件级推荐全局快捷键（如 `Ctrl+Shift+V`），供用户在插件详情或设置中一键采用。 |
-| `settingsSchema` | `PluginSettingField[]` | 声明式快速配置项（支持 `text` / `password` / `boolean` / `number` / `select`，可标记 `secret: true` 或 `sync: true`）。 |
+| `description` / `detailDescription` | `string` | 简短简介与插件详情页长介绍（支持基础 Markdown）。 |
+| `highlights` / `screenshots` | `string[]` | 插件详情页核心亮点列表与预览截图路径/URL（商店展示推荐配置）。 |
+| `entry` | `string` | 插件默认入口 HTML（推荐 `index.html`）。 |
+| `settingsEntry` | `string` | 可选独立设置页入口 HTML（如 `settings.html`）。 |
+| `permissions` | `string[]` | 声明所需宿主权限，未声明的 API 调用将被 Rust 网关拒绝。 |
+| `features` | `PluginFeature[]` | 搜索触发入口列表，支持关键词 `cmds` 与正则自动匹配 `regexCmds`。 |
+| `settingsSchema` | `PluginSettingField[]` | 声明式快速配置项（`text` / `password` / `boolean` / `number` / `select`，可标记 `secret: true` 或 `sync: true`）。 |
 | `sidecar` | `{ entry, timeoutMs? }` | 可选原生扩展进程声明，二进制必须位于 `bin/` 目录内，通过 stdin/stdout JSON-RPC 通信。 |
 
----
+## 4. `@taolito/lukit-plugin-sdk` 接入与页面路由监听
 
-## 3. `@taolito/lukit-plugin-sdk` 接入方式
+### 4.1 引入方式
 
-项目在 `sdk/` 目录下提供零外部依赖的 TypeScript 与浏览器 JS 客户端：
-
-- **TypeScript / 打包项目**：引入 `sdk/lukit-sdk.ts`：
+- **TypeScript / Vite / React 项目**：
+  ```bash
+  npm install @taolito/lukit-plugin-sdk
+  ```
   ```ts
-  import { createLukitClient } from "./lukit-sdk";
+  import { createLukitClient } from "@taolito/lukit-plugin-sdk";
   const lukit = createLukitClient();
   ```
-- **零构建纯 HTML 插件**：直接拷贝 `sdk/lukit-sdk.js` 到插件目录：
+- **零构建纯 HTML 插件**：引入模板自带的 `lukit-sdk.js`：
   ```html
   <script src="lukit-sdk.js"></script>
   <script>
@@ -131,172 +230,126 @@ Lukit 插件是运行在安全隔离沙箱中的轻量化前端/原生扩展模�
   </script>
   ```
 
-SDK 会自动识别当前运行环境（主搜索框内停靠的 `iframe` 还是独立的插件原生窗口）：
-- 在停靠 `iframe` 中通过 `postMessage` 与宿主通信；
-- 在独立窗口中自动切换为原生桥接 `window.__lukitNativeInvoke`，业务代码无需任何分支判断。
+SDK 自动适配当前运行环境：在主窗口停靠 `iframe` 中走 `postMessage`，在独立窗口中自动切换为原生桥接 `window.__lukitNativeInvoke`，业务代码无需区分。
 
-### 生命周期与上下文事件
+### 4.2 生命周期、主题与子页面路由事件
 
 ```ts
-// 判断当前是否在独立窗口中运行
+// 1. 判断当前是否在独立窗口中运行
 const ctx = lukit.getWindowContext();
-// { standalone: true, pluginId: "clipboard-bar", featureCode: "clipboard-bar", label: "...", mode: "custom" }
+// { standalone: true, pluginId: "clipboard-notes", featureCode: "drawer", label: "...", mode: "custom" }
 
-// 订阅主搜索框透传的输入（包含智能剪贴板胶囊的完整内容）
+// 2. 订阅主搜索框透传的输入（包含智能剪贴板胶囊的完整内容）
 const offInput = lukit.onInput((value) => {
-  renderPreview(value);
+  renderSearch(value);
 });
 
-// 订阅宿主明暗主题、Mica/Acrylic 材质与强调色变化
+// 3. 订阅宿主明暗主题、Mica/Acrylic 材质与强调色变化
 const offTheme = lukit.onThemeChange((theme) => {
   document.documentElement.dataset.theme = theme.resolvedTheme;
 });
 
-// 主动退出（停靠态返回搜索框；独立窗口态关闭当前窗口）
+// 4. 订阅宿主通过快捷键或深链下发的页面路由切换（对应 manifest.pages 中 kind: "main" 的 route & params）
+const offRoute = lukit.onRouteChange(({ pageId, route, params }) => {
+  if (pageId === "favorites" || route === "/favorites") {
+    switchActiveTab(String(params.tab || "favorites"));
+  }
+});
+
+// 5. 主动退出（停靠态返回搜索框；独立窗口态关闭/隐藏当前窗口）
 lukit.escape();
 ```
 
----
+## 5. 独立设置页与快捷键管理 API
 
-## 4. 独立设置页面（`settingsEntry`）与快捷键管理 API
+### 5.1 独立设置页（`settingsEntry`）
 
-### 4.1 独立设置页面
+声明 `"settingsEntry": "settings.html"` 后，用户在 **插件商店 → 插件详情** 顶部即可看到 **「插件设置」** 按钮，点击后宿主在主面板内加载该设置页。
 
-当插件参数较多或需要自定义交互界面（如快捷键绑定面板、模板管理、规则测试器）时，可在 `manifest.json` 中声明：
+### 5.2 快捷键 API（`shortcuts.manage`）
 
-```json
-{
-  "settingsEntry": "settings.html"
-}
-```
-
-用户打开 **插件商店 → 插件详情** 时，界面顶部会自动出现 **「插件设置」** 按钮。点击后宿主将在主面板内加载 `plugin://localhost/<plugin_id>/settings.html`，按 `Esc` 或点击返回按钮即可回到插件详情页。
-
-### 4.2 快捷键绑定 / 解绑 API
-
-权限要求：在 `manifest.json` 的 `permissions` 中声明 `"shortcuts.manage"`（或分别声明 `"shortcuts.read"` / `"shortcuts.write"`）。
-
-插件只能查询和修改**属于自身**的快捷键，无法读写其他插件或主唤起热键；宿主会自动检测热键冲突、持久化到 `~/.lukit/config.json` 的 `pluginShortcuts`，并实时向操作系统重新注册全局快捷键。
+权限要求：`"shortcuts.manage"`（或分别声明 `"shortcuts.read"` / `"shortcuts.write"`）。插件仅可读写自身声明的页面快捷键：
 
 ```ts
-// 1. 查询当前插件已绑定的全部快捷键
+// 查询当前插件已绑定的全部页面快捷键
 const { items } = await lukit.shortcuts.list();
-// items: [{ target: "clipboard-bar:bar@window", pluginId: "clipboard-bar", featureCode: "bar", openMode: "window", shortcut: "Ctrl+Shift+V" }]
 
-// 2. 绑定快捷键以独立窗口打开指定功能（如屏幕底部剪贴板条）
-await lukit.shortcuts.bind({
-  shortcut: "Ctrl+Shift+V",
-  featureCode: "clipboard-bar", // 可选，不传则为插件级快捷键
-  openMode: "window",           // "window"（独立窗口）| "main"（主页面）| 省略（按默认策略）
-});
-
-// 3. 绑定另一个快捷键直接在主页面中打开插件
+// 为已声明的页面（pageId）绑定快捷键
 await lukit.shortcuts.bind({
   shortcut: "Alt+Shift+V",
-  openMode: "main",
+  featureCode: "drawer", // 对应 manifest.pages[].id
+  openMode: "window",
 });
 
-// 4. 解绑指定快捷键
+// 解绑指定页面快捷键
 await lukit.shortcuts.unbind({
-  featureCode: "clipboard-bar",
-  openMode: "window",
+  featureCode: "drawer",
 });
 ```
 
-> 所有通过插件 API 或插件详情页绑定的快捷键，都会统一汇总在 **Lukit 设置 → 快捷键** 中，用户随时可以集中查看、重新录制、切换打开方式或一键解绑。
+## 6. 自定义独立窗口与屏幕几何布局
 
----
+### 6.1 窗口模式
 
-## 5. 自定义独立窗口与屏幕几何布局
+| `mode` | 适用场景 | 所需权限 | 默认特性 |
+| --- | --- | --- | --- |
+| `custom`（默认） | 贴边抽屉、居中工具面板、鼠标随行小窗 | `window.create`（透明/置顶建议加 `window.overlay`） | 无边框、置顶、隐藏任务栏图标，支持屏幕百分比与九宫格/`cursor` 锚点 |
+| `fullscreen-overlay` | 全屏截图、屏幕取色、录屏选区 | `window.create` + `window.overlay` | 覆盖光标所在显示器全屏、透明、置顶、内置 `Esc` 关闭 |
+| `floating` | 常驻悬浮笔记、监控面板 | `window.create` | 带系统标题栏、可调整大小、失焦不自动隐藏 |
 
-独立窗口支持 **`custom` 自定义几何模式**（默认）与 2 种高频场景预设（`fullscreen-overlay` / `floating`），允许插件精确声明窗口占据屏幕工作区的比例、九宫格或鼠标位置（`cursor`）锚点、百分比坐标与像素微调。
-
-权限要求：
-- 打开普通/自定义独立窗口：`"window.create"`
-- 透明无边框或置顶遮罩（`fullscreen-overlay` / `transparent: true` / `alwaysOnTop: true`）：同时声明 `"window.overlay"`
-
-### 5.1 模式一览
-
-| `mode` | 适用场景 | 默认特性 |
-| --- | --- | --- |
-| `custom`（默认） | 任意自定义大小与相对位置的独立工具窗（如底部条、侧边栏、鼠标随行小窗） | 无边框、置顶、隐藏任务栏图标、支持屏幕百分比、九宫格与 `cursor` 鼠标锚点 |
-| `fullscreen-overlay` | 全屏截图、屏幕取色、录屏选区 | 覆盖当前鼠标所在显示器全屏、透明、置顶、内置 `Esc` 关闭 |
-| `floating` | 常驻悬浮笔记、实时监控面板 | 带标题栏、可调整大小、失焦不自动隐藏 |
-
-### 5.2 屏幕占比与相对位置字段
+### 6.2 几何布局字段
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `widthPercent` / `heightPercent` | `number` (`5..=100`) | 占据当前显示器工作区宽/高的百分比，优先级高于 `width` / `height`。 |
-| `width` / `height` | `number` | 逻辑像素宽/高（未指定百分比时生效）。 |
-| `anchor` | `string` | 相对锚点：九宫格（`center`、`top`、`bottom`、`left`、`right`、`top-left`、`top-right`、`bottom-left`、`bottom-right`）或 `cursor`（鼠标当前位置，自动防溢出夹紧）。 |
-| `xPercent` / `yPercent` | `number` (`0..=100`) | 相对可用水平/垂直空间的百分比位置（`0` 贴左/顶、`50` 居中、`100` 贴右/底），优先级高于 `anchor`。 |
-| `x` / `y` | `number` | 相对工作区左上角的绝对逻辑像素坐标。 |
-| `offsetX` / `offsetY` | `number` | 在锚点或百分比坐标基础上的逻辑像素微调偏移。 |
-| `margin` | `number` (`0..=200`) | 贴边锚点距离屏幕边缘的内边距（逻辑像素）。 |
-| `reusable` | `boolean` | 为 `true` 时失焦或再次按快捷键仅隐藏不销毁 WebView，下次呼出实现零延迟秒开。 |
-| `skipTaskbar` | `boolean` | 是否在系统任务栏中隐藏该独立窗口图标。 |
+| `widthPercent` / `heightPercent` | `number` (`5..=100`) | 占据当前显示器工作区宽/高的百分比（优先于 `width`/`height`）。 |
+| `width` / `height` | `number` | 逻辑像素宽/高。 |
+| `anchor` | `string` | 九宫格（`center`、`top`、`bottom`、`left`、`right`、`top-left`、`top-right`、`bottom-left`、`bottom-right`）或 `cursor`（鼠标位置，自动防溢出夹紧）。 |
+| `xPercent` / `yPercent` | `number` (`0..=100`) | 相对可用空间的百分比坐标（优先于 `anchor`）。 |
+| `x` / `y` / `offsetX` / `offsetY` | `number` | 绝对逻辑像素坐标或在锚点/百分比基础上的微调偏移。 |
+| `margin` | `number` (`0..=200`) | 贴边锚点距离屏幕边缘的内边距。 |
+| `reusable` | `boolean` | 为 `true` 时失焦或再次按热键仅隐藏不销毁 WebView，下次呼出实现零延迟秒开。 |
 
-### 5.3 典型示例：右侧 32% 宽度悬浮工具面板
+### 6.3 代码中打开已声明的独立窗口
 
 ```ts
+// pageId 必须在 manifest.json 的 pages 数组中声明且 kind 为 "window"
 await lukit.window.open({
-  mode: "custom",
-  entry: "panel.html",
-  widthPercent: 32,
-  heightPercent: 86,
+  pageId: "drawer",
   anchor: "right",
-  margin: 16,
-  transparent: true,
-  alwaysOnTop: true,
-  hideOnBlur: true,
-  hideMainWindow: true,
-  reusable: true,
+  width: 420,
+  heightPercent: 96,
+  margin: 12,
 });
 ```
 
----
-
-## 6. 权限与核心 API 清单
+## 7. 权限与核心 API 清单
 
 | 权限标识 | SDK 方法 | 说明 |
 | --- | --- | --- |
-| `clipboard.read` / `clipboard.write` | `lukit.clipboard.read / write / readImage / writeImage` | 读写系统文本与图片剪贴板 |
-| `clipboardHistory.read` / `clipboardHistory.write` | `lukit.clipboardHistory.list / search / getImage / pin / delete / clear / paste` | 访问与管理 Lukit 剪贴板历史 |
-| `window.create` / `window.overlay` | `lukit.window.open / close / setBounds / list / hide` | 创建、调整和关闭插件独立窗口（单插件最多 2 个） |
+| `clipboard.read` / `clipboard.write` | `lukit.clipboard.read / write / readImage / writeImage / readFiles / writeFiles` | 读写系统文本、图片与文件剪贴板 |
+| `clipboardHistory.read` / `clipboardHistory.write` | `lukit.clipboardHistory.list / search / getImage / pin / delete / clear / copy / paste` | 访问与管理 Lukit 剪贴板历史 |
+| `window.create` / `window.overlay` | `lukit.window.open / close / setBounds / list / hide` | 创建、调整和关闭已声明的独立窗口（单插件最多 2 个） |
 | `window.hideAndPaste` | `lukit.window.hideAndPaste` | 隐藏窗口并向之前的前台应用模拟粘贴 |
-| `shortcuts.manage` | `lukit.shortcuts.list / bind / unbind` | 管理当前插件自身的全局快捷键绑定 |
+| `shortcuts.manage` | `lukit.shortcuts.list / bind / unbind` | 管理当前插件自身的页面全局快捷键 |
 | `screen.capture` | `lukit.screen.capture` | 全屏、选区或指定坐标截图 |
 | `dialog.openFile` / `dialog.saveFile` | `lukit.dialog.openFile / saveFile` | 调用系统原生打开/保存文件对话框 |
 | `shell.openExternal` / `shell.revealInExplorer` | `lukit.shell.openExternal / revealInExplorer` | 打开外部链接或在文件管理器中定位文件 |
-| `http.fetch` | `lukit.http.fetch` | 经由宿主发出的受控 HTTP 请求（绕过 CORS） |
+| `http.fetch:<domain>` | `lukit.http.fetch` | 经由宿主向白名单域名发起受控 HTTP 请求（绕过 CORS） |
 | `fs.read` / `fs.write` | `lukit.fs.read / write` | 读写本插件目录内 `data.json` |
-| `storage.blob` | `lukit.storage.writeBlob / readBlob / deleteBlob / listBlobs` | 存取本插件二进制 Blob（图片、缓存等） |
+| `storage.read` / `storage.write` | `lukit.storage.writeBlob / readBlob / deleteBlob / listBlobs` | 存取本插件二进制 Blob（限 50 MB） |
 | `sync.read` / `sync.write` | `lukit.sync.read / write / delete / quota` | 读写参与 WebDAV 三方合并同步的 `sync-data.json` |
-| `secrets.read` / `secrets.write` | `lukit.secrets.requestInput / list / get / delete` | 使用宿主隔离加密凭证库保存 API Key 等敏感信息 |
+| `secrets.use` / `secrets.manage` / `secrets.read` | `lukit.secrets.requestInput / list / get / delete` | 使用宿主隔离加密凭证库保存 API Key 等敏感信息 |
 | `crypto.encrypt` / `crypto.decrypt` | `lukit.crypto.encrypt / decrypt` | 使用用户主密钥执行 AES-256-GCM 加解密 |
-| `sidecar.invoke` | `lukit.sidecar.invoke` | 调用 `bin/` 下声明的原生 Sidecar 扩展 |
-| `ui.notify` / `theme.get` | `lukit.ui.notify` / `lukit.theme.get` | 发送宿主 Toast 提示、获取当前主题与材质信息 |
+| `sidecar.exec` | `lukit.sidecar.invoke` | 调用 `bin/` 下声明的原生 Sidecar 扩展 |
+| `ui.notify` / `theme.get` | `lukit.ui.notify / lukit.theme.get` | 发送宿主 Toast 提示、获取当前主题与材质信息 |
 
----
-
-## 7. 数据持久化与 WebDAV 云同步配额
+## 8. 数据持久化与 WebDAV 云同步配额
 
 - **本地私有数据（`fs.read` / `fs.write`）**：写入 `~/.lukit/plugins/<id>/data.json`，不参与云同步，适合存放高频缓存或设备相关路径。
 - **云端同步数据（`sync.read` / `sync.write`）**：写入 `~/.lukit/plugins/<id>/sync-data.json`，自动纳入 WebDAV 字段级三方合并同步。
   - 单个插件同步数据上限可由用户在设置中调整，范围为 **16 KB ～ 512 KB**（默认 **64 KB**）。
-  - 可通过 `lukit.sync.quota()` 实时查询当前已用字节数与上限；调用 `lukit.sync.write(data, ["apiToken"])` 时可指定 `secretFields`，当用户开启云端加密时宿主会自动对敏感字段执行 AES-256-GCM 加密后再落盘上传。
+  - 可通过 `lukit.sync.quota()` 实时查询已用字节数；调用 `lukit.sync.write(data, ["apiToken"])` 时可指定 `secretFields`，用户开启云端加密后宿主会自动对其执行 AES-256-GCM 加密。
 
----
+## 9. 打包与发布到官方插件商店
 
-## 8. 本地测试、打包与分发
-
-1. **本地热开发**：直接将插件目录放置于 `~/.lukit/plugins/<plugin_id>/`，在 Lukit 插件商店中切换启用状态或重启即可立即生效。
-2. **打包为 ZIP 分发包**：确保 `manifest.json` 位于 ZIP 根目录（或单层顶层目录内），计算压缩包的 SHA-256：
-   ```bash
-   zip -r my-plugin-1.0.0.zip manifest.json index.html settings.html lukit-sdk.js assets/
-   sha256sum my-plugin-1.0.0.zip
-   ```
-3. **本地导入与官方上架**：
-   - 本地测试或团队内部分发：打开 **插件商店 → 导入本地 ZIP** 即可自动校验并安装。
-   - 公开分发：向 Lukit 官方社区插件源仓库提交插件元数据（含 `id`、`version`、`downloadUrl`、`sha256`、`permissions` 等字段），审核合并后所有用户即可在官方插件商店中一键安装，并在多设备同步配置时自动补装。
+完成本地开发与验证后，请参考 **[插件商店发布指引](store-publishing.md)**，了解如何通过 GitHub Actions 一键发布并自动注册到 `taolito/lukit-store`，或如何手动提交注册 PR。

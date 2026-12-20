@@ -40,7 +40,7 @@ Lukit 的全部状态集中存放在用户主目录下的 `~/.lukit/`，不依�
 | `hotkey.rs` | 跨平台快捷键规范化解析、系统注册与主热键/插件热键冲突校验 |
 | `clipboard.rs` | 剪贴板变化监听（序列号 + SHA-256 哈希去重）、一次性新剪贴板文本消费、历史记录与模拟粘贴 |
 | `search/` | Windows/macOS/Linux 应用扫描器、拼音与正则模糊检索引擎、Frecency 排序与异步图标提取 |
-| `plugin/` | `manifest.rs` 清单与快捷键目标键解析、`gateway.rs` 权限网关、`secrets.rs` 隔离凭证库、`sidecar.rs` 原生扩展通信 |
+| `plugin/` | `manifest.rs` 清单与声明式 `pages` 解析、`gateway.rs` 权限与页面窗口网关、`watcher.rs` 本地开发热重载监听、`secrets.rs` 隔离凭证库、`sidecar.rs` 原生扩展通信 |
 | `sync.rs` | WebDAV 连接测试、字段级三方合并（`merge_sync_bundles`）、`If-None-Match` 304 跳过、缺失插件自动补装与同步推送 |
 | `crypto.rs` | AES-256-GCM 加密/解密与本地 `sync.key` 生成管理 |
 | `store/` | 固定官方社区插件源拉取、SHA-256 校验与防 Zip Slip 安全解压安装 |
@@ -100,12 +100,11 @@ Lukit 同步的核心目标是**多设备无感合并、减少误覆盖、低流
 
 ---
 
-## 5. 插件安全与快捷键路由模型
+## 5. 插件安全、声明式页面与快捷键路由模型
 
-- **权限最小化**：所有插件调用必须经 `plugin/gateway.rs` 校验 `manifest.permissions`；越权调用、跨插件窗口操作与目录穿越路径均直接拒绝。
-- **快捷键目标键规范**：统一存储在 `config.pluginShortcuts` 中，格式为：
-  - `<plugin_id>`：插件级默认行为
-  - `<plugin_id>:<feature_code>`：功能级默认行为
-  - `<plugin_id>[:<feature_code>]@window`：强制以独立窗口切换打开
-  - `<plugin_id>[:<feature_code>]@main`：强制在 Lukit 主页面中打开
+- **权限最小化与声明式页面强校验**：所有插件调用必须经 `plugin/gateway.rs` 校验 `manifest.permissions`；独立窗口创建（`window.open`）必须指定在 `manifest.json` `pages` 中显式声明的 `kind: "window"` 页面并具备 `window.create`（全屏遮罩需额外具备 `window.overlay`），未声明页面或越权调用直接拒绝。
+- **页面级快捷键目标键规范**：统一存储在 `config.pluginShortcuts` 中，规范键格式为 `<plugin_id>:<page_id>`：
+  - 绑定到 `kind: "main"` 页面时，触发后唤起主搜索框进入插件并通过 `lukit:route` 下发声明的 `route` 与 `params`（含 `pageId`），支持快捷键直达主界面指定 Tab 或子页面；
+  - 绑定到 `kind: "window"` 页面时，触发后按该页面声明的 `windowMode`（合并用户自定义覆盖项）直接切换对应独立窗口。
 - **独立窗口复用**：高频工具窗（`fullscreen-overlay`、`custom` 默认开启 `reusable: true`）在失焦或再次按下快捷键时优先隐藏而非销毁 WebView 实例，下次呼出时重新定位到当前光标所在显示器并瞬时呈现。
+- **本地开发热重载**：`plugin/watcher.rs` 监听 `~/.lukit/plugins/` 与 `community-plugins.json` 变更，配合 `lukit-plugin dev` 实现 ~1.5 秒自动重载插件与搜索索引。
