@@ -1,21 +1,58 @@
 {
   "name": "@lukit/plugin-sdk",
   "version": "0.1.0",
-  "description": "Zero-dependency TypeScript & JavaScript client SDK for Lukit sandboxed plugins",
+  "description": "Zero-dependency TypeScript & JavaScript client SDK and plugin scaffolding CLI for Lukit",
   "type": "module",
-  "main": "./lukit-sdk.js",
-  "module": "./lukit-sdk.js",
-  "types": "./lukit-sdk.ts",
+  "main": "./dist/lukit-sdk.js",
+  "module": "./dist/lukit-sdk.js",
+  "types": "./dist/lukit-sdk.d.ts",
   "exports": {
     ".": {
-      "types": "./lukit-sdk.ts",
-      "import": "./lukit-sdk.js",
-      "default": "./lukit-sdk.js"
-    }
+      "types": "./dist/lukit-sdk.d.ts",
+      "import": "./dist/lukit-sdk.js",
+      "default": "./dist/lukit-sdk.js"
+    },
+    "./browser": "./lukit-sdk.js",
+    "./source": "./lukit-sdk.ts"
+  },
+  "bin": {
+    "lukit-plugin": "./bin/cli.mjs",
+    "create-lukit-plugin": "./bin/cli.mjs"
   },
   "files": [
+    "dist/",
+    "bin/",
+    "lukit-sdk.js",
     "lukit-sdk.ts",
-    "lukit-sdk.js"
+    "README.md"
   ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepublishOnly": "npm run build"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "lukit",
+    "plugin",
+    "sdk",
+    "launcher",
+    "cli",
+    "template",
+    "tauri"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/taolito/lukit.git",
+    "directory": "sdk"
+  },
+  "homepage": "https://github.com/taolito/lukit#readme",
+  "bugs": {
+    "url": "https://github.com/taolito/lukit/issues"
+  },
   "license": "MIT"
 }

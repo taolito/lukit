@@ -1,0 +1,93 @@
+name: Publish Lukit Plugin SDK
+
+on:
+  push:
+    tags:
+      - "sdk-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. 0.1.1; leave empty to use sdk/package.json)"
+        required: false
+        type: string
+      dry_run:
+        description: "Run npm publish --dry-run without publishing to npm"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-npm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+
+      - name: Install root dev dependencies (TypeScript)
+        run: npm ci
+
+      - name: Resolve and validate SDK version
+        id: version
+        shell: bash
+        run: |
+          PKG_VERSION=$(node -p "require('./sdk/package.json').version")
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#sdk-v}"
+            if [[ "$TAG_VERSION" != "$PKG_VERSION" ]]; then
+              echo "Syncing sdk/package.json version from $PKG_VERSION to tag version $TAG_VERSION"
+              npm --prefix sdk version "$TAG_VERSION" --no-git-tag-version --allow-same-version
+              PKG_VERSION="$TAG_VERSION"
+            fi
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            echo "Overriding sdk/package.json version to ${{ inputs.version }}"
+            npm --prefix sdk version "${{ inputs.version }}" --no-git-tag-version --allow-same-version
+            PKG_VERSION="${{ inputs.version }}"
+          fi
+          echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved @lukit/plugin-sdk version: $PKG_VERSION"
+
+      - name: Build @lukit/plugin-sdk
+        run: |
+          npx tsc -p sdk/tsconfig.json
+          ls -la sdk/dist/
+
+      - name: Smoke test ESM export and scaffolding CLI
+        run: |
+          node -e "import('./sdk/dist/lukit-sdk.js').then((m) => { if (typeof m.createLukitClient !== 'function') process.exit(1); console.log('ESM export OK'); })"
+          chmod +x sdk/bin/cli.mjs
+          for tpl in vanilla vite-ts react-ts; do
+            OUT="/tmp/lukit-smoke-${tpl}"
+            rm -rf "$OUT"
+            node sdk/bin/cli.mjs create "smoke-${tpl}" --dir "$OUT" --template "$tpl" --name "Smoke ${tpl}" --author ci --cmd smoke --yes
+            test -f "$OUT/manifest.json"
+            node -e "const m = JSON.parse(require('fs').readFileSync('$OUT/manifest.json','utf8')); if (!m.id || !m.version) process.exit(1);"
+            echo "Template $tpl verified OK"
+          done
+
+      - name: Dry-run npm publish
+        if: ${{ inputs.dry_run == true }}
+        working-directory: sdk
+        run: npm publish --access public --dry-run
+
+      - name: Publish @lukit/plugin-sdk to npm
+        if: ${{ inputs.dry_run != true }}
+        working-directory: sdk
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "::error::Missing NPM_TOKEN secret. Add an npm Automation token to repository secrets as NPM_TOKEN."
+            exit 1
+          fi
+          npm publish --access public --provenance

@@ -13,19 +13,30 @@ export interface FileDialogFilter {
 export interface ClipboardImageResult {
   width: number;
   height: number;
+  mime?: string;
   base64: string;
   dataUrl: string;
 }
 
+export interface ClipboardFileEntry {
+  path: string;
+  name: string;
+  ext: string;
+  isDir: boolean;
+  size?: number | null;
+}
+
 export interface ClipboardHistoryItem {
   id: string;
-  kind: "text" | "image";
+  kind: "text" | "image" | "files";
   contentHash: string;
   text?: string | null;
   preview: string;
   imageFile?: string | null;
+  thumbFile?: string | null;
   width?: number | null;
   height?: number | null;
+  files?: ClipboardFileEntry[];
   sizeBytes: number;
   pinned: boolean;
   createdAt: number;
@@ -231,6 +242,14 @@ export interface LukitPluginPermissionMap {
     args: { base64?: string; dataUrl?: string };
     result: { ok: boolean; width: number; height: number };
   };
+  "clipboard.readFiles": {
+    args: Record<string, never>;
+    result: { files: ClipboardFileEntry[] };
+  };
+  "clipboard.writeFiles": {
+    args: { paths: string[] };
+    result: { ok: boolean; count: number };
+  };
   "dialog.openFile": {
     args: OpenFileDialogOptions;
     result: OpenFileDialogResult;
@@ -288,7 +307,7 @@ export interface LukitPluginPermissionMap {
     result: { ok: boolean; target: string };
   };
   "clipboardHistory.list": {
-    args: { limit?: number; offset?: number; kind?: "text" | "image" };
+    args: { limit?: number; offset?: number; kind?: "text" | "image" | "files" };
     result: { items: ClipboardHistoryItem[]; total: number };
   };
   "clipboardHistory.search": {
@@ -296,11 +315,12 @@ export interface LukitPluginPermissionMap {
     result: { items: ClipboardHistoryItem[] };
   };
   "clipboardHistory.getImage": {
-    args: { id: string };
+    args: { id: string; full?: boolean; fileIndex?: number };
     result: {
       id: string;
       width: number;
       height: number;
+      mime?: string;
       base64: string;
       dataUrl: string;
     };
@@ -316,6 +336,10 @@ export interface LukitPluginPermissionMap {
   "clipboardHistory.clear": {
     args: { includePinned?: boolean };
     result: { removed: number };
+  };
+  "clipboardHistory.copy": {
+    args: { id: string };
+    result: { ok: boolean; item?: ClipboardHistoryItem };
   };
   "clipboardHistory.paste": {
     args: { id: string };
@@ -623,19 +647,26 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       readImage: () => invoke("clipboard.readImage"),
       writeImage: (payload: { base64?: string; dataUrl?: string }) =>
         invoke("clipboard.writeImage", payload),
+      readFiles: () => invoke("clipboard.readFiles"),
+      writeFiles: (paths: string[]) => invoke("clipboard.writeFiles", { paths }),
     },
 
     clipboardHistory: {
-      list: (opts?: { limit?: number; offset?: number; kind?: "text" | "image" }) =>
-        invoke("clipboardHistory.list", opts),
+      list: (opts?: {
+        limit?: number;
+        offset?: number;
+        kind?: "text" | "image" | "files";
+      }) => invoke("clipboardHistory.list", opts),
       search: (query: string, limit?: number) =>
         invoke("clipboardHistory.search", { query, limit }),
-      getImage: (id: string) => invoke("clipboardHistory.getImage", { id }),
+      getImage: (id: string, opts?: { full?: boolean; fileIndex?: number }) =>
+        invoke("clipboardHistory.getImage", { id, ...opts }),
       pin: (id: string, pinned: boolean) =>
         invoke("clipboardHistory.pin", { id, pinned }),
       delete: (id: string) => invoke("clipboardHistory.delete", { id }),
       clear: (includePinned?: boolean) =>
         invoke("clipboardHistory.clear", { includePinned }),
+      copy: (id: string) => invoke("clipboardHistory.copy", { id }),
       paste: (id: string) => invoke("clipboardHistory.paste", { id }),
     },
 
