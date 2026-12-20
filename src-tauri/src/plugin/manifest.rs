@@ -348,13 +348,27 @@ pub fn build_installed_summary(
         .or_else(|| plugin_shortcuts.get(&m.id))
         .or_else(|| plugin_shortcuts.get(&win_key))
         .cloned();
+    let any_feat_has_window = m.features.iter().any(|f| f.window_mode.is_some());
+    let plugin_is_fullscreen_overlay = m
+        .window_mode
+        .as_ref()
+        .map(|w| w.mode.eq_ignore_ascii_case("fullscreen-overlay"))
+        .unwrap_or(false);
     let features: Vec<InstalledPluginFeatureSummary> = m
         .features
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(idx, f)| {
             let key = format_shortcut_target(&m.id, Some(&f.code));
             let key_win = format_shortcut_target_with_mode(&m.id, Some(&f.code), Some("window"));
             let key_main = format_shortcut_target_with_mode(&m.id, Some(&f.code), Some("main"));
+            let effective_window_mode = if any_feat_has_window {
+                f.window_mode.clone()
+            } else if idx == 0 && !plugin_is_fullscreen_overlay {
+                m.window_mode.clone()
+            } else {
+                None
+            };
             InstalledPluginFeatureSummary {
                 code: f.code.clone(),
                 explain: if f.explain.is_empty() {
@@ -364,7 +378,7 @@ pub fn build_installed_summary(
                 },
                 cmds: f.cmds.clone(),
                 regex_cmds: f.regex_cmds.clone(),
-                window_mode: f.window_mode.clone().or_else(|| m.window_mode.clone()),
+                window_mode: effective_window_mode,
                 suggested_shortcut: f.suggested_shortcut.clone(),
                 bound_shortcut: plugin_shortcuts
                     .get(&key_win)

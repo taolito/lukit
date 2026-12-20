@@ -1875,8 +1875,14 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                   </div>
                 </div>
 
-                {/* 功能级独立快捷键列表（支持为插件的每个具体功能单独绑定热键，如屏幕下方剪贴板条） */}
-                {selectedPlugin.features.length > 0 && (
+                {/* 独立窗口页面快捷键（仅对具备独立窗口的功能展示，纯主界面插件不重复显示） */}
+                {(() => {
+                  const standaloneFeatures =
+                    selectedPlugin.windowMode?.mode === "fullscreen-overlay"
+                      ? []
+                      : selectedPlugin.features.filter((f) => Boolean(f.windowMode));
+                  if (standaloneFeatures.length === 0) return null;
+                  return (
                   <div
                     style={{
                       marginTop: 12,
@@ -1894,9 +1900,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                         color: "var(--text-secondary)",
                       }}
                     >
-                      按功能单独绑定全局快捷键（支持独立窗口的功能将直接弹出独立窗口）
+                      独立窗口热键（直接弹出对应独立窗口页面）
                     </div>
-                    {selectedPlugin.features.map((feat) => {
+                    {standaloneFeatures.map((feat) => {
                       const isRec =
                         recordingShortcutTarget?.pluginId === selectedPlugin.id &&
                         recordingShortcutTarget?.featureCode === feat.code;
@@ -2043,7 +2049,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                       );
                     })}
                   </div>
-                )}
+                  );
+                })()}
               </div>
             )}
 
