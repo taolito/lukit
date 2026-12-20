@@ -826,7 +826,13 @@ fn builtin_windows_system_apps() -> Vec<ScannedApp> {
 
 fn strip_lnk_suffix(name: &str) -> String {
     let trimmed = name.trim();
-    if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".lnk") {
+    if trimmed.len() > 4
+        && trimmed
+            .as_bytes()
+            .get(trimmed.len() - 4..)
+            .map(|tail| tail.eq_ignore_ascii_case(b".lnk"))
+            .unwrap_or(false)
+    {
         trimmed[..trimmed.len() - 4].trim().to_string()
     } else {
         trimmed.to_string()
@@ -1005,6 +1011,11 @@ mod tests {
         )
         .expect("should build Disk Cleanup from AppsFolder");
         assert_eq!(app.name, "磁盘清理");
+        assert_eq!(strip_lnk_suffix("终端"), "终端");
+        assert_eq!(strip_lnk_suffix("记事本"), "记事本");
+        assert_eq!(strip_lnk_suffix("磁盘清理"), "磁盘清理");
+        assert_eq!(strip_lnk_suffix("磁盘清理.LNK"), "磁盘清理");
+        assert_eq!(strip_lnk_suffix("Disk Cleanup.lnk"), "Disk Cleanup");
         assert!(app.aliases.iter().any(|a| a.eq_ignore_ascii_case("cleanmgr")));
         assert!(app
             .icon_path

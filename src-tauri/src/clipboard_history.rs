@@ -338,7 +338,7 @@ pub fn write_clipboard_files_native(paths: &[String]) -> LukitResult<()> {
         return Err(LukitError::Clipboard("没有可写入剪贴板的文件路径".into()));
     }
 
-    // 构造 UTF-16LE 双空终止路径列表（  分隔，末尾额外  ）
+    // 构造 UTF-16LE 双空终止路径列表（\0 分隔，末尾额外 \0）
     let mut wide_chars: Vec<u16> = Vec::new();
     for p in &clean_paths {
         wide_chars.extend(OsStr::new(p).encode_wide());
@@ -424,7 +424,7 @@ fn try_read_clipboard_png_format_native() -> Result<Option<(u32, u32, Vec<u8>, V
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-    // "PNG " UTF-16
+    // "PNG\0" UTF-16
     const PNG_FMT_NAME: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
 
     unsafe {
