@@ -1039,6 +1039,13 @@ body,
   color: var(--text-secondary);
 }
 
+.store-pill.is-update {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-weight: 500;
+}
+
 .store-desc {
   margin-top: 3px;
   font-size: 12px;
@@ -1535,6 +1542,18 @@ body,
 }
 
 .store-quick-btn.is-primary:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-on);
+}
+
+.store-quick-btn.is-update {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.store-quick-btn.is-update:hover:not(:disabled) {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-on);

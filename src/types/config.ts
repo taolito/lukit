@@ -138,6 +138,7 @@ export interface LukitConfig {
   window: WindowConfig;
   webdav: WebDavConfig;
   launchAtLogin: boolean;
+  autoUpdatePlugins: boolean;
   pluginShortcuts: Record<string, string>;
   customApps: CustomAppEntry[];
   customRegexRules: CustomRegexRule[];
@@ -186,6 +187,7 @@ export const DEFAULT_CONFIG: LukitConfig = {
     s3SecretKey: "",
   },
   launchAtLogin: true,
+  autoUpdatePlugins: true,
   pluginShortcuts: {},
   customApps: [],
   customRegexRules: [],
