@@ -15,13 +15,25 @@ export interface ClipboardImageResult {
   dataUrl: string;
 }
 
+export interface ClipboardFileEntry {
+  path: string;
+  name: string;
+  ext: string;
+  isDir: boolean;
+  size?: number | null;
+}
+
+export type ClipboardHistoryKind = "text" | "image" | "files" | (string & {});
+
 export interface ClipboardHistoryItem {
   id: string;
-  kind: "text" | "image";
+  kind: ClipboardHistoryKind;
   contentHash: string;
   text?: string | null;
   preview: string;
+  files?: ClipboardFileEntry[];
   imageFile?: string | null;
+  thumbFile?: string | null;
   width?: number | null;
   height?: number | null;
   sizeBytes: number;
@@ -263,8 +275,16 @@ export interface LukitPluginPermissionMap {
     args: { text?: string; base64?: string; dataUrl?: string; delayMs?: number };
     result: { ok: boolean };
   };
+  "clipboard.readFiles": {
+    args: Record<string, never>;
+    result: { files: ClipboardFileEntry[] };
+  };
+  "clipboard.writeFiles": {
+    args: { paths: string[] };
+    result: { ok: boolean; count: number };
+  };
   "clipboardHistory.list": {
-    args: { limit?: number; offset?: number; kind?: "text" | "image" };
+    args: { limit?: number; offset?: number; kind?: ClipboardHistoryKind };
     result: { items: ClipboardHistoryItem[]; total: number };
   };
   "clipboardHistory.search": {
@@ -272,7 +292,7 @@ export interface LukitPluginPermissionMap {
     result: { items: ClipboardHistoryItem[] };
   };
   "clipboardHistory.getImage": {
-    args: { id: string };
+    args: { id: string; full?: boolean };
     result: {
       id: string;
       width: number;
@@ -293,9 +313,13 @@ export interface LukitPluginPermissionMap {
     args: { includePinned?: boolean };
     result: { removed: number };
   };
-  "clipboardHistory.paste": {
+  "clipboardHistory.copy": {
     args: { id: string };
-    result: { ok: boolean };
+    result: { ok: boolean; kind: ClipboardHistoryKind };
+  };
+  "clipboardHistory.paste": {
+    args: { id: string; keepOpen?: boolean; pasteWhileOpen?: boolean; delayMs?: number };
+    result: { ok: boolean; keepOpen?: boolean; pasted?: boolean };
   };
   "storage.writeBlob": {
     args: { key: string; base64?: string; dataUrl?: string; text?: string };
