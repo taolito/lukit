@@ -113,6 +113,20 @@ export interface InstalledPluginFeatureSummary {
   boundShortcut?: string | null;
 }
 
+export interface InstalledPluginPageSummary {
+  id: string;
+  title: string;
+  kind: "main" | "window";
+  default: boolean;
+  entry?: string | null;
+  route?: string | null;
+  params?: Record<string, unknown> | null;
+  windowMode?: PluginWindowSpec | null;
+  allowShortcut: boolean;
+  suggestedShortcut?: string | null;
+  boundShortcut?: string | null;
+}
+
 export interface InstalledPluginSummary {
   id: string;
   name: string;
@@ -136,6 +150,7 @@ export interface InstalledPluginSummary {
   settingsEntry?: string | null;
   boundShortcut?: string | null;
   features?: InstalledPluginFeatureSummary[];
+  pages?: InstalledPluginPageSummary[];
 }
 
 export interface StorePluginDetail {

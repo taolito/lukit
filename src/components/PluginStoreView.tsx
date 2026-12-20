@@ -34,6 +34,7 @@ import {
 } from "../utils/shortcuts";
 import type {
   InstalledPluginFeatureSummary,
+  InstalledPluginPageSummary,
   InstalledPluginSummary,
   PluginWindowSpec,
   PluginSettingField,
@@ -116,6 +117,7 @@ interface UnifiedPluginModel {
   settingsEntry: string | null;
   boundShortcut: string | null;
   features: InstalledPluginFeatureSummary[];
+  pages: InstalledPluginPageSummary[];
   remoteEntry: StorePluginView | null;
 }
 
@@ -703,6 +705,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         settingsEntry: local?.settingsEntry ?? null,
         boundShortcut: local?.boundShortcut ?? null,
         features: local?.features ?? [],
+        pages: local?.pages ?? [],
         remoteEntry: p,
       };
     });
@@ -787,6 +790,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         settingsEntry: item.settingsEntry ?? null,
         boundShortcut: item.boundShortcut ?? null,
         features: item.features ?? [],
+        pages: item.pages ?? [],
         remoteEntry: remote,
       };
     });
@@ -1734,325 +1738,216 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
               </div>
             </div>
 
-            {selectedPlugin.installed && (
-              <div className="fluent-card store-settings-card">
-                <div className="store-pane-header">
-                  <div
-                    className="store-detail-card-title"
-                    style={{ display: "flex", alignItems: "center", gap: 6 }}
-                  >
-                    <Keyboard size={14} />
-                    <span>全局快捷键与独立窗口</span>
-                  </div>
-                  <span
-                    className="store-pill"
-                    style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-                  >
-                    <AppWindow size={11} />
-                    {formatWindowModeLabel(selectedPlugin.windowMode)}
-                  </span>
-                </div>
-
-                {/* 插件默认入口全局快捷键 */}
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <div style={{ fontSize: 12.5, color: "var(--text-primary)" }}>
-                      默认入口热键：
-                      {selectedPlugin.boundShortcut ? (
-                        <span
-                          className="kbd-chip"
-                          style={{ marginLeft: 6, fontWeight: 600 }}
-                        >
-                          {selectedPlugin.boundShortcut}
-                        </span>
-                      ) : (
-                        <span
-                          style={{ marginLeft: 6, color: "var(--text-tertiary)" }}
-                        >
-                          未绑定（可随时录制全局组合键）
-                        </span>
-                      )}
-                    </div>
-                    <div className="store-perm-desc">
-                      {selectedPlugin.windowMode?.mode === "fullscreen-overlay"
-                        ? "按下热键后将直接呼出全屏覆盖层窗口。"
-                        : "按下热键后将直接唤起 Lukit 主界面并进入该插件视图。"}
-                    </div>
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className={
-                        recordingShortcutTarget?.pluginId === selectedPlugin.id &&
-                        !recordingShortcutTarget?.featureCode
-                          ? "fluent-btn primary"
-                          : "fluent-btn"
-                      }
-                      disabled={savingShortcut || !selectedPlugin.enabled}
-                      onClick={() =>
-                        setRecordingShortcutTarget((prev) =>
-                          prev?.pluginId === selectedPlugin.id && !prev.featureCode
-                            ? null
-                            : {
-                                pluginId: selectedPlugin.id,
-                                featureCode: null,
-                                openMode:
-                                  selectedPlugin.windowMode?.mode ===
-                                  "fullscreen-overlay"
-                                    ? "window"
-                                    : "main",
-                                label: `${selectedPlugin.name}（主界面）`,
-                              }
-                        )
-                      }
+            {selectedPlugin.installed && (() => {
+              const declaredPages: InstalledPluginPageSummary[] =
+                selectedPlugin.pages.length > 0
+                  ? selectedPlugin.pages
+                  : [
+                      {
+                        id: "main",
+                        title: "主界面",
+                        kind: "main",
+                        default: true,
+                        allowShortcut: true,
+                        suggestedShortcut: selectedPlugin.suggestedShortcut,
+                        boundShortcut: selectedPlugin.boundShortcut,
+                      },
+                    ];
+              const bindablePages = declaredPages.filter((p) => p.allowShortcut);
+              const hasWindowPage = declaredPages.some((p) => p.kind === "window");
+              return (
+                <div className="fluent-card store-settings-card">
+                  <div className="store-pane-header">
+                    <div
+                      className="store-detail-card-title"
+                      style={{ display: "flex", alignItems: "center", gap: 6 }}
                     >
-                      {recordingShortcutTarget?.pluginId === selectedPlugin.id &&
-                      !recordingShortcutTarget?.featureCode
-                        ? "请按下组合键（Esc 取消）..."
-                        : selectedPlugin.boundShortcut
-                        ? "重新录制"
-                        : "录制快捷键"}
-                    </button>
-                    {selectedPlugin.suggestedShortcut &&
-                      selectedPlugin.suggestedShortcut !==
-                        selectedPlugin.boundShortcut && (
-                        <button
-                          type="button"
-                          className="fluent-btn"
-                          disabled={savingShortcut || !selectedPlugin.enabled}
-                          onClick={() =>
-                            handleBindPluginShortcut(
-                              selectedPlugin.id,
-                              `${selectedPlugin.name}（主界面）`,
-                              selectedPlugin.suggestedShortcut,
-                              null,
-                              selectedPlugin.windowMode?.mode ===
-                                "fullscreen-overlay"
-                                ? "window"
-                                : "main"
-                            )
-                          }
-                        >
-                          采用推荐 ({selectedPlugin.suggestedShortcut})
-                        </button>
-                      )}
-                    {selectedPlugin.boundShortcut && (
-                      <button
-                        type="button"
-                        className="text-danger-btn"
-                        disabled={savingShortcut}
-                        onClick={() =>
-                          handleBindPluginShortcut(
-                            selectedPlugin.id,
-                            `${selectedPlugin.name}（主界面）`,
-                            null,
-                            null,
-                            selectedPlugin.windowMode?.mode ===
-                              "fullscreen-overlay"
-                              ? "window"
-                              : "main"
-                          )
-                        }
-                      >
-                        清除
-                      </button>
-                    )}
+                      <Keyboard size={14} />
+                      <span>页面全局快捷键</span>
+                    </div>
+                    <span
+                      className="store-pill"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      <AppWindow size={11} />
+                      {hasWindowPage
+                        ? `共 ${declaredPages.length} 个声明页面（含独立窗口）`
+                        : declaredPages.length > 1
+                        ? `共 ${declaredPages.length} 个主界面页面`
+                        : "仅主界面"}
+                    </span>
                   </div>
-                </div>
 
-                {/* 独立窗口页面快捷键（仅对具备独立窗口的功能展示，纯主界面插件不重复显示） */}
-                {(() => {
-                  const standaloneFeatures =
-                    selectedPlugin.windowMode?.mode === "fullscreen-overlay"
-                      ? []
-                      : selectedPlugin.features.filter((f) => Boolean(f.windowMode));
-                  if (standaloneFeatures.length === 0) return null;
-                  return (
-                  <div
-                    style={{
-                      marginTop: 12,
-                      paddingTop: 10,
-                      borderTop: "1px solid var(--stroke-divider)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                    }}
-                  >
+                  {bindablePages.length === 0 ? (
+                    <div className="store-muted-hint">
+                      该插件未声明可绑定快捷键的页面。
+                    </div>
+                  ) : (
                     <div
                       style={{
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        color: "var(--text-secondary)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
                       }}
                     >
-                      独立窗口热键（直接弹出对应独立窗口页面）
-                    </div>
-                    {standaloneFeatures.map((feat) => {
-                      const isRec =
-                        recordingShortcutTarget?.pluginId === selectedPlugin.id &&
-                        recordingShortcutTarget?.featureCode === feat.code;
-                      const featLabel = `${selectedPlugin.name} · ${feat.explain}`;
-                      return (
-                        <div
-                          key={feat.code}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            flexWrap: "wrap",
-                            padding: "8px 10px",
-                            borderRadius: 9,
-                            background: "var(--layer-sub)",
-                            border: "1px solid var(--stroke-soft)",
-                          }}
-                        >
+                      {bindablePages.map((page) => {
+                        const isRec =
+                          recordingShortcutTarget?.pluginId === selectedPlugin.id &&
+                          recordingShortcutTarget?.featureCode === page.id;
+                        const pageLabel = `${selectedPlugin.name} · ${page.title}`;
+                        const modeBadge =
+                          page.kind === "window"
+                            ? page.windowMode
+                              ? formatWindowModeLabel(page.windowMode)
+                              : "独立窗口"
+                            : page.route
+                            ? `主界面 · ${page.route}`
+                            : "主界面";
+                        return (
                           <div
+                            key={page.id}
                             style={{
                               display: "flex",
-                              flexDirection: "column",
-                              gap: 3,
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              flexWrap: "wrap",
+                              padding: "8px 10px",
+                              borderRadius: 9,
+                              background: "var(--layer-sub)",
+                              border: "1px solid var(--stroke-soft)",
                             }}
                           >
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 3,
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  flexWrap: "wrap",
+                                  fontSize: 12.5,
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                <span style={{ fontWeight: 500 }}>{page.title}</span>
+                                <code
+                                  style={{
+                                    fontSize: 11,
+                                    color: "var(--text-tertiary)",
+                                  }}
+                                >
+                                  {page.id}
+                                </code>
+                                <span className="store-pill">{modeBadge}</span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: "var(--text-tertiary)",
+                                }}
+                              >
+                                热键：
+                                {page.boundShortcut ? (
+                                  <span
+                                    className="kbd-chip"
+                                    style={{ marginLeft: 4, fontWeight: 600 }}
+                                  >
+                                    {page.boundShortcut}
+                                  </span>
+                                ) : (
+                                  <span style={{ marginLeft: 4 }}>未绑定</span>
+                                )}
+                              </div>
+                            </div>
+
                             <div
                               style={{
                                 display: "flex",
                                 alignItems: "center",
                                 gap: 6,
                                 flexWrap: "wrap",
-                                fontSize: 12.5,
-                                color: "var(--text-primary)",
                               }}
                             >
-                              <span style={{ fontWeight: 500 }}>{feat.explain}</span>
-                              <code
-                                style={{
-                                  fontSize: 11,
-                                  color: "var(--text-tertiary)",
-                                }}
-                              >
-                                {feat.code}
-                              </code>
-                              {feat.windowMode && (
-                                <span className="store-pill">
-                                  {formatWindowModeLabel(feat.windowMode)}
-                                </span>
-                              )}
-                            </div>
-                            <div style={{ fontSize: 11.5, color: "var(--text-tertiary)" }}>
-                              热键：
-                              {feat.boundShortcut ? (
-                                <span
-                                  className="kbd-chip"
-                                  style={{ marginLeft: 4, fontWeight: 600 }}
-                                >
-                                  {feat.boundShortcut}
-                                </span>
-                              ) : (
-                                <span style={{ marginLeft: 4 }}>未绑定</span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 6,
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <button
-                              type="button"
-                              className={
-                                isRec ? "fluent-btn primary" : "fluent-btn"
-                              }
-                              disabled={savingShortcut || !selectedPlugin.enabled}
-                              onClick={() =>
-                                setRecordingShortcutTarget((prev) =>
-                                  prev?.pluginId === selectedPlugin.id &&
-                                  prev.featureCode === feat.code
-                                    ? null
-                                    : {
-                                        pluginId: selectedPlugin.id,
-                                        featureCode: feat.code,
-                                        openMode: feat.windowMode
-                                          ? "window"
-                                          : "main",
-                                        label: featLabel,
-                                      }
-                                )
-                              }
-                            >
-                              {isRec
-                                ? "请按下组合键（Esc 取消）..."
-                                : feat.boundShortcut
-                                ? "重新录制"
-                                : "录制快捷键"}
-                            </button>
-                            {feat.suggestedShortcut &&
-                              feat.suggestedShortcut !== feat.boundShortcut && (
-                                <button
-                                  type="button"
-                                  className="fluent-btn"
-                                  disabled={
-                                    savingShortcut || !selectedPlugin.enabled
-                                  }
-                                  onClick={() =>
-                                    handleBindPluginShortcut(
-                                      selectedPlugin.id,
-                                      featLabel,
-                                      feat.suggestedShortcut ?? null,
-                                      feat.code,
-                                      feat.windowMode ? "window" : "main"
-                                    )
-                                  }
-                                >
-                                  采用推荐 ({feat.suggestedShortcut})
-                                </button>
-                              )}
-                            {feat.boundShortcut && (
                               <button
                                 type="button"
-                                className="text-danger-btn"
-                                disabled={savingShortcut}
+                                className={
+                                  isRec ? "fluent-btn primary" : "fluent-btn"
+                                }
+                                disabled={savingShortcut || !selectedPlugin.enabled}
                                 onClick={() =>
-                                  handleBindPluginShortcut(
-                                    selectedPlugin.id,
-                                    featLabel,
-                                    null,
-                                    feat.code,
-                                    feat.windowMode ? "window" : "main"
+                                  setRecordingShortcutTarget((prev) =>
+                                    prev?.pluginId === selectedPlugin.id &&
+                                    prev.featureCode === page.id
+                                      ? null
+                                      : {
+                                          pluginId: selectedPlugin.id,
+                                          featureCode: page.id,
+                                          openMode: page.kind,
+                                          label: pageLabel,
+                                        }
                                   )
                                 }
                               >
-                                清除
+                                {isRec
+                                  ? "请按下组合键（Esc 取消）..."
+                                  : page.boundShortcut
+                                  ? "重新录制"
+                                  : "录制快捷键"}
                               </button>
-                            )}
+                              {page.suggestedShortcut &&
+                                page.suggestedShortcut !== page.boundShortcut && (
+                                  <button
+                                    type="button"
+                                    className="fluent-btn"
+                                    disabled={
+                                      savingShortcut || !selectedPlugin.enabled
+                                    }
+                                    onClick={() =>
+                                      handleBindPluginShortcut(
+                                        selectedPlugin.id,
+                                        pageLabel,
+                                        page.suggestedShortcut ?? null,
+                                        page.id,
+                                        page.kind
+                                      )
+                                    }
+                                  >
+                                    采用推荐 ({page.suggestedShortcut})
+                                  </button>
+                                )}
+                              {page.boundShortcut && (
+                                <button
+                                  type="button"
+                                  className="text-danger-btn"
+                                  disabled={savingShortcut}
+                                  onClick={() =>
+                                    handleBindPluginShortcut(
+                                      selectedPlugin.id,
+                                      pageLabel,
+                                      null,
+                                      page.id,
+                                      page.kind
+                                    )
+                                  }
+                                >
+                                  清除
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  );
-                })()}
-              </div>
-            )}
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {pluginSettings && pluginSettings.schema.length > 0 && (
               <form

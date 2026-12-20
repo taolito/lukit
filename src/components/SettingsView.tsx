@@ -2042,16 +2042,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {boundPluginShortcuts.map((item) => {
                     const plugin = pluginById.get(item.pluginId);
                     const pluginName = plugin?.name ?? item.pluginId;
+                    const matchedPage = plugin?.pages?.find(
+                      (p) =>
+                        (item.featureCode && p.id === item.featureCode) ||
+                        (!item.featureCode && p.default)
+                    );
                     const feat = item.featureCode
                       ? plugin?.features?.find((f) => f.code === item.featureCode)
                       : null;
-                    const displayLabel = item.featureCode
-                      ? `${pluginName} · ${feat?.explain || item.featureCode}`
-                      : pluginName;
+                    const pageTitle =
+                      matchedPage?.title ||
+                      feat?.explain ||
+                      item.featureCode ||
+                      "主界面";
+                    const displayLabel =
+                      plugin && (plugin.pages?.length ?? 0) <= 1 && matchedPage?.default
+                        ? pluginName
+                        : `${pluginName} · ${pageTitle}`;
+                    const effectivePageId = matchedPage?.id ?? item.featureCode;
+                    const effectiveOpenMode: "main" | "window" =
+                      matchedPage?.kind ??
+                      (item.openMode === "window" ? "window" : "main");
                     const isRec =
                       recordingPluginTarget?.pluginId === item.pluginId &&
-                      recordingPluginTarget?.featureCode === item.featureCode &&
-                      recordingPluginTarget?.openMode === item.openMode;
+                      recordingPluginTarget?.featureCode === effectivePageId &&
+                      recordingPluginTarget?.openMode === effectiveOpenMode;
                     const keys = item.hotkey.split("+").filter(Boolean);
 
                     return (
@@ -2060,19 +2075,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           <span className="win-plugin-shortcut-name">
                             {displayLabel}
                           </span>
-                          {(() => {
-                            const isWin =
-                              item.openMode === "window" ||
-                              (!item.openMode &&
-                                (item.featureCode
-                                  ? Boolean(feat?.windowMode)
-                                  : plugin?.windowMode?.mode === "fullscreen-overlay"));
-                            return (
-                              <span className="win-kbd-pill">
-                                {formatOpenModeBadge(isWin ? "window" : "main")}
-                              </span>
-                            );
-                          })()}
+                          <span className="win-kbd-pill">
+                            {formatOpenModeBadge(effectiveOpenMode)}
+                          </span>
                           {!plugin && (
                             <span className="win-kbd-pill">未安装</span>
                           )}
@@ -2110,13 +2115,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                   setRecordingPluginTarget((prev) =>
                                     prev &&
                                     prev.pluginId === item.pluginId &&
-                                    prev.featureCode === item.featureCode &&
-                                    prev.openMode === item.openMode
+                                    prev.featureCode === effectivePageId &&
+                                    prev.openMode === effectiveOpenMode
                                       ? null
                                       : {
                                           pluginId: item.pluginId,
-                                          featureCode: item.featureCode,
-                                          openMode: item.openMode,
+                                          featureCode: effectivePageId,
+                                          openMode: effectiveOpenMode,
                                           label: displayLabel,
                                         }
                                   );
@@ -2160,36 +2165,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     当前暂无已安装的插件，请先在「插件商店」安装或启用插件后再绑定快捷键
                   </div>
                 ) : (() => {
-                  const standaloneFeatures =
-                    selectedAddPlugin?.windowMode?.mode === "fullscreen-overlay"
-                      ? []
-                      : (selectedAddPlugin?.features ?? []).filter((f) =>
-                          Boolean(f.windowMode)
-                        );
-                  const activeFeature = standaloneFeatures.some(
-                    (f) => f.code === newShortcutFeature
-                  )
-                    ? newShortcutFeature
-                    : "";
+                  const bindablePages = (selectedAddPlugin?.pages ?? []).filter(
+                    (p) => p.allowShortcut
+                  );
+                  const fallbackDefaultPage =
+                    bindablePages.find((p) => p.default) ?? bindablePages[0] ?? null;
+                  const activePage =
+                    bindablePages.find((p) => p.id === newShortcutFeature) ??
+                    fallbackDefaultPage;
                   const pluginOptions = installedPlugins.map((p) => ({
                     value: p.id,
                     label: p.name,
                     badge: p.enabled ? undefined : "已禁用",
                     subtitle: p.id,
                   }));
-                  const pageOptions = [
-                    {
-                      value: "",
-                      label: "主界面",
-                      badge: "主页面",
-                    },
-                    ...standaloneFeatures.map((f) => ({
-                      value: f.code,
-                      label: f.explain || f.code,
-                      badge: "独立窗口",
-                      subtitle: f.code,
-                    })),
-                  ];
+                  const pageOptions = bindablePages.map((p) => ({
+                    value: p.id,
+                    label: p.title || p.id,
+                    badge: p.kind === "window" ? "独立窗口" : "主界面",
+                    subtitle: p.route ? `${p.id} · ${p.route}` : p.id,
+                  }));
 
                   return (
                     <div className="win-plugin-shortcut-add">
@@ -2207,11 +2202,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         />
                       </div>
 
-                      {standaloneFeatures.length > 0 ? (
+                      {bindablePages.length > 1 ? (
                         <div style={{ flex: "1 1 170px", minWidth: 155, maxWidth: 220 }}>
                           <SearchableComboBox
                             options={pageOptions}
-                            value={activeFeature}
+                            value={activePage?.id ?? ""}
                             onChange={(val) => setNewShortcutFeature(val)}
                             placeholder="选择目标页面..."
                             searchPlaceholder="筛选页面..."
@@ -2219,12 +2214,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           />
                         </div>
                       ) : (
-                        selectedAddPlugin && (
+                        activePage && (
                           <span className="win-kbd-pill">
-                            {selectedAddPlugin.windowMode?.mode ===
-                            "fullscreen-overlay"
-                              ? "全屏覆盖层"
-                              : "主界面"}
+                            {activePage.kind === "window" ? "独立窗口" : "主界面"}
                           </span>
                         )
                       )}
@@ -2232,28 +2224,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         type="button"
                         className="win-btn-primary"
-                        disabled={!selectedAddPlugin || !selectedAddPlugin.enabled}
+                        disabled={
+                          !selectedAddPlugin ||
+                          !selectedAddPlugin.enabled ||
+                          !activePage
+                        }
                         onClick={() => {
-                          if (!selectedAddPlugin) return;
-                          const fc = activeFeature || null;
-                          const feat = fc
-                            ? standaloneFeatures.find((f) => f.code === fc)
-                            : null;
-                          const openMode: "main" | "window" = fc
-                            ? "window"
-                            : selectedAddPlugin.windowMode?.mode ===
-                              "fullscreen-overlay"
-                            ? "window"
-                            : "main";
-                          const label = fc
-                            ? `${selectedAddPlugin.name} · ${feat?.explain || fc}（独立窗口）`
-                            : `${selectedAddPlugin.name}（${openMode === "window" ? "独立窗口" : "主界面"}）`;
+                          if (!selectedAddPlugin || !activePage) return;
+                          const label =
+                            bindablePages.length > 1
+                              ? `${selectedAddPlugin.name} · ${activePage.title}`
+                              : `${selectedAddPlugin.name}（${activePage.kind === "window" ? "独立窗口" : "主界面"}）`;
                           setRecordingHotkey(false);
                           setPluginHotkeyFeedback("请按下要绑定的组合键（按 Esc 取消）");
                           setRecordingPluginTarget({
                             pluginId: selectedAddPlugin.id,
-                            featureCode: fc,
-                            openMode,
+                            featureCode: activePage.id,
+                            openMode: activePage.kind,
                             label,
                           });
                         }}

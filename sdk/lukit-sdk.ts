@@ -157,7 +157,43 @@ export type PluginWindowAnchor =
   | "bottom-left"
   | "bottom-right";
 
+export interface PluginPageShortcutSpec {
+  /** 是否允许用户在宿主中为该页面绑定全局快捷键（默认 true） */
+  allow?: boolean;
+  /** 推荐快捷键（例如 "Alt+Shift+V"） */
+  suggested?: string;
+}
+
+export interface PluginPageDeclaration {
+  /** 页面唯一标识（用于快捷键绑定 <pluginId>:<pageId> 与 window.open({ pageId })） */
+  id: string;
+  /** 页面展示名称 */
+  title: string;
+  /** 页面承载类型："main"（宿主主界面内嵌）| "window"（独立窗口） */
+  kind: "main" | "window";
+  /** 是否为默认入口页 */
+  default?: boolean;
+  /** 可选独立 HTML 入口（覆盖 manifest.entry） */
+  entry?: string;
+  /** 主界面子页面/Tab 路由标识（如 "/favorites"） */
+  route?: string;
+  /** 跳转该页面时透传给插件的参数对象 */
+  params?: Record<string, unknown>;
+  /** 独立窗口规格（kind === "window" 时必填，且需声明 window.create 权限） */
+  windowMode?: OpenPluginWindowOptions;
+  /** 快捷键绑定策略 */
+  shortcut?: PluginPageShortcutSpec;
+}
+
+export interface PluginRouteEvent {
+  route: string;
+  params: Record<string, unknown>;
+  pageId?: string;
+}
+
 export interface OpenPluginWindowOptions {
+  /** 必须在 manifest.json pages 中声明的独立窗口页面 ID */
+  pageId?: string;
   /** 独立窗口模式：fullscreen-overlay / floating / custom（默认） */
   mode?: PluginWindowMode;
   /** 独立窗口入口 HTML（默认使用 manifest.entry 或 index.html） */
@@ -461,6 +497,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
   const pending = new Map<number, PendingCall>();
   const inputListeners = new Set<(value: string) => void>();
   const themeListeners = new Set<(theme: ThemeInfo) => void>();
+  const routeListeners = new Set<(event: PluginRouteEvent) => void>();
 
   const onMessage = (event: MessageEvent) => {
     const msg = event.data;
@@ -492,6 +529,20 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         accent: typeof msg.accent === "string" ? msg.accent : "#68c6f8",
       };
       themeListeners.forEach((fn) => fn(theme));
+      return;
+    }
+
+    if (msg.type === "lukit:route") {
+      const params =
+        msg.params && typeof msg.params === "object"
+          ? (msg.params as Record<string, unknown>)
+          : {};
+      const routeEvent: PluginRouteEvent = {
+        route: typeof msg.route === "string" ? msg.route : "",
+        params,
+        pageId: typeof params.pageId === "string" ? params.pageId : undefined,
+      };
+      routeListeners.forEach((fn) => fn(routeEvent));
     }
   };
 
@@ -624,6 +675,12 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       return () => themeListeners.delete(listener);
     },
 
+    /** 订阅宿主通过快捷键或深链下发的页面路由切换事件（lukit:route） */
+    onRouteChange(listener: (event: PluginRouteEvent) => void): () => void {
+      routeListeners.add(listener);
+      return () => routeListeners.delete(listener);
+    },
+
     /** 释放监听器（单页插件卸载时调用） */
     dispose() {
       if (typeof window !== "undefined") {
@@ -639,6 +696,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       pending.clear();
       inputListeners.clear();
       themeListeners.clear();
+      routeListeners.clear();
     },
 
     clipboard: {

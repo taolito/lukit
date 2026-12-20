@@ -313,89 +313,98 @@ pub fn run() {
                                         )
                                     {
                                         {
-                                            let matched_feature = feature_code_opt.and_then(|fc| {
-                                                manifest.features.iter().find(|f| f.code == fc)
-                                            });
-                                            let effective_spec = matched_feature
-                                                .and_then(|f| f.window_mode.as_ref())
-                                                .or(manifest.window_mode.as_ref());
-
-                                            let is_fullscreen_overlay = manifest
-                                                .window_mode
-                                                .as_ref()
-                                                .map(|w| w.mode.eq_ignore_ascii_case("fullscreen-overlay"))
-                                                .unwrap_or(false);
-                                            let should_open_window = match open_mode_opt {
-                                                Some("main") => false,
-                                                Some("window") => true,
-                                                _ => {
-                                                    if feature_code_opt.is_none() {
-                                                        // 插件级「默认入口热键」默认进入主界面（仅全屏覆盖层类插件仍走独立窗口）
-                                                        is_fullscreen_overlay
-                                                    } else {
-                                                        // 功能级快捷键：声明了 windowMode 或拥有 window.create 权限的功能直接弹出独立窗口
-                                                        effective_spec.is_some()
-                                                            || manifest.permissions.iter().any(|p| p == "window.create")
-                                                    }
-                                                }
+                                            let declared_pages =
+                                                crate::plugin::manifest::resolve_declared_pages(
+                                                    &manifest,
+                                                );
+                                            let matched_page = match feature_code_opt {
+                                                Some(pid_or_page) => declared_pages
+                                                    .iter()
+                                                    .find(|p| p.id == pid_or_page)
+                                                    .cloned(),
+                                                None => declared_pages
+                                                    .iter()
+                                                    .find(|p| p.default)
+                                                    .or_else(|| declared_pages.first())
+                                                    .cloned(),
                                             };
 
-                                            if should_open_window {
-                                                let base_spec = effective_spec
-                                                    .cloned()
-                                                    .unwrap_or_else(
-                                                        crate::plugin::manifest::PluginWindowSpec::default_custom,
-                                                    );
-                                                let spec_owned = state
-                                                    .config
-                                                    .lock()
-                                                    .ok()
-                                                    .and_then(|cfg| {
-                                                        let fc_key = crate::config::plugin_window_override_key(
-                                                            plugin_id,
-                                                            feature_code_opt,
-                                                        );
-                                                        cfg.plugin_window_overrides
-                                                            .get(&fc_key)
-                                                            .or_else(|| cfg.plugin_window_overrides.get(plugin_id))
-                                                            .map(|ov| window::merge_plugin_window_spec(&base_spec, ov))
-                                                    })
-                                                    .unwrap_or(base_spec);
-                                                if commands::manifest_allows_standalone_window(
-                                                    &manifest,
-                                                    &spec_owned.mode,
-                                                ) {
-                                                    let app_clone = app.clone();
-                                                    let manifest_owned = manifest.clone();
-                                                    let fc_owned =
-                                                        feature_code_opt.map(str::to_string);
-                                                    tauri::async_runtime::spawn(async move {
-                                                        let _ = window::toggle_plugin_window_for_manifest(
-                                                            &app_clone,
-                                                            &manifest_owned,
-                                                            fc_owned.as_deref(),
-                                                            &spec_owned,
-                                                        );
-                                                    });
-                                                    return;
+                                            let Some(page) = matched_page else {
+                                                return;
+                                            };
+                                            let _ = open_mode_opt;
+
+                                            if page.kind == "window" {
+                                                if let Some(base_spec) = page.window_mode.clone() {
+                                                    let spec_owned = state
+                                                        .config
+                                                        .lock()
+                                                        .ok()
+                                                        .and_then(|cfg| {
+                                                            let fc_key =
+                                                                crate::config::plugin_window_override_key(
+                                                                    plugin_id,
+                                                                    Some(&page.id),
+                                                                );
+                                                            cfg.plugin_window_overrides
+                                                                .get(&fc_key)
+                                                                .or_else(|| {
+                                                                    cfg.plugin_window_overrides
+                                                                        .get(plugin_id)
+                                                                })
+                                                                .map(|ov| {
+                                                                    window::merge_plugin_window_spec(
+                                                                        &base_spec,
+                                                                        ov,
+                                                                    )
+                                                                })
+                                                        })
+                                                        .unwrap_or(base_spec);
+                                                    if commands::manifest_allows_standalone_window(
+                                                        &manifest,
+                                                        &spec_owned.mode,
+                                                    ) {
+                                                        let app_clone = app.clone();
+                                                        let manifest_owned = manifest.clone();
+                                                        let page_id_owned = page.id.clone();
+                                                        tauri::async_runtime::spawn(async move {
+                                                            let _ = window::toggle_plugin_window_for_manifest(
+                                                                &app_clone,
+                                                                &manifest_owned,
+                                                                Some(&page_id_owned),
+                                                                &spec_owned,
+                                                            );
+                                                        });
+                                                    }
                                                 }
+                                                return;
                                             }
-                                            let effective_feature = feature_code_opt
-                                                .or_else(|| {
-                                                    manifest
-                                                        .features
-                                                        .first()
-                                                        .map(|f| f.code.as_str())
-                                                })
-                                                .unwrap_or("default")
-                                                .to_string();
+
+                                            let effective_feature = manifest
+                                                .features
+                                                .first()
+                                                .map(|f| f.code.clone())
+                                                .unwrap_or_else(|| "default".to_string());
+                                            let route_owned = page.route.clone();
+                                            let mut params_map = match page.params.clone() {
+                                                Some(serde_json::Value::Object(map)) => map,
+                                                _ => serde_json::Map::new(),
+                                            };
+                                            params_map.insert(
+                                                "pageId".to_string(),
+                                                serde_json::Value::String(page.id.clone()),
+                                            );
+                                            let params_val =
+                                                Some(serde_json::Value::Object(params_map));
                                             let pid_owned = plugin_id.to_string();
                                             let app_for_main = app.clone();
                                             let _ = app.run_on_main_thread(move || {
-                                                let _ = window::emit_open_plugin(
+                                                let _ = window::emit_open_plugin_with_route(
                                                     &app_for_main,
                                                     &pid_owned,
                                                     &effective_feature,
+                                                    route_owned.as_deref(),
+                                                    params_val,
                                                 );
                                             });
                                         }
