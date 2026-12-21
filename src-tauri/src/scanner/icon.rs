@@ -9,8 +9,8 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 
 const MAX_ICON_MEM_ENTRIES: usize = 64;
-const MAX_ICON_PIXEL_DIM: u32 = 256;
-const ICON_CACHE_VERSION: &str = "v4_pe_png:";
+const MAX_ICON_PIXEL_DIM: u32 = 72;
+const ICON_CACHE_VERSION: &str = "v5_72aa:";
 
 static ICON_MEM_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
 static ICON_INIT_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
@@ -82,37 +82,78 @@ pub(crate) fn downscale_png_if_needed(bytes: Vec<u8>, max_dim: u32) -> Vec<u8> {
     let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_dim);
     let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
 
+    // 预计算 sRGB -> Linear 查找表，在线性光空间执行精确面积加权抗锯齿下采样（256 -> 72 零锯齿）
+    let mut srgb_to_lin = [0.0f64; 256];
+    for i in 0..256 {
+        let c = i as f64 / 255.0;
+        srgb_to_lin[i] = if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    let lin_to_srgb = |v: f64| -> u8 {
+        let clamped = v.clamp(0.0, 1.0);
+        let s = if clamped <= 0.0031308 {
+            clamped * 12.92
+        } else {
+            1.055 * clamped.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+
+    let rx = src_w as f64 / dst_w as f64;
+    let ry = src_h as f64 / dst_h as f64;
+
     for dy in 0..dst_h {
-        let y0 = (dy as f64 * src_h as f64 / dst_h as f64).floor() as u32;
-        let y1 = (((dy + 1) as f64 * src_h as f64 / dst_h as f64).ceil() as u32).clamp(y0 + 1, src_h);
+        let fy0 = dy as f64 * ry;
+        let fy1 = (dy + 1) as f64 * ry;
+        let iy0 = (fy0.floor() as u32).min(src_h - 1);
+        let iy1 = (fy1.ceil() as u32).clamp(iy0 + 1, src_h);
+
         for dx in 0..dst_w {
-            let x0 = (dx as f64 * src_w as f64 / dst_w as f64).floor() as u32;
-            let x1 = (((dx + 1) as f64 * src_w as f64 / dst_w as f64).ceil() as u32).clamp(x0 + 1, src_w);
-            let mut r_sum = 0u64;
-            let mut g_sum = 0u64;
-            let mut b_sum = 0u64;
-            let mut a_sum = 0u64;
-            let mut count = 0u64;
-            for sy in y0..y1 {
+            let fx0 = dx as f64 * rx;
+            let fx1 = (dx + 1) as f64 * rx;
+            let ix0 = (fx0.floor() as u32).min(src_w - 1);
+            let ix1 = (fx1.ceil() as u32).clamp(ix0 + 1, src_w);
+
+            let mut r_sum = 0.0f64;
+            let mut g_sum = 0.0f64;
+            let mut b_sum = 0.0f64;
+            let mut a_sum = 0.0f64;
+            let mut w_sum = 0.0f64;
+
+            for sy in iy0..iy1 {
+                let wy = (fy1.min((sy + 1) as f64) - fy0.max(sy as f64)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
                 let row = (sy * src_w) as usize;
-                for sx in x0..x1 {
+                for sx in ix0..ix1 {
+                    let wx = (fx1.min((sx + 1) as f64) - fx0.max(sx as f64)).max(0.0);
+                    let w = wx * wy;
+                    if w <= 0.0 {
+                        continue;
+                    }
                     let idx = (row + sx as usize) * 4;
                     if idx + 3 < rgba.len() {
-                        let a = rgba[idx + 3] as u64;
-                        r_sum += (rgba[idx] as u64) * a;
-                        g_sum += (rgba[idx + 1] as u64) * a;
-                        b_sum += (rgba[idx + 2] as u64) * a;
-                        a_sum += a;
-                        count += 1;
+                        let a = rgba[idx + 3] as f64 / 255.0;
+                        let wa = w * a;
+                        r_sum += srgb_to_lin[rgba[idx] as usize] * wa;
+                        g_sum += srgb_to_lin[rgba[idx + 1] as usize] * wa;
+                        b_sum += srgb_to_lin[rgba[idx + 2] as usize] * wa;
+                        a_sum += wa;
+                        w_sum += w;
                     }
                 }
             }
+
             let out_idx = ((dy * dst_w + dx) * 4) as usize;
-            if count > 0 && a_sum > 0 {
-                dst[out_idx] = (r_sum / a_sum).min(255) as u8;
-                dst[out_idx + 1] = (g_sum / a_sum).min(255) as u8;
-                dst[out_idx + 2] = (b_sum / a_sum).min(255) as u8;
-                dst[out_idx + 3] = (a_sum / count).min(255) as u8;
+            if w_sum > 0.0 && a_sum > 1e-6 {
+                dst[out_idx] = lin_to_srgb(r_sum / a_sum);
+                dst[out_idx + 1] = lin_to_srgb(g_sum / a_sum);
+                dst[out_idx + 2] = lin_to_srgb(b_sum / a_sum);
+                dst[out_idx + 3] = ((a_sum / w_sum) * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
