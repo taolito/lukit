@@ -337,10 +337,39 @@ fn build_standalone_init_script(
       }});
     }} catch (_) {{}}
   }}
+  function publishFeature() {{
+    if (!ctx.featureCode) return;
+    try {{
+      window.postMessage({{
+        type: "lukit:feature",
+        pluginId: ctx.pluginId,
+        featureCode: ctx.featureCode,
+        standalone: true
+      }}, "*");
+    }} catch (_) {{}}
+  }}
+  window.__lukitApplyFeature = function(nextFeatureCode) {{
+    if (typeof nextFeatureCode === "string" && nextFeatureCode.trim()) {{
+      ctx.featureCode = nextFeatureCode.trim();
+      publishFeature();
+    }}
+  }};
   publishTheme();
-  window.addEventListener("DOMContentLoaded", publishTheme, {{ once: true }});
+  window.addEventListener("DOMContentLoaded", function() {{
+    publishTheme();
+    publishFeature();
+  }}, {{ once: true }});
   window.__LUKIT_STANDALONE__ = ctx;
   window.__lukitNativeInvoke = function(action, payload) {{
+    if (action === "context.get") {{
+      return Promise.resolve({{
+        standalone: true,
+        pluginId: ctx.pluginId,
+        featureCode: ctx.featureCode || null,
+        label: ctx.label,
+        mode: ctx.mode
+      }});
+    }}
     if (!window.__TAURI_INTERNALS__ || typeof window.__TAURI_INTERNALS__.invoke !== "function") {{
       return Promise.reject(new Error("Lukit standalone IPC bridge unavailable"));
     }}
@@ -417,6 +446,13 @@ pub fn open_plugin_window(
         }
         mark_plugin_window_shown(&label, PLUGIN_WARM_BLUR_GRACE_MS);
         force_activate_window(&existing);
+        if let Some(fc) = opts.feature_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(fc_json) = serde_json::to_string(fc) {
+                let _ = existing.eval(&format!(
+                    "window.__lukitApplyFeature && window.__lukitApplyFeature({fc_json});"
+                ));
+            }
+        }
         let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
         emit_plugin_window_lifecycle(&existing, &label, "shown", "open");
         return Ok(snapshot_window_info(&existing, mode));

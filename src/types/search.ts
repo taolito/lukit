@@ -51,6 +51,7 @@ export interface PluginSession {
   entryUrl: string;
   iconUrl?: string | null;
   permissions: string[];
+  enterSeq?: number;
   route?: string | null;
   routeParams?: unknown;
   routeSeq?: number;

@@ -210,6 +210,18 @@ export interface StandaloneWindowContext {
   mode?: PluginWindowMode;
 }
 
+export interface PluginHostContext {
+  standalone: boolean;
+  pluginId: string;
+  featureCode: string | null;
+  name?: string;
+  version?: string;
+  route?: string | null;
+  params?: unknown;
+  label?: string;
+  mode?: PluginWindowMode | "embedded";
+}
+
 export interface SidecarInvokeOptions {
   method: string;
   params?: Record<string, unknown>;
@@ -243,6 +255,7 @@ export interface LukitPluginPermissionMap {
     result: { ok: boolean };
   };
   "theme.get": { args: Record<string, never>; result: ThemeInfo };
+  "context.get": { args: Record<string, never>; result: PluginHostContext };
 
   // === P1 启动器高频与后台能力 ===
   "window.open": { args: OpenPluginWindowOptions; result: PluginWindowInfo };
