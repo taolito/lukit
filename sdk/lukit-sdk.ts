@@ -191,6 +191,15 @@ export interface PluginRouteEvent {
   pageId?: string;
 }
 
+export interface SetHostInputOptions {
+  /** 设置或清空后是否聚焦宿主顶部输入框 */
+  focus?: boolean;
+  /** 设置后是否全选宿主输入框中的文本 */
+  select?: boolean;
+  /** 为 true 时抑制宿主将同一值通过 lukit:input 再次回推给当前插件 */
+  silent?: boolean;
+}
+
 export interface OpenPluginWindowOptions {
   /** 必须在 manifest.json pages 中声明的独立窗口页面 ID */
   pageId?: string;
@@ -679,6 +688,77 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     onRouteChange(listener: (event: PluginRouteEvent) => void): () => void {
       routeListeners.add(listener);
       return () => routeListeners.delete(listener);
+    },
+
+    /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
+    input: {
+      /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
+      set(value: string, options?: SetHostInputOptions): void {
+        if (typeof window === "undefined" || getStandaloneBridge()) return;
+        window.parent.postMessage(
+          {
+            type: "lukit:set-input",
+            value: String(value ?? ""),
+            focus: Boolean(options?.focus),
+            select: Boolean(options?.select),
+            silent: Boolean(options?.silent),
+          },
+          "*"
+        );
+      },
+      /** 清空宿主顶部输入框内容 */
+      clear(options?: Omit<SetHostInputOptions, "select">): void {
+        if (typeof window === "undefined" || getStandaloneBridge()) return;
+        window.parent.postMessage(
+          {
+            type: "lukit:set-input",
+            value: "",
+            focus: Boolean(options?.focus),
+            silent: Boolean(options?.silent),
+          },
+          "*"
+        );
+      },
+      /** 聚焦宿主顶部输入框（可选全选） */
+      focus(options?: { select?: boolean }): void {
+        if (typeof window === "undefined" || getStandaloneBridge()) return;
+        window.parent.postMessage(
+          {
+            type: "lukit:input-control",
+            action: "focus",
+            select: Boolean(options?.select),
+          },
+          "*"
+        );
+      },
+      /** 使宿主顶部输入框失焦 */
+      blur(): void {
+        if (typeof window === "undefined" || getStandaloneBridge()) return;
+        window.parent.postMessage(
+          {
+            type: "lukit:input-control",
+            action: "blur",
+          },
+          "*"
+        );
+      },
+      /** 自定义当前插件停靠态下宿主输入框的占位提示（传 null 恢复默认） */
+      setPlaceholder(placeholder: string | null): void {
+        if (typeof window === "undefined" || getStandaloneBridge()) return;
+        window.parent.postMessage(
+          {
+            type: "lukit:input-control",
+            action: "set-placeholder",
+            placeholder,
+          },
+          "*"
+        );
+      },
+      /** 订阅宿主顶部输入框实时输入（onInput 的语义化别名） */
+      onChange(listener: (value: string) => void): () => void {
+        inputListeners.add(listener);
+        return () => inputListeners.delete(listener);
+      },
     },
 
     /** 释放监听器（单页插件卸载时调用） */

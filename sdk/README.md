@@ -63,6 +63,10 @@ lukit.onThemeChange((theme) => {
 lukit.onRouteChange(({ route, params, pageId }) => {
   console.log("宿主快捷键跳转至子页面：", pageId, route, params);
 });
+// 双向控制宿主顶部输入框（如导入文本后自动清空、动态设置占位提示）
+lukit.input.setPlaceholder("粘贴 JSON 或输入筛选词...");
+lukit.input.clear({ silent: true });
+
 const { text } = await lukit.clipboard.read();
 await lukit.ui.notify(`已读取：${text}`);
 ```

@@ -256,7 +256,13 @@ const offRoute = lukit.onRouteChange(({ pageId, route, params }) => {
   }
 });
 
-// 5. 主动退出（停靠态返回搜索框；独立窗口态关闭/隐藏当前窗口）
+// 5. 双向控制宿主顶部输入框（导入/消费内容后自动清空、设置文本、聚焦或动态修改占位符）
+lukit.input.clear({ silent: true }); // 等价于 postMessage({ type: "lukit:set-input", value: "", silent: true })
+lukit.input.set("预设内容", { focus: true, select: true });
+lukit.input.setPlaceholder("输入或粘贴内容，回车立即处理...");
+lukit.input.focus();
+
+// 6. 主动退出（停靠态返回搜索框；独立窗口态关闭/隐藏当前窗口）
 lukit.escape();
 ```
 
