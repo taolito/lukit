@@ -1,0 +1,709 @@
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use serde_json::Value;
+use tauri::AppHandle;
+
+use crate::error::{LukitError, LukitResult};
+use crate::window;
+
+/// 将 RGBA 像素数组直接编码为 PNG 字节（避免不必要 Base64 往返）
+pub fn rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> LukitResult<Vec<u8>> {
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| LukitError::Clipboard(format!("PNG 编码头失败：{e}")))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| LukitError::Clipboard(format!("PNG 编码数据失败：{e}")))?;
+    }
+    Ok(png_bytes)
+}
+
+/// 将 RGBA 像素数组编码为 PNG Base64 字符串
+pub fn rgba_to_png_base64(width: u32, height: u32, rgba: &[u8]) -> LukitResult<String> {
+    let png_bytes = rgba_to_png_bytes(width, height, rgba)?;
+    Ok(BASE64_STANDARD.encode(&png_bytes))
+}
+
+/// 剥离可选的 data:image/png;base64, 前缀并解码 PNG 为 RGBA 像素
+pub fn decode_image_base64_to_rgba(raw: &str) -> LukitResult<(u32, u32, Vec<u8>)> {
+    let b64 = raw
+        .trim()
+        .strip_prefix("data:image/png;base64,")
+        .or_else(|| raw.trim().split_once(";base64,").map(|(_, rest)| rest))
+        .unwrap_or_else(|| raw.trim());
+    let bytes = BASE64_STANDARD
+        .decode(b64)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("图片 Base64 解码失败：{e}")))?;
+    decode_png_bytes_to_rgba(&bytes)
+}
+
+pub fn decode_png_bytes_to_rgba(bytes: &[u8]) -> LukitResult<(u32, u32, Vec<u8>)> {
+    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| LukitError::InvalidPluginAction(format!("仅支持 PNG 格式图片：{e}")))?;
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| LukitError::InvalidPluginAction("无法计算 PNG 解码缓冲区大小".into()))?;
+    let mut buf = vec![0; buf_size];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("PNG 帧解码失败：{e}")))?;
+    let slice = &buf[..info.buffer_size()];
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => slice.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in slice.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in slice.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &g in slice {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        other => {
+            return Err(LukitError::InvalidPluginAction(format!(
+                "暂不支持的 PNG 色彩模式：{other:?}"
+            )));
+        }
+    };
+
+    Ok((info.width, info.height, rgba))
+}
+
+pub(super) fn strip_base64_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((_, rest)) = trimmed.split_once(";base64,") {
+        rest
+    } else {
+        trimmed
+    }
+}
+
+pub(super) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> LukitResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("lukit.tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// 同步切回主 UI 线程关闭插件窗并隐藏主启动器，杜绝 Tokio 工作线程直接调用 Win32 ShowWindow/hide 与消息循环竞态
+pub(super) fn hide_windows_on_main_thread_sync(app: &AppHandle, plugin_id: Option<&str>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let app_for_main = app.clone();
+    let pid_owned = plugin_id.map(str::to_string);
+    if app
+        .run_on_main_thread(move || {
+            if let Some(pid) = pid_owned.as_deref() {
+                let _ = window::close_plugin_windows(&app_for_main, pid, None);
+            }
+            let _ = window::hide_launcher(&app_for_main);
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(Duration::from_millis(300));
+    } else {
+        if let Some(pid) = plugin_id {
+            let _ = window::close_plugin_windows(app, pid, None);
+        }
+        let _ = window::hide_launcher(app);
+    }
+}
+
+/// 同步切回主 UI 线程归还系统前景焦点给上一个外部输入框（用于钉住窗口下的保窗粘贴）
+pub(super) fn restore_external_foreground_on_main_thread_sync(app: &AppHandle) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    if app
+        .run_on_main_thread(move || {
+            let ok = window::restore_external_foreground_window();
+            let _ = tx.send(ok);
+        })
+        .is_ok()
+    {
+        rx.recv_timeout(Duration::from_millis(300)).unwrap_or(false)
+    } else {
+        window::restore_external_foreground_window()
+    }
+}
+
+/// 跨平台模拟系统粘贴按键（Ctrl+V / Cmd+V）
+pub(super) fn simulate_paste() -> LukitResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+            VK_V,
+        };
+
+        let make_key = |vk: u16, flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        let inputs = [
+            make_key(VK_CONTROL, 0),
+            make_key(VK_V, 0),
+            make_key(VK_V, KEYEVENTF_KEYUP),
+            make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent != inputs.len() as u32 {
+            return Err(LukitError::InvalidPluginAction(
+                "模拟粘贴按键发送未完整执行".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("osascript")
+            .args([
+                "-e",
+                r#"tell application "System Events" to keystroke "v" using command down"#,
+            ])
+            .status()?;
+        if !status.success() {
+            return Err(LukitError::InvalidPluginAction(
+                "macOS 模拟粘贴失败，请检查辅助功能权限".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let status = Command::new("xdotool")
+            .args(["key", "--clearmodifiers", "ctrl+v"])
+            .status()
+            .map_err(|_| {
+                LukitError::InvalidPluginAction("Linux 自动粘贴需要安装 xdotool".into())
+            })?;
+        if !status.success() {
+            return Err(LukitError::InvalidPluginAction("xdotool 粘贴执行失败".into()));
+        }
+        return Ok(());
+    }
+
+    #[allow(unreachable_code)]
+    Err(LukitError::InvalidPluginAction(
+        "当前平台不支持模拟粘贴".into(),
+    ))
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CaptureRegion {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+pub(super) fn parse_capture_region(payload: &Value) -> Option<CaptureRegion> {
+    let reg = payload.get("region")?.as_object()?;
+    let x = reg.get("x")?.as_i64()? as i32;
+    let y = reg.get("y")?.as_i64()? as i32;
+    let width = reg.get("width")?.as_u64()? as u32;
+    let height = reg.get("height")?.as_u64()? as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(CaptureRegion {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// 跨平台屏幕截图（返回 width, height, PNG Base64）
+pub(super) fn capture_screen_png(
+    region: Option<CaptureRegion>,
+    _interactive: bool,
+) -> LukitResult<(u32, u32, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            DIB_RGB_COLORS, SRCCOPY,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+
+        let (x, y, width, height) = if let Some(r) = region {
+            (r.x, r.y, r.width.min(8192), r.height.min(8192))
+        } else {
+            let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1) as u32;
+            let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1) as u32;
+            (0, 0, sw, sh)
+        };
+
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err(LukitError::InvalidPluginAction("无法获取屏幕 DC".into()));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+            if mem_dc.is_null() || bmp.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err(LukitError::InvalidPluginAction("创建截图位图失败".into()));
+            }
+
+            let old_obj = SelectObject(mem_dc, bmp);
+            let blt_ok = BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                screen_dc,
+                x,
+                y,
+                SRCCOPY,
+            );
+
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = width as i32;
+            // 负高度表示自顶向下排列，直接匹配 PNG 扫描行顺序
+            bmi.bmiHeader.biHeight = -(height as i32);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+            let lines = if blt_ok != 0 {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    height,
+                    bgra.as_mut_ptr() as *mut _,
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+
+            SelectObject(mem_dc, old_obj);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+            if blt_ok == 0 || lines == 0 {
+                return Err(LukitError::InvalidPluginAction("读取屏幕像素数据失败".into()));
+            }
+
+            // BGRA -> RGBA
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            let b64 = rgba_to_png_base64(width, height, &bgra)?;
+            return Ok((width, height, b64));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("lukit_cap_{ts}.png"));
+        let mut cmd = Command::new("screencapture");
+        cmd.arg("-x");
+        if _interactive {
+            cmd.arg("-i");
+        } else if let Some(r) = region {
+            cmd.arg("-R")
+                .arg(format!("{},{},{},{}", r.x, r.y, r.width, r.height));
+        }
+        cmd.arg(&tmp);
+        let status = cmd.status()?;
+        if !status.success() || !tmp.exists() {
+            let _ = fs::remove_file(&tmp);
+            return Err(LukitError::InvalidPluginAction("截图已取消或失败".into()));
+        }
+        let bytes = fs::read(&tmp)?;
+        let _ = fs::remove_file(&tmp);
+        let b64 = BASE64_STANDARD.encode(&bytes);
+        let (w, h, _) = decode_image_base64_to_rgba(&b64)?;
+        return Ok((w, h, b64));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = region;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("lukit_cap_{ts}.png"));
+        let tried = Command::new("grim")
+            .arg(&tmp)
+            .status()
+            .or_else(|_| Command::new("gnome-screenshot").args(["-f"]).arg(&tmp).status())
+            .or_else(|_| Command::new("scrot").arg(&tmp).status());
+        let ok = tried.map(|s| s.success()).unwrap_or(false);
+        if !ok || !tmp.exists() {
+            let _ = fs::remove_file(&tmp);
+            return Err(LukitError::InvalidPluginAction(
+                "Linux 截图需要安装 grim、gnome-screenshot 或 scrot".into(),
+            ));
+        }
+        let bytes = fs::read(&tmp)?;
+        let _ = fs::remove_file(&tmp);
+        let b64 = BASE64_STANDARD.encode(&bytes);
+        let (w, h, _) = decode_image_base64_to_rgba(&b64)?;
+        return Ok((w, h, b64));
+    }
+
+    #[allow(unreachable_code)]
+    Err(LukitError::InvalidPluginAction("当前平台不支持截图".into()))
+}
+
+pub(crate) fn open_external_url(url: &str) -> LukitResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(url).spawn()?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err(LukitError::InvalidPluginAction("当前平台不支持打开外链".into()))
+}
+
+pub(super) fn reveal_in_explorer(path: &Path) -> LukitResult<()> {
+    if !path.exists() {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "路径不存在：{}",
+            path.display()
+        )));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let p_str = path.to_string_lossy().to_string();
+        Command::new("explorer")
+            .arg(format!("/select,{p_str}"))
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").args(["-R"]).arg(path).spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = path.parent().unwrap_or(path);
+        Command::new("xdg-open").arg(dir).spawn()?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err(LukitError::InvalidPluginAction(
+        "当前平台不支持在文件管理器中定位".into(),
+    ))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct FileDialogFilter {
+    pub(crate) name: String,
+    pub(crate) extensions: Vec<String>,
+}
+
+pub(super) fn parse_filters(payload: &Value) -> Vec<FileDialogFilter> {
+    let Some(arr) = payload.get("filters").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.trim().to_string();
+            let extensions: Vec<String> = item
+                .get("extensions")?
+                .as_array()?
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().trim_start_matches('.').to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if name.is_empty() || extensions.is_empty() {
+                None
+            } else {
+                Some(FileDialogFilter { name, extensions })
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn build_win_filter(filters: &[FileDialogFilter]) -> Vec<u16> {
+    let mut out = String::new();
+    for f in filters {
+        let exts = f
+            .extensions
+            .iter()
+            .map(|e| format!("*.{e}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        out.push_str(&format!("{} ({})\0{}\0", f.name, exts, exts));
+    }
+    if out.is_empty() {
+        out.push_str("All Files (*.*)\0*.*\0");
+    }
+    out.push('\0');
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    OsStr::new(&out).encode_wide().collect()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn pick_open_file(title: Option<&str>, filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let mut buffer = vec![0u16; 32768];
+    let filter_w = build_win_filter(filters);
+    let title_w = title.map(to_wide_null);
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter_w.as_ptr();
+    ofn.lpstrFile = buffer.as_mut_ptr();
+    ofn.nMaxFile = buffer.len() as u32;
+    ofn.lpstrTitle = title_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Ok(None);
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path_str = String::from_utf16_lossy(&buffer[..len]);
+    if path_str.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(path_str)))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn pick_save_file(
+    title: Option<&str>,
+    default_name: Option<&str>,
+    filters: &[FileDialogFilter],
+) -> LukitResult<Option<PathBuf>> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let mut buffer = vec![0u16; 32768];
+    if let Some(name) = default_name {
+        let name_w = to_wide_null(name);
+        let copy_len = name_w.len().min(buffer.len() - 1);
+        buffer[..copy_len].copy_from_slice(&name_w[..copy_len]);
+    }
+    let filter_w = build_win_filter(filters);
+    let title_w = title.map(to_wide_null);
+    let def_ext_w = filters
+        .first()
+        .and_then(|f| f.extensions.first())
+        .map(|e| to_wide_null(e));
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter_w.as_ptr();
+    ofn.lpstrFile = buffer.as_mut_ptr();
+    ofn.nMaxFile = buffer.len() as u32;
+    ofn.lpstrTitle = title_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    ofn.lpstrDefExt = def_ext_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Ok(None);
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path_str = String::from_utf16_lossy(&buffer[..len]);
+    if path_str.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(path_str)))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pick_open_file(title: Option<&str>, _filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
+    let prompt = title.unwrap_or("选择文件").replace('"', "\\\"");
+    let script = format!(r#"POSIX path of (choose file with prompt "{prompt}")"#);
+    let out = Command::new("osascript").args(["-e", &script]).output()?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn pick_save_file(
+    title: Option<&str>,
+    default_name: Option<&str>,
+    _filters: &[FileDialogFilter],
+) -> LukitResult<Option<PathBuf>> {
+    let prompt = title.unwrap_or("保存文件").replace('"', "\\\"");
+    let def = default_name.unwrap_or("output").replace('"', "\\\"");
+    let script = format!(
+        r#"POSIX path of (choose file name with prompt "{prompt}" default name "{def}")"#
+    );
+    let out = Command::new("osascript").args(["-e", &script]).output()?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pick_open_file(title: Option<&str>, filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
+    let mut cmd = Command::new("zenity");
+    cmd.arg("--file-selection");
+    if let Some(t) = title {
+        cmd.arg(format!("--title={t}"));
+    }
+    for f in filters {
+        let pats = f
+            .extensions
+            .iter()
+            .map(|e| format!("*.{e}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        cmd.arg(format!("--file-filter={} | {}", f.name, pats));
+    }
+    let out = cmd.output().map_err(|_| {
+        LukitError::InvalidPluginAction("Linux 文件选择框需要安装 zenity".into())
+    })?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn pick_save_file(
+    title: Option<&str>,
+    default_name: Option<&str>,
+    filters: &[FileDialogFilter],
+) -> LukitResult<Option<PathBuf>> {
+    let mut cmd = Command::new("zenity");
+    cmd.args(["--file-selection", "--save", "--confirm-overwrite"]);
+    if let Some(t) = title {
+        cmd.arg(format!("--title={t}"));
+    }
+    if let Some(name) = default_name {
+        cmd.arg(format!("--filename={name}"));
+    }
+    for f in filters {
+        let pats = f
+            .extensions
+            .iter()
+            .map(|e| format!("*.{e}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        cmd.arg(format!("--file-filter={} | {}", f.name, pats));
+    }
+    let out = cmd.output().map_err(|_| {
+        LukitError::InvalidPluginAction("Linux 文件保存框需要安装 zenity".into())
+    })?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
+}
+
+pub(super) fn dir_total_bytes(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len() as usize)
+        .sum()
+}
+

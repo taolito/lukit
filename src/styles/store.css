@@ -1,0 +1,670 @@
+/* ================= Fluent 2 Plugin Store (Two-Column NavigationView) ================= */
+.store-nav-layout {
+  flex: 1;
+  min-height: 0;
+  max-height: 490px;
+  display: grid;
+  grid-template-columns: 156px minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.store-sidebar {
+  border-right: 1px solid var(--divider);
+  background: var(--surface-sub);
+  padding: 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.store-sidebar-divider {
+  height: 1px;
+  background: var(--divider);
+  margin: 4px 6px;
+  flex-shrink: 0;
+}
+
+.nav-item-grow {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--control-bg);
+  border: 1px solid var(--stroke-soft);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.nav-item.is-active .nav-count-badge {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.store-main {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.store-main .store-notice {
+  padding: 8px 12px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.store-pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.store-pane-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.store-list-view,
+.store-detail-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* 精选推荐横幅卡片 */
+.store-featured-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 15px;
+  border-radius: var(--r-card);
+  border: 1px solid var(--accent-border);
+  background: linear-gradient(
+    110deg,
+    var(--accent-soft) 0%,
+    var(--card-bg) 68%
+  );
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.store-featured-banner:hover {
+  border-color: var(--accent);
+  background: linear-gradient(
+    110deg,
+    var(--accent-soft) 0%,
+    var(--card-bg-hover) 68%
+  );
+}
+
+.store-featured-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.store-featured-icon {
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.store-featured-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.store-featured-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-bottom: 2px;
+}
+
+.store-featured-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.store-featured-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 双列插件卡片网格 */
+.store-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.store-grid-card {
+  border-radius: var(--r-card);
+  border: 1px solid var(--stroke);
+  background: var(--card-bg);
+  padding: 12px 13px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.store-grid-card:hover {
+  background: var(--card-bg-hover);
+  border-color: var(--accent-border);
+}
+
+.store-grid-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.store-grid-icon {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.store-grid-head {
+  flex: 1;
+  min-width: 0;
+}
+
+.store-grid-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.store-grid-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.store-version-tag {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.store-grid-desc {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.store-grid-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--divider);
+}
+
+.store-grid-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.store-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--stroke);
+  background: var(--control-bg);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.store-quick-btn.is-primary {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.store-quick-btn.is-primary:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-on);
+}
+
+.store-quick-btn.is-update {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.store-quick-btn.is-update:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-on);
+}
+
+.store-quick-btn.is-installed:hover {
+  background: var(--control-bg-hover);
+  color: var(--text-primary);
+}
+
+.store-quick-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* 插件详情页 */
+.store-detail-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.store-detail-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.store-verified-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  color: var(--success);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.store-detail-hero {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.store-detail-hero-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.store-detail-icon {
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.store-detail-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.store-detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.store-detail-title-row h3 {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.store-detail-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.store-detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.uninstall-confirm-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fluent-btn.danger-solid {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+.fluent-btn.danger-solid:hover:not(:disabled) {
+  filter: brightness(1.06);
+  border-color: var(--danger);
+}
+
+.text-danger-btn {
+  padding: 5px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.text-danger-btn:hover {
+  background: var(--danger-soft);
+}
+
+.store-detail-columns {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.store-detail-card {
+  gap: 8px;
+}
+
+.store-detail-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.store-detail-body-text {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+}
+
+.store-muted-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.store-trigger-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.regex-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.store-perm-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.store-perm-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.store-perm-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.store-perm-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.store-perm-desc {
+  margin-top: 1px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.store-detail-source-footer {
+  margin-top: 6px;
+  padding-top: 9px;
+  border-top: 1px solid var(--divider);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.store-source-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.store-source-line strong {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.store-source-line code {
+  font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  background: var(--code-bg);
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+
+/* === Host-Managed Secret Vault Overlay (DBX-inspired) === */
+.plugin-host {
+  position: relative;
+}
+
+.host-secret-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 16, 20, 0.56);
+  backdrop-filter: blur(6px);
+}
+
+.host-secret-card {
+  width: 100%;
+  max-width: 440px;
+  background: var(--window-bg);
+  border: 1px solid var(--accent-border);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.36);
+  gap: 10px;
+}
+
+.host-secret-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.host-secret-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.host-secret-close {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+}
+
+.host-secret-close:hover {
+  background: var(--control-bg);
+  color: var(--text-primary);
+}
+
+.host-secret-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.host-secret-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.host-secret-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--success);
+}
+
+.host-secret-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* === Declarative Plugin Settings Card === */
+.store-settings-card {
+  gap: 10px;
+}
+
+.store-settings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.store-settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.store-settings-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.store-settings-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
