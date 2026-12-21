@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowUpCircle,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -122,6 +123,46 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
   handleConfirmUninstall,
   resolvePluginIcon,
 }) => {
+  const [httpDomainsExpanded, setHttpDomainsExpanded] = React.useState(false);
+
+  React.useEffect(() => {
+    setHttpDomainsExpanded(false);
+  }, [selectedPlugin.id]);
+
+  const groupedPermissions = React.useMemo(() => {
+    const httpDomains: string[] = [];
+    const seenDomains = new Set<string>();
+    const otherPerms: string[] = [];
+    let httpInsertIndex = -1;
+
+    for (const rawPerm of selectedPlugin.permissions) {
+      const perm = rawPerm.trim();
+      if (!perm) continue;
+      if (perm.startsWith("http.fetch:")) {
+        if (httpInsertIndex === -1) {
+          httpInsertIndex = otherPerms.length;
+        }
+        const domain = perm.slice("http.fetch:".length).trim();
+        if (domain && !seenDomains.has(domain)) {
+          seenDomains.add(domain);
+          httpDomains.push(domain);
+        }
+      } else if (perm === "http.fetch") {
+        if (httpInsertIndex === -1) {
+          httpInsertIndex = otherPerms.length;
+        }
+        if (!seenDomains.has("*")) {
+          seenDomains.add("*");
+          httpDomains.push("*");
+        }
+      } else {
+        otherPerms.push(perm);
+      }
+    }
+
+    return { httpDomains, otherPerms, httpInsertIndex };
+  }, [selectedPlugin.permissions]);
+
   return (
           <div className="store-detail-view">
             <div className="store-detail-topbar">
@@ -508,28 +549,84 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                   </div>
                 ) : (
                   <ul className="store-perm-list">
-                    {selectedPlugin.permissions.map((perm) => {
-                      const info =
-                        PERMISSION_DESCRIPTIONS[perm] ||
-                        (perm.startsWith("http.fetch:")
-                          ? {
-                              title: `网络请求 (${perm.slice("http.fetch:".length)})`,
-                              desc: "通过宿主代理向该白名单域名发起 HTTP/HTTPS 请求",
-                            }
-                          : {
-                              title: perm,
-                              desc: "自定义插件声明权限",
-                            });
-                      return (
-                        <li key={perm} className="store-perm-item">
+                    {(() => {
+                      const nodes: React.ReactNode[] = [];
+                      const renderHttpGroup = () => (
+                        <li
+                          key="__http_fetch_group__"
+                          className="store-perm-item store-perm-item-expandable"
+                        >
                           <ShieldCheck size={13} className="store-perm-icon" />
-                          <div>
-                            <div className="store-perm-name">{info.title}</div>
-                            <div className="store-perm-desc">{info.desc}</div>
+                          <div className="store-perm-body">
+                            <button
+                              type="button"
+                              className="store-perm-toggle"
+                              aria-expanded={httpDomainsExpanded}
+                              onClick={() => setHttpDomainsExpanded((prev) => !prev)}
+                            >
+                              <div className="store-perm-name-row">
+                                <span className="store-perm-name">网络请求</span>
+                                <span className="store-perm-count">
+                                  {groupedPermissions.httpDomains.length} 个白名单域名
+                                </span>
+                                <span className="store-perm-chevron" aria-hidden="true">
+                                  {httpDomainsExpanded ? (
+                                    <ChevronDown size={13} />
+                                  ) : (
+                                    <ChevronRight size={13} />
+                                  )}
+                                </span>
+                              </div>
+                              <div className="store-perm-desc">
+                                通过宿主代理向白名单域名发起 HTTP/HTTPS 请求，点击
+                                {httpDomainsExpanded ? "收起" : "展开"}查看域名列表
+                              </div>
+                            </button>
+                            {httpDomainsExpanded && (
+                              <div className="store-perm-domains">
+                                {groupedPermissions.httpDomains.map((domain) => (
+                                  <code key={domain} className="store-perm-domain-chip">
+                                    {domain}
+                                  </code>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         </li>
                       );
-                    })}
+
+                      groupedPermissions.otherPerms.forEach((perm, idx) => {
+                        if (
+                          groupedPermissions.httpDomains.length > 0 &&
+                          idx === groupedPermissions.httpInsertIndex
+                        ) {
+                          nodes.push(renderHttpGroup());
+                        }
+                        const info = PERMISSION_DESCRIPTIONS[perm] || {
+                          title: perm,
+                          desc: "自定义插件声明权限",
+                        };
+                        nodes.push(
+                          <li key={perm} className="store-perm-item">
+                            <ShieldCheck size={13} className="store-perm-icon" />
+                            <div className="store-perm-body">
+                              <div className="store-perm-name">{info.title}</div>
+                              <div className="store-perm-desc">{info.desc}</div>
+                            </div>
+                          </li>
+                        );
+                      });
+
+                      if (
+                        groupedPermissions.httpDomains.length > 0 &&
+                        groupedPermissions.httpInsertIndex >=
+                          groupedPermissions.otherPerms.length
+                      ) {
+                        nodes.push(renderHttpGroup());
+                      }
+
+                      return nodes;
+                    })()}
                   </ul>
                 )}
 
