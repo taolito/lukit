@@ -103,7 +103,16 @@ export interface StoreCatalogResponse {
   errors: StoreFetchError[];
 }
 
+export interface PluginOverMatchRule {
+  minLength?: number | null;
+  maxLength?: number | null;
+  exclude?: string[];
+  include?: string[];
+  label?: string | null;
+}
+
 export interface InstalledPluginFeatureSummary {
+  over?: PluginOverMatchRule[];
   code: string;
   explain: string;
   cmds: string[];

@@ -197,7 +197,7 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
               onClick={(e) =>
                 onExecute(
                   entry.item.id,
-                  Boolean(entry.matchedByRegex || entry.matchedByAttachment),
+                  Boolean(entry.matchedByRegex || entry.matchedByOver || entry.matchedByAttachment),
                   e.ctrlKey || e.metaKey
                 )
               }
