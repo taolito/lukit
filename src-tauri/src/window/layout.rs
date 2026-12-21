@@ -1,0 +1,443 @@
+use serde::Serialize;
+use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow};
+
+use crate::error::{LukitError, LukitResult};
+use crate::plugin::manifest::{validate_plugin_id, PluginWindowSpec};
+use super::MAIN_WINDOW_LABEL;
+use super::plugin_windows::{plugin_blur_map, snapshot_window_info};
+use super::PLUGIN_WIN_PREFIX;
+
+pub fn merge_plugin_window_spec(
+    base: &PluginWindowSpec,
+    ov: &PluginWindowSpec,
+) -> PluginWindowSpec {
+    let mut merged = base.clone();
+    if !ov.mode.trim().is_empty() {
+        merged.mode = ov.mode.clone();
+    }
+    if ov.entry.is_some() {
+        merged.entry = ov.entry.clone();
+    }
+    if ov.width_percent.is_some() {
+        merged.width_percent = ov.width_percent;
+        merged.width = None;
+    } else if ov.width.is_some() {
+        merged.width = ov.width;
+        merged.width_percent = None;
+    }
+    if ov.height_percent.is_some() {
+        merged.height_percent = ov.height_percent;
+        merged.height = None;
+    } else if ov.height.is_some() {
+        merged.height = ov.height;
+        merged.height_percent = None;
+    }
+    if ov.anchor.is_some() {
+        merged.anchor = ov.anchor.clone();
+    }
+    if ov.x.is_some() {
+        merged.x = ov.x;
+        merged.x_percent = None;
+    } else if ov.x_percent.is_some() {
+        merged.x_percent = ov.x_percent;
+        merged.x = None;
+    }
+    if ov.y.is_some() {
+        merged.y = ov.y;
+        merged.y_percent = None;
+    } else if ov.y_percent.is_some() {
+        merged.y_percent = ov.y_percent;
+        merged.y = None;
+    }
+    if ov.offset_x.is_some() {
+        merged.offset_x = ov.offset_x;
+    }
+    if ov.offset_y.is_some() {
+        merged.offset_y = ov.offset_y;
+    }
+    if ov.margin.is_some() {
+        merged.margin = ov.margin;
+    }
+    if ov.transparent.is_some() {
+        merged.transparent = ov.transparent;
+    }
+    if ov.always_on_top.is_some() {
+        merged.always_on_top = ov.always_on_top;
+    }
+    if ov.hide_on_blur.is_some() {
+        merged.hide_on_blur = ov.hide_on_blur;
+    }
+    if ov.hide_main_window.is_some() {
+        merged.hide_main_window = ov.hide_main_window;
+    }
+    if ov.decorations.is_some() {
+        merged.decorations = ov.decorations;
+    }
+    if ov.resizable.is_some() {
+        merged.resizable = ov.resizable;
+    }
+    if ov.skip_taskbar.is_some() {
+        merged.skip_taskbar = ov.skip_taskbar;
+    }
+    if ov.reusable.is_some() {
+        merged.reusable = ov.reusable;
+    }
+    merged
+}
+
+/// 若匹配的插件独立窗口已存在，立即将新布局应用到该窗口
+pub fn apply_plugin_window_layout(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+    spec: &PluginWindowSpec,
+) -> LukitResult<Option<PluginWindowInfo>> {
+    validate_plugin_id(plugin_id)?;
+    let mode = validate_window_mode(&spec.mode)?;
+    let prefix = plugin_window_prefix(plugin_id);
+    let target_label = match label_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) if raw.starts_with(&prefix) => raw.to_string(),
+        Some(raw) => build_plugin_window_label(plugin_id, Some(raw)),
+        None => build_plugin_window_label(plugin_id, None),
+    };
+    let Some(win) = app.get_webview_window(&target_label) else {
+        return Ok(None);
+    };
+    let cursor_pos = find_cursor_position_from_app(app);
+    let layout = WindowLayoutSpec::from_spec(spec);
+    if let Some(mon) = find_cursor_monitor_from_app(app) {
+        let pos = mon.position();
+        let size = mon.size();
+        let work = mon.work_area();
+        let (x, y, width, height) = compute_plugin_window_rect_with_layout(
+            mode,
+            pos.x,
+            pos.y,
+            size.width,
+            size.height,
+            work.position.x,
+            work.position.y,
+            work.size.width,
+            work.size.height,
+            mon.scale_factor(),
+            &layout,
+            cursor_pos,
+        );
+        let _ = win.set_size(Size::Physical(PhysicalSize::new(width, height)));
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    }
+    if let Some(hide_on_blur) = spec.hide_on_blur {
+        if let Ok(mut map) = plugin_blur_map().lock() {
+            let reusable = spec
+                .reusable
+                .or_else(|| map.get(&target_label).map(|(_, r)| *r))
+                .unwrap_or(true);
+            map.insert(target_label.clone(), (hide_on_blur, reusable));
+        }
+    }
+    Ok(Some(snapshot_window_info(&win, mode)))
+}
+
+
+#[derive(Debug, Clone, Default)]
+pub struct WindowLayoutSpec {
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub width_percent: Option<f64>,
+    pub height_percent: Option<f64>,
+    pub anchor: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub x_percent: Option<f64>,
+    pub y_percent: Option<f64>,
+    pub offset_x: Option<f64>,
+    pub offset_y: Option<f64>,
+    pub margin: Option<f64>,
+}
+
+impl WindowLayoutSpec {
+    pub fn from_spec(spec: &PluginWindowSpec) -> Self {
+        Self {
+            width: spec.width,
+            height: spec.height,
+            width_percent: spec.width_percent,
+            height_percent: spec.height_percent,
+            anchor: spec.anchor.clone(),
+            x: spec.x,
+            y: spec.y,
+            x_percent: spec.x_percent,
+            y_percent: spec.y_percent,
+            offset_x: spec.offset_x,
+            offset_y: spec.offset_y,
+            margin: spec.margin,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginWindowOptions {
+    pub mode: String,
+    pub entry: String,
+    pub label_suffix: Option<String>,
+    pub feature_code: Option<String>,
+    pub title: Option<String>,
+    pub layout: WindowLayoutSpec,
+    pub transparent: Option<bool>,
+    pub always_on_top: Option<bool>,
+    pub hide_on_blur: Option<bool>,
+    pub hide_main_window: bool,
+    pub decorations: Option<bool>,
+    pub resizable: Option<bool>,
+    pub skip_taskbar: Option<bool>,
+    pub reusable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginWindowInfo {
+    pub label: String,
+    pub mode: String,
+    pub visible: bool,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+
+fn sanitize_label_part(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    if cleaned.is_empty() {
+        "main".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 生成插件独立窗口的隔离前缀，保证插件 A 无法操作插件 B 或主窗口
+pub fn plugin_window_prefix(plugin_id: &str) -> String {
+    format!("{PLUGIN_WIN_PREFIX}{}-", sanitize_label_part(plugin_id))
+}
+
+/// 生成合法的 Tauri 独立插件窗口标签：plugin-win-<plugin_id>-<suffix>
+pub fn build_plugin_window_label(plugin_id: &str, suffix: Option<&str>) -> String {
+    let part = suffix
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_label_part)
+        .unwrap_or_else(|| "main".to_string());
+    format!("{}{}", plugin_window_prefix(plugin_id), part)
+}
+
+/// 校验独立窗口模式是否合法（支持预设模式与 custom 自定义尺寸/锚点定位）
+pub fn validate_window_mode(mode: &str) -> LukitResult<&'static str> {
+    match mode.trim() {
+        "fullscreen-overlay" => Ok("fullscreen-overlay"),
+        "floating" => Ok("floating"),
+        "custom" | "" => Ok("custom"),
+        other => Err(LukitError::InvalidPluginAction(format!(
+            "不支持的独立窗口模式：{other}（支持 fullscreen-overlay / floating / custom）"
+        ))),
+    }
+}
+
+/// 查找当前鼠标所在的显示器（回退到当前窗口所在屏或主屏）
+pub fn find_cursor_monitor(window: &WebviewWindow) -> Option<Monitor> {
+    window
+        .cursor_position()
+        .ok()
+        .and_then(|cursor| {
+            let monitors = window.available_monitors().ok()?;
+            monitors.into_iter().find(|m| {
+                let pos = m.position();
+                let size = m.size();
+                let left = pos.x as f64;
+                let top = pos.y as f64;
+                let right = left + size.width as f64;
+                let bottom = top + size.height as f64;
+                cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom
+            })
+        })
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or_else(|| window.primary_monitor().ok().flatten())
+}
+
+pub(crate) fn find_cursor_monitor_from_app(app: &AppHandle) -> Option<Monitor> {
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        return find_cursor_monitor(&main_win);
+    }
+    app.primary_monitor().ok().flatten()
+}
+
+pub(crate) fn find_cursor_position_from_app(app: &AppHandle) -> Option<(i32, i32)> {
+    let win = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .or_else(|| app.webview_windows().into_values().next())?;
+    let pos = win.cursor_position().ok()?;
+    Some((pos.x.round() as i32, pos.y.round() as i32))
+}
+
+/// 根据独立窗口模式与自定义布局声明（百分比尺寸 / 逻辑像素 / 相对锚点 / 百分比坐标 / 边距偏移）计算物理位置与尺寸
+#[allow(clippy::too_many_arguments)]
+pub fn compute_plugin_window_rect_with_layout(
+    mode: &str,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    work_x: i32,
+    work_y: i32,
+    work_w: u32,
+    work_h: u32,
+    scale: f64,
+    layout: &WindowLayoutSpec,
+    cursor_pos: Option<(i32, i32)>,
+) -> (i32, i32, u32, u32) {
+    let safe_scale = if scale.is_finite() && scale > 0.25 {
+        scale
+    } else {
+        1.0
+    };
+
+    let has_custom_geom = layout.width_percent.is_some()
+        || layout.height_percent.is_some()
+        || layout.anchor.is_some()
+        || layout.x_percent.is_some()
+        || layout.y_percent.is_some()
+        || layout.x.is_some()
+        || layout.y.is_some();
+
+    if mode == "fullscreen-overlay" && !has_custom_geom && layout.width.is_none() && layout.height.is_none() {
+        return (mon_x, mon_y, mon_w.max(320), mon_h.max(240));
+    }
+
+    let safe_work_w = work_w.max(320);
+    let safe_work_h = work_h.max(240);
+
+    let default_w = match mode {
+        "fullscreen-overlay" => mon_w.max(320),
+        _ => (720.0 * safe_scale).round() as u32,
+    };
+    let default_h = match mode {
+        "fullscreen-overlay" => mon_h.max(240),
+        _ => (480.0 * safe_scale).round() as u32,
+    };
+
+    let raw_w = if let Some(wp) = layout.width_percent.filter(|v| v.is_finite()) {
+        ((safe_work_w as f64) * (wp.clamp(5.0, 100.0) / 100.0)).round() as u32
+    } else if let Some(lw) = layout.width.filter(|v| v.is_finite()) {
+        (lw.clamp(160.0, 4096.0) * safe_scale).round() as u32
+    } else {
+        default_w
+    };
+
+    let raw_h = if let Some(hp) = layout.height_percent.filter(|v| v.is_finite()) {
+        ((safe_work_h as f64) * (hp.clamp(5.0, 100.0) / 100.0)).round() as u32
+    } else if let Some(lh) = layout.height.filter(|v| v.is_finite()) {
+        (lh.clamp(100.0, 2160.0) * safe_scale).round() as u32
+    } else {
+        default_h
+    };
+
+    let max_w = if mode == "fullscreen-overlay" { mon_w.max(320) } else { safe_work_w };
+    let max_h = if mode == "fullscreen-overlay" { mon_h.max(240) } else { safe_work_h };
+    let w = raw_w.clamp(160, max_w);
+    let h = raw_h.clamp(100, max_h);
+
+    let margin_px = (layout.margin.unwrap_or(0.0).clamp(0.0, 200.0) * safe_scale).round() as i32;
+    let avail_w = (safe_work_w as i32 - w as i32).max(0);
+    let avail_h = (safe_work_h as i32 - h as i32).max(0);
+    let dx = (layout.offset_x.unwrap_or(0.0) * safe_scale).round() as i32;
+    let dy = (layout.offset_y.unwrap_or(0.0) * safe_scale).round() as i32;
+    let anchor = layout
+        .anchor
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase);
+
+    let min_x = work_x + margin_px.min(avail_w);
+    let max_x = work_x + (avail_w - margin_px).max(0);
+    let min_y = work_y + margin_px.min(avail_h);
+    let max_y = work_y + (avail_h - margin_px).max(0);
+
+    let final_x = if let Some(lx) = layout.x.filter(|v| v.is_finite()) {
+        work_x + (lx * safe_scale).round() as i32 + dx
+    } else if let Some(xp) = layout.x_percent.filter(|v| v.is_finite()) {
+        work_x + ((avail_w as f64) * (xp.clamp(0.0, 100.0) / 100.0)).round() as i32 + dx
+    } else if anchor.as_deref() == Some("cursor") {
+        if let Some((cx, _)) = cursor_pos {
+            (cx + dx).clamp(min_x, max_x.max(min_x))
+        } else {
+            work_x + avail_w / 2 + dx
+        }
+    } else {
+        let base_x = match anchor.as_deref() {
+            Some("left" | "top-left" | "bottom-left") => min_x,
+            Some("right" | "top-right" | "bottom-right") => max_x,
+            _ => work_x + avail_w / 2,
+        };
+        base_x + dx
+    };
+
+    let final_y = if let Some(ly) = layout.y.filter(|v| v.is_finite()) {
+        work_y + (ly * safe_scale).round() as i32 + dy
+    } else if let Some(yp) = layout.y_percent.filter(|v| v.is_finite()) {
+        work_y + ((avail_h as f64) * (yp.clamp(0.0, 100.0) / 100.0)).round() as i32 + dy
+    } else if anchor.as_deref() == Some("cursor") {
+        if let Some((_, cy)) = cursor_pos {
+            (cy + dy).clamp(min_y, max_y.max(min_y))
+        } else {
+            work_y + avail_h / 2 + dy
+        }
+    } else {
+        let base_y = match anchor.as_deref() {
+            Some("top" | "top-left" | "top-right") => min_y,
+            Some("bottom" | "bottom-left" | "bottom-right") => max_y,
+            _ => work_y + avail_h / 2,
+        };
+        base_y + dy
+    };
+
+    (final_x, final_y, w, h)
+}
+
+/// 兼容便捷入口：根据基础位置与宽高计算独立窗口物理坐标
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_plugin_window_rect(
+    mode: &str,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    work_x: i32,
+    work_y: i32,
+    work_w: u32,
+    work_h: u32,
+    scale: f64,
+    width_opt: Option<f64>,
+    height_opt: Option<f64>,
+    x_opt: Option<f64>,
+    y_opt: Option<f64>,
+) -> (i32, i32, u32, u32) {
+    let layout = WindowLayoutSpec {
+        width: width_opt,
+        height: height_opt,
+        x: x_opt,
+        y: y_opt,
+        ..WindowLayoutSpec::default()
+    };
+    compute_plugin_window_rect_with_layout(
+        mode, mon_x, mon_y, mon_w, mon_h, work_x, work_y, work_w, work_h, scale, &layout, None,
+    )
+}

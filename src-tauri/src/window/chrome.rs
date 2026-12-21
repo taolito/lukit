@@ -1,0 +1,359 @@
+use std::sync::atomic::Ordering;
+
+use serde_json::json;
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, Size, WebviewWindow};
+
+use crate::error::{LukitError, LukitResult};
+use super::focus::{
+    is_window_foreground_or_owned,
+    capture_external_foreground_window, dismiss_windows_start_menu_if_open, force_activate_window,
+    mark_window_shown, set_main_window_pinned, spawn_main_foreground_watchdog,
+};
+use super::layout::find_cursor_monitor;
+use super::{
+    current_main_show_gen, elapsed_since_hidden_ms, mark_window_hidden, now_ms,
+    EVENT_INDEX_UPDATED, EVENT_OPEN_PLUGIN, EVENT_OPEN_VIEW, EVENT_WINDOW_HIDDEN,
+    EVENT_WINDOW_SHOWN, LAST_MAIN_LOGICAL_HEIGHT_BITS, LAST_TOGGLE_MS, MAIN_APP_HANDLE,
+    MAIN_WINDOW_FIXED_HEIGHT, MAIN_WINDOW_LABEL, TOGGLE_DEBOUNCE_MS, WINDOW_LOGICAL_WIDTH,
+};
+#[cfg(target_os = "windows")]
+use super::LAST_MAIN_RGN_PACKED;
+
+/// 将主窗口定位到当前鼠标所在屏幕的水平居中、垂直靠上（顶部 20%）位置
+pub fn position_on_cursor_monitor(window: &WebviewWindow) {
+    let target_monitor = find_cursor_monitor(window);
+
+    let Some(monitor) = target_monitor else {
+        let _ = window.center();
+        return;
+    };
+
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area();
+    let mon_x = area.position.x;
+    let mon_y = area.position.y;
+    let mon_w = area.size.width as i32;
+    let mon_h = area.size.height as i32;
+
+    let win_w = (WINDOW_LOGICAL_WIDTH * scale).round() as i32;
+    let x = mon_x + ((mon_w - win_w) / 2).max(0);
+    // 顶部约 20% 处（中间靠上），为下方展开的结果网格、插件或设置界面留出充足空间
+    let y = mon_y + ((mon_h as f64) * 0.20).round() as i32;
+
+    let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    reapply_main_window_region(window);
+}
+
+/// 动态更新主窗口可视/可点击高度：
+/// - Windows：保持 HWND 与 WebView2 SwapChain 恒定 760×640 不缩放，仅通过 SetWindowRgn 更新裁剪区域，
+///   消除输入/删除时 1~2 帧的拉伸/压缩抽动，同时保证透明下方区域 100% 点击穿透；
+/// - macOS/Linux：直接调整逻辑窗口高度。
+pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f64) {
+    let clamped = logical_height.clamp(62.0, MAIN_WINDOW_FIXED_HEIGHT);
+    LAST_MAIN_LOGICAL_HEIGHT_BITS.store(clamped.to_bits(), Ordering::Release);
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let inner = window
+            .inner_size()
+            .ok()
+            .filter(|sz| sz.width >= 100 && sz.height >= 100);
+        let phys_w = inner
+            .map(|sz| sz.width as i32)
+            .unwrap_or_else(|| (WINDOW_LOGICAL_WIDTH * scale).ceil() as i32)
+            .max(100);
+        let max_phys_h = inner
+            .map(|sz| sz.height as i32)
+            .unwrap_or_else(|| (MAIN_WINDOW_FIXED_HEIGHT * scale).ceil() as i32)
+            .max(100);
+        // 仅留 1px 透明防裁切余量，防止高分屏小数舍入裁切底部 1px 描边
+        let target_h = if clamped >= MAIN_WINDOW_FIXED_HEIGHT {
+            max_phys_h
+        } else {
+            ((clamped + 1.0) * scale).ceil() as i32
+        }
+        .clamp(1, max_phys_h);
+
+        let packed = ((phys_w as u64) << 32) | (target_h as u64);
+        if LAST_MAIN_RGN_PACKED.swap(packed, Ordering::AcqRel) == packed {
+            return;
+        }
+
+        if let Ok(raw_hwnd) = window.hwnd() {
+            let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                let hrgn = CreateRectRgn(0, 0, phys_w, target_h);
+                if !hrgn.is_null() {
+                    // SetWindowRgn 成功时由系统接管 hrgn 生命周期；仅失败时需手动释放
+                    if SetWindowRgn(hwnd, hrgn, 1) == 0 {
+                        let _ = DeleteObject(hrgn);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
+            WINDOW_LOGICAL_WIDTH,
+            clamped,
+        )));
+    }
+}
+
+#[cfg(target_os = "windows")]
+const BORDERLESS_SUBCLASS_ID: usize = 0x4C55_4B49; // "LUKI"
+
+#[cfg(target_os = "windows")]
+const WIN32_CHROME_STYLE_MASK: u32 = {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+        WS_THICKFRAME,
+    };
+    WS_CAPTION
+        | WS_THICKFRAME
+        | WS_MINIMIZEBOX
+        | WS_MAXIMIZEBOX
+        | WS_SYSMENU
+        | WS_BORDER
+        | WS_DLGFRAME
+};
+
+/// Win32 子类化拦截器：
+/// tao 在每次 show/hide/set_always_on_top 时会通过 WindowFlags::apply_diff 重新写入 WS_CAPTION | WS_SYSMENU，
+/// 配合 SetWindowRgn 后会导致拖动、输入或切换焦点时 DefWindowProc 闪现经典白色标题栏。
+/// 本子类化在内核消息层永久拦截三处入口：
+/// 1) WM_STYLECHANGING：实时剔除 tao 重新注入的标题栏/系统菜单样式位；
+/// 2) WM_NCPAINT：直接返回 0，禁止任何非客户区 GDI 绘制；
+/// 3) WM_NCACTIVATE：以 lParam = -1 转发给 tao 与 DefWindowProc，保留焦点事件同时彻底禁绘标题栏。
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn borderless_chrome_guard_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    umsg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    uidsubclass: usize,
+    _dwrefdata: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_STYLECHANGING,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
+    };
+
+    match umsg {
+        WM_STYLECHANGING => {
+            if wparam as i32 == GWL_STYLE && lparam != 0 {
+                let st = &mut *(lparam as *mut STYLESTRUCT);
+                st.styleNew = (st.styleNew & !WIN32_CHROME_STYLE_MASK)
+                    | WS_POPUP
+                    | WS_CLIPCHILDREN
+                    | WS_CLIPSIBLINGS;
+            }
+            DefSubclassProc(hwnd, umsg, wparam, lparam)
+        }
+        WM_NCPAINT => 0,
+        WM_NCACTIVATE => DefSubclassProc(hwnd, umsg, wparam, -1),
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(borderless_chrome_guard_proc), uidsubclass);
+            DefSubclassProc(hwnd, umsg, wparam, lparam)
+        }
+        _ => DefSubclassProc(hwnd, umsg, wparam, lparam),
+    }
+}
+
+/// 彻底剥离 Windows 无边框窗口残余的 WS_CAPTION / WS_SYSMENU / 边框样式位并安装持久化子类化保护，
+/// 杜绝 tao 重写 GWL_STYLE 或拖动/输入/失焦时系统 DefWindowProc 闪现经典白色控制栏
+#[cfg(target_os = "windows")]
+pub fn strip_windows_nonclient_chrome(window: &WebviewWindow) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_POPUP,
+    };
+
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let _ = SetWindowSubclass(
+                hwnd,
+                Some(borderless_chrome_guard_proc),
+                BORDERLESS_SUBCLASS_ID,
+                0,
+            );
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let next_style =
+                (style & !WIN32_CHROME_STYLE_MASK) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+            if next_style != style {
+                SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn strip_windows_nonclient_chrome(_window: &WebviewWindow) {}
+
+/// 启动阶段（窗口尚未显示时）一次性剥离非客户区标题栏样式并将 Windows 主窗口固定为最大逻辑高度 760×640，
+/// 随后仅用 SetWindowRgn 动态更新可视与可点击区域，避免运行期 set_size 拉伸抽动与失焦闪现系统标题栏
+pub fn init_main_window_fixed_surface(window: &WebviewWindow) {
+    let _ = MAIN_APP_HANDLE.set(window.app_handle().clone());
+    strip_windows_nonclient_chrome(window);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
+            WINDOW_LOGICAL_WIDTH,
+            MAIN_WINDOW_FIXED_HEIGHT,
+        )));
+    }
+    reapply_main_window_region(window);
+}
+
+/// 在启动、跨屏移动或 DPI 缩放变化时重新应用当前主窗口裁剪区域
+pub fn reapply_main_window_region(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        LAST_MAIN_RGN_PACKED.store(0, Ordering::Release);
+    }
+    let last_h = f64::from_bits(LAST_MAIN_LOGICAL_HEIGHT_BITS.load(Ordering::Acquire));
+    set_main_window_visible_height(window, last_h);
+}
+
+/// 统一隐藏主窗口并通知前端释放瞬时缓存、调度后台 WebView2 低内存休眠
+pub fn hide_window_and_schedule_trim(app: &AppHandle, window: &WebviewWindow) {
+    set_main_window_pinned(false);
+    mark_window_hidden();
+    let _ = window.emit(EVENT_WINDOW_HIDDEN, ());
+    let _ = window.hide();
+    crate::memory::on_main_window_hidden(app);
+}
+
+pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or(LukitError::WindowNotFound)?;
+
+    capture_external_foreground_window();
+    dismiss_windows_start_menu_if_open();
+    let elapsed_ms = elapsed_since_hidden_ms();
+    mark_window_shown();
+    let expected_gen = current_main_show_gen();
+    crate::memory::on_main_window_shown(&window);
+    position_on_cursor_monitor(&window);
+    force_activate_window(&window);
+    reapply_main_window_region(&window);
+    spawn_main_foreground_watchdog(app, &window, expected_gen);
+    let _ = window.emit(EVENT_WINDOW_SHOWN, elapsed_ms);
+    Ok(())
+}
+
+pub fn show_launcher_view(app: &AppHandle, view: &str) -> LukitResult<()> {
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or(LukitError::WindowNotFound)?;
+
+    capture_external_foreground_window();
+    dismiss_windows_start_menu_if_open();
+    mark_window_shown();
+    let expected_gen = current_main_show_gen();
+    crate::memory::on_main_window_shown(&window);
+    position_on_cursor_monitor(&window);
+    force_activate_window(&window);
+    reapply_main_window_region(&window);
+    spawn_main_foreground_watchdog(app, &window, expected_gen);
+    let _ = window.emit(EVENT_OPEN_VIEW, view);
+    Ok(())
+}
+
+/// 唤起主窗口并直接进入指定插件的停靠视图（支持可选 route 与 params 跨窗口传参）
+pub fn emit_open_plugin_with_route(
+    app: &AppHandle,
+    plugin_id: &str,
+    feature_code: &str,
+    route: Option<&str>,
+    params: Option<serde_json::Value>,
+) -> LukitResult<()> {
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or(LukitError::WindowNotFound)?;
+
+    capture_external_foreground_window();
+    dismiss_windows_start_menu_if_open();
+    mark_window_shown();
+    let expected_gen = current_main_show_gen();
+    crate::memory::on_main_window_shown(&window);
+    position_on_cursor_monitor(&window);
+    force_activate_window(&window);
+    reapply_main_window_region(&window);
+    spawn_main_foreground_watchdog(app, &window, expected_gen);
+    let _ = window.emit(
+        EVENT_OPEN_PLUGIN,
+        json!({
+            "pluginId": plugin_id,
+            "featureCode": feature_code,
+            "route": route,
+            "params": params,
+        }),
+    );
+    Ok(())
+}
+
+/// 唤起主窗口并直接进入指定插件的停靠视图（供未声明独立窗口的插件快捷键直达使用）
+pub fn emit_open_plugin(app: &AppHandle, plugin_id: &str, feature_code: &str) -> LukitResult<()> {
+    emit_open_plugin_with_route(app, plugin_id, feature_code, None, None)
+}
+
+pub fn toggle_launcher(app: &AppHandle) -> LukitResult<()> {
+    let now = now_ms();
+    let prev = LAST_TOGGLE_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < TOGGLE_DEBOUNCE_MS {
+        return Ok(());
+    }
+    LAST_TOGGLE_MS.store(now, Ordering::Relaxed);
+
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or(LukitError::WindowNotFound)?;
+
+    let visible = window.is_visible()?;
+    let focused = is_window_foreground_or_owned(&window);
+    let minimized = window.is_minimized().unwrap_or(false);
+
+    // 仅当主窗口确实可见、未最小化且处于前台聚焦状态时才隐藏；若失焦/被遮挡/最小化，则重新拉起置前
+    if visible && !minimized && focused {
+        hide_window_and_schedule_trim(app, &window);
+    } else {
+        show_launcher(app)?;
+    }
+    Ok(())
+}
+
+pub fn hide_launcher(app: &AppHandle) -> LukitResult<()> {
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or(LukitError::WindowNotFound)?;
+
+    hide_window_and_schedule_trim(app, &window);
+    Ok(())
+}
+
+pub fn emit_index_updated(app: &AppHandle, app_count: usize) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.emit(EVENT_INDEX_UPDATED, app_count);
+    }
+}
+

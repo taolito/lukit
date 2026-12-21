@@ -1,0 +1,656 @@
+/* === Windows 11 Settings Fluent 2 TextBox & Searchable ComboBox === */
+.win-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.win-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.win-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom-color: rgba(255, 255, 255, 0.54);
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-family: inherit;
+  outline: none;
+  transition: background-color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.win-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.win-input:hover {
+  background: rgba(255, 255, 255, 0.085);
+}
+
+.win-input:focus {
+  background: rgba(26, 27, 32, 0.92);
+  border-color: rgba(255, 255, 255, 0.1);
+  border-bottom-color: var(--accent);
+  box-shadow: inset 0 -1px 0 0 var(--accent);
+}
+
+:root[data-resolved-theme="light"] .win-input {
+  border-color: rgba(15, 23, 42, 0.09);
+  border-bottom-color: rgba(15, 23, 42, 0.45);
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--text-primary);
+}
+
+:root[data-resolved-theme="light"] .win-input:hover {
+  background: rgba(249, 250, 252, 0.94);
+}
+
+:root[data-resolved-theme="light"] .win-input:focus {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.1);
+  border-bottom-color: var(--accent);
+  box-shadow: inset 0 -1px 0 0 var(--accent);
+}
+
+.win-combobox {
+  position: relative;
+  width: 100%;
+}
+
+.win-combobox-trigger {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px 0 11px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  outline: none;
+  transition: background-color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.win-combobox-trigger:hover {
+  background: rgba(255, 255, 255, 0.085);
+}
+
+.win-combobox.is-open .win-combobox-trigger,
+.win-combobox-trigger:focus-visible {
+  background: rgba(26, 27, 32, 0.92);
+  border-color: rgba(255, 255, 255, 0.1);
+  border-bottom-color: var(--accent);
+  box-shadow: inset 0 -1px 0 0 var(--accent);
+}
+
+:root[data-resolved-theme="light"] .win-combobox-trigger {
+  border-color: rgba(15, 23, 42, 0.09);
+  border-bottom-color: rgba(15, 23, 42, 0.28);
+  background: rgba(255, 255, 255, 0.72);
+}
+
+:root[data-resolved-theme="light"] .win-combobox-trigger:hover {
+  background: rgba(249, 250, 252, 0.94);
+}
+
+:root[data-resolved-theme="light"] .win-combobox.is-open .win-combobox-trigger,
+:root[data-resolved-theme="light"] .win-combobox-trigger:focus-visible {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  border-bottom-color: var(--accent);
+  box-shadow: inset 0 -1px 0 0 var(--accent);
+}
+
+.win-combobox-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.win-combobox-value-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.win-combobox-placeholder {
+  color: var(--text-tertiary);
+}
+
+.win-combobox-chevron {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.win-combobox.is-open .win-combobox-chevron {
+  transform: rotate(180deg);
+}
+
+.win-combobox-flyout {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  border-radius: 8px;
+  background: #2b2d33;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.28);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+:root[data-resolved-theme="light"] .win-combobox-flyout {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.win-combobox-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom-color: rgba(255, 255, 255, 0.45);
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.win-combobox-search-wrap:focus-within {
+  background: rgba(22, 23, 28, 0.92);
+  border-bottom-color: var(--accent);
+  box-shadow: inset 0 -1px 0 0 var(--accent);
+}
+
+:root[data-resolved-theme="light"] .win-combobox-search-wrap {
+  border-color: rgba(15, 23, 42, 0.09);
+  border-bottom-color: rgba(15, 23, 42, 0.36);
+  background: rgba(15, 23, 42, 0.035);
+}
+
+:root[data-resolved-theme="light"] .win-combobox-search-wrap:focus-within {
+  background: #ffffff;
+  border-bottom-color: var(--accent);
+  box-shadow: inset 0 -1px 0 0 var(--accent);
+}
+
+.win-combobox-search-icon {
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.win-combobox-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.win-combobox-search-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.win-combobox-search-clear {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.win-combobox-search-clear:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+
+:root[data-resolved-theme="light"] .win-combobox-search-clear:hover {
+  background: rgba(15, 23, 42, 0.07);
+}
+
+.win-combobox-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.win-combobox-option {
+  position: relative;
+  width: 100%;
+  padding: 7px 10px 7px 12px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: background-color 0.1s ease;
+}
+
+.win-combobox-option:hover {
+  background: rgba(255, 255, 255, 0.065);
+}
+
+.win-combobox-option.is-selected {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.win-combobox-option.is-selected::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 99px;
+  background: var(--accent);
+}
+
+:root[data-resolved-theme="light"] .win-combobox-option:hover {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+:root[data-resolved-theme="light"] .win-combobox-option.is-selected {
+  background: rgba(15, 23, 42, 0.065);
+}
+
+.win-combobox-option-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.win-combobox-option-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.win-combobox-option-sub {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.win-combobox-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+/* ===== 插件商店：自定义图标、下载量、预览图与富文本功能介绍 ===== */
+.store-plugin-img-icon {
+  display: block;
+  object-fit: contain;
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+.store-detail-sub {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.store-downloads-inline,
+.store-downloads-pill,
+.store-grid-downloads {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.store-grid-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.store-grid-downloads {
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.store-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.store-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.store-preview-head .store-detail-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.store-preview-count {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.store-carousel {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+}
+
+.store-carousel-stage {
+  position: relative;
+  width: 100%;
+  height: 230px;
+  padding: 0;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--stroke-soft);
+  background: var(--layer-sub, var(--control-bg));
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.14s ease;
+}
+
+.store-carousel-stage:hover {
+  border-color: var(--accent);
+}
+
+.store-carousel-stage img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.store-carousel-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke-soft);
+  background: rgba(20, 22, 26, 0.62);
+  backdrop-filter: blur(8px);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.14s ease;
+}
+
+.store-carousel-nav:hover {
+  background: rgba(20, 22, 26, 0.85);
+}
+
+.store-carousel-nav.prev {
+  left: 10px;
+}
+
+.store-carousel-nav.next {
+  right: 10px;
+}
+
+.store-carousel-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.store-carousel-dot {
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: var(--stroke-strong, rgba(128, 128, 128, 0.4));
+  cursor: pointer;
+  transition: width 0.16s ease, background 0.16s ease;
+}
+
+.store-carousel-dot.active {
+  width: 18px;
+  background: var(--accent);
+}
+
+.store-screenshot-zoom {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.56);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.store-carousel-stage:hover .store-screenshot-zoom {
+  opacity: 1;
+}
+
+.store-highlights-block {
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--stroke-soft);
+}
+
+.store-highlights-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.store-highlights-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.store-highlight-check {
+  color: var(--accent);
+  flex-shrink: 0;
+  margin-top: 3px;
+}
+
+.store-rich-desc {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.store-rich-heading {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-top: 2px;
+}
+
+.store-rich-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.store-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--control-bg);
+  border: 1px solid var(--stroke-soft);
+  color: var(--text-primary);
+}
+
+.store-lightbox-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(0, 0, 0, 0.76);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.store-lightbox-content {
+  width: min(680px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.store-lightbox-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: #f4f4f5;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.store-lightbox-close {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.store-lightbox-close:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.store-lightbox-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(15, 15, 18, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  max-height: 380px;
+}
+
+.store-lightbox-img {
+  max-width: 100%;
+  max-height: 380px;
+  object-fit: contain;
+  display: block;
+}
+
+.store-lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.store-lightbox-nav:hover {
+  background: rgba(0, 0, 0, 0.78);
+}
+
+.store-lightbox-nav.is-prev {
+  left: 10px;
+}
+
+.store-lightbox-nav.is-next {
+  right: 10px;
+}
+
+.docked-plugin-icon-img {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  object-fit: contain;
+  flex-shrink: 0;
+  display: block;
+}

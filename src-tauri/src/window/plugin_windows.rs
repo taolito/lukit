@@ -1,0 +1,844 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use serde_json::json;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+
+use crate::error::{LukitError, LukitResult};
+use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
+use crate::plugin::protocol::build_plugin_entry_url;
+use crate::plugin::manifest::PluginWindowSpec;
+use super::chrome::{hide_launcher, strip_windows_nonclient_chrome};
+use super::EVENT_WINDOW_SHOWN;
+use super::focus::{
+    BLUR_CONFIRM_DELAY_MS, is_window_foreground_or_owned,
+    capture_external_foreground_window, ensure_pinned_foreground_tracker, force_activate_window,
+    pinned_plugin_set,
+};
+use super::layout::{
+    build_plugin_window_label, compute_plugin_window_rect_with_layout,
+    find_cursor_monitor_from_app, find_cursor_position_from_app, WindowLayoutSpec,
+    plugin_window_prefix, validate_window_mode, PluginWindowInfo, PluginWindowOptions,
+};
+use super::{
+    now_ms, EVENT_CLIPBOARD_CHANGED, EVENT_PLUGIN_INVALIDATED, EVENT_THEME_CHANGED,
+    MAIN_WINDOW_LABEL, MAX_WINDOWS_PER_PLUGIN, PLUGIN_WIN_PREFIX,
+};
+
+/// 独立插件窗口首次冷创建后的焦点稳定保护期（毫秒）：覆盖 WebView2 子窗口初始化与热键释放时的瞬时假失焦
+pub const PLUGIN_COLD_BLUR_GRACE_MS: u64 = 500;
+/// 独立插件窗口复现显示后的焦点稳定保护期（毫秒）
+pub const PLUGIN_WARM_BLUR_GRACE_MS: u64 = 320;
+/// 独立插件窗口切换快捷键防抖窗口（毫秒）
+const PLUGIN_TOGGLE_DEBOUNCE_MS: u64 = 120;
+
+/// 独立插件窗口失焦隐藏状态表：label -> (hide_on_blur, reusable)
+static PLUGIN_WINDOW_BLUR_STATE: OnceLock<Mutex<HashMap<String, (bool, bool)>>> = OnceLock::new();
+/// 独立插件窗口显示保护期记录：label -> (shown_ms, grace_ms)
+static PLUGIN_WINDOW_SHOWN_STATE: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
+/// 独立插件窗口防抖记录：label -> last_toggle_ms
+static PLUGIN_WINDOW_TOGGLE_STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// 独立插件窗口归属表：label -> plugin_id（供剪贴板广播等跨窗口事件做严格权限隔离）
+static PLUGIN_WINDOW_OWNERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+pub(super) fn plugin_blur_map() -> &'static Mutex<HashMap<String, (bool, bool)>> {
+    PLUGIN_WINDOW_BLUR_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plugin_shown_map() -> &'static Mutex<HashMap<String, (u64, u64)>> {
+    PLUGIN_WINDOW_SHOWN_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plugin_toggle_map() -> &'static Mutex<HashMap<String, u64>> {
+    PLUGIN_WINDOW_TOGGLE_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plugin_owner_map() -> &'static Mutex<HashMap<String, String>> {
+    PLUGIN_WINDOW_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn mark_plugin_window_shown(label: &str, grace_ms: u64) {
+    if let Ok(mut map) = plugin_shown_map().lock() {
+        map.insert(label.to_string(), (now_ms(), grace_ms));
+    }
+}
+
+pub fn is_plugin_window_within_grace(label: &str) -> bool {
+    let Ok(map) = plugin_shown_map().lock() else {
+        return false;
+    };
+    let Some(&(shown_ms, grace_ms)) = map.get(label) else {
+        return false;
+    };
+    now_ms().saturating_sub(shown_ms) < grace_ms
+}
+
+fn should_debounce_plugin_toggle(label: &str) -> bool {
+    let now = now_ms();
+    let Ok(mut map) = plugin_toggle_map().lock() else {
+        return false;
+    };
+    if let Some(&prev) = map.get(label) {
+        if now.saturating_sub(prev) < PLUGIN_TOGGLE_DEBOUNCE_MS {
+            return true;
+        }
+    }
+    map.insert(label.to_string(), now);
+    false
+}
+
+fn clear_plugin_window_tracking(label: &str) {
+    if let Ok(mut map) = plugin_blur_map().lock() {
+        map.remove(label);
+    }
+    if let Ok(mut map) = plugin_shown_map().lock() {
+        map.remove(label);
+    }
+    if let Ok(mut map) = plugin_toggle_map().lock() {
+        map.remove(label);
+    }
+    if let Ok(mut set) = pinned_plugin_set().lock() {
+        set.remove(label);
+    }
+    if let Ok(mut owners) = plugin_owner_map().lock() {
+        owners.remove(label);
+    }
+}
+
+
+/// 向独立插件窗口直接派发与内嵌 iframe 100% 同构的宿主消息（window.postMessage）
+pub fn dispatch_plugin_window_message(win: &WebviewWindow, payload: &serde_json::Value) {
+    if let Ok(serialized) = serde_json::to_string(payload) {
+        let script = format!(
+            "if (typeof window.__lukitDispatchHostMessage === 'function') {{ window.__lukitDispatchHostMessage({serialized}); }} else {{ try {{ window.postMessage({serialized}, '*'); }} catch (_) {{}} }}"
+        );
+        let _ = win.eval(&script);
+    }
+}
+
+fn emit_plugin_window_lifecycle(win: &WebviewWindow, label: &str, state: &str, reason: &str) {
+    let pinned = pinned_plugin_set()
+        .lock()
+        .ok()
+        .map(|s| s.contains(label))
+        .unwrap_or(false);
+    dispatch_plugin_window_message(
+        win,
+        &json!({
+            "type": "lukit:lifecycle",
+            "state": state,
+            "reason": reason,
+            "pinned": pinned,
+        }),
+    );
+}
+
+/// 剪贴板新增记录后主动推送给已授权 clipboardHistory.read 的活跃插件（主界面 + 可见独立窗口）
+pub fn broadcast_clipboard_changed(app: &AppHandle, item_id: &str, kind: &str, updated_at: u64) {
+    let payload = json!({
+        "type": "lukit:clipboard-changed",
+        "id": item_id,
+        "kind": kind,
+        "updatedAt": updated_at,
+    });
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = main_win.emit(EVENT_CLIPBOARD_CHANGED, payload.clone());
+    }
+    let Some(state) = app.try_state::<crate::commands::AppState>() else {
+        return;
+    };
+    let owner_snapshot: Vec<(String, String)> = plugin_owner_map()
+        .lock()
+        .ok()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    for (label, plugin_id) in owner_snapshot {
+        let Some(win) = app.get_webview_window(&label) else {
+            continue;
+        };
+        if !win.is_visible().unwrap_or(false) {
+            continue;
+        }
+        if crate::plugin::gateway::verify_plugin_permission(
+            &state.paths,
+            &plugin_id,
+            "clipboardHistory.read",
+        )
+        .is_ok()
+        {
+            dispatch_plugin_window_message(&win, &payload);
+        }
+    }
+}
+
+pub fn get_plugin_window_pinned(plugin_id: &str, label_opt: Option<&str>) -> bool {
+    let prefix = plugin_window_prefix(plugin_id);
+    let target_label = match label_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) if raw.starts_with(&prefix) => raw.to_string(),
+        Some(raw) => build_plugin_window_label(plugin_id, Some(raw)),
+        None => build_plugin_window_label(plugin_id, None),
+    };
+    plugin_blur_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&target_label).copied())
+        .map(|(hide_on_blur, _)| !hide_on_blur)
+        .unwrap_or(false)
+}
+
+pub fn set_plugin_window_pinned(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+    pinned: bool,
+) -> LukitResult<bool> {
+    validate_plugin_id(plugin_id)?;
+    let prefix = plugin_window_prefix(plugin_id);
+    let target_label = match label_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) if raw.starts_with(&prefix) => raw.to_string(),
+        Some(raw) => build_plugin_window_label(plugin_id, Some(raw)),
+        None => build_plugin_window_label(plugin_id, None),
+    };
+    if !target_label.starts_with(&prefix) {
+        return Err(LukitError::PermissionDenied {
+            plugin_id: plugin_id.to_string(),
+            permission: "window.setPinned(cross-plugin)".to_string(),
+        });
+    }
+    if let Ok(mut map) = plugin_blur_map().lock() {
+        let reusable = map.get(&target_label).map(|(_, r)| *r).unwrap_or(true);
+        map.insert(target_label.clone(), (!pinned, reusable));
+    }
+    if let Ok(mut set) = pinned_plugin_set().lock() {
+        if pinned {
+            set.insert(target_label.clone());
+        } else {
+            set.remove(&target_label);
+        }
+    }
+    if let Some(win) = app.get_webview_window(&target_label) {
+        if pinned {
+            let _ = win.set_always_on_top(true);
+        }
+        dispatch_plugin_window_message(
+            &win,
+            &json!({
+                "type": "lukit:pinned-changed",
+                "pinned": pinned,
+            }),
+        );
+    }
+    if pinned {
+        capture_external_foreground_window();
+        ensure_pinned_foreground_tracker();
+    }
+    Ok(pinned)
+}
+
+/// 将运行时覆盖布局合并到基础 PluginWindowSpec 上（通用能力，供所有插件独立窗口复用）
+
+/// 广播主程序主题与表面材质变更至所有已打开的独立插件窗口
+pub fn broadcast_theme_changed(app: &AppHandle, theme: &str, material: &str) {
+    let payload = json!({
+        "theme": theme,
+        "material": material,
+    });
+    let eval_js = format!(
+        "window.__lukitApplyTheme && window.__lukitApplyTheme({});",
+        payload
+    );
+    for (label, win) in app.webview_windows() {
+        if label.starts_with(PLUGIN_WIN_PREFIX) {
+            let _ = win.emit(EVENT_THEME_CHANGED, payload.clone());
+            let _ = win.eval(&eval_js);
+        }
+    }
+}
+
+
+
+fn build_standalone_init_script(
+    plugin_id: &str,
+    label: &str,
+    mode: &str,
+    feature_code: Option<&str>,
+    theme: &str,
+    material: &str,
+) -> String {
+    let ctx = json!({
+        "pluginId": plugin_id,
+        "label": label,
+        "mode": mode,
+        "featureCode": feature_code,
+    });
+    let initial_theme = json!({
+        "theme": theme,
+        "material": material,
+    });
+    let esc_guard = if mode == "fullscreen-overlay" {
+        r#"
+  window.addEventListener("keydown", function(e) {
+    if (e.key === "Escape") {
+      try {
+        window.__lukitNativeInvoke("window.close", { label: ctx.label });
+      } catch (_) {}
+    }
+  }, true);
+"#
+    } else {
+        ""
+    };
+
+    format!(
+        r#"(function() {{
+  var ctx = {ctx};
+  var themeState = {initial_theme};
+  function resolveTheme(mode) {{
+    if (mode === "light" || mode === "dark") return mode;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }}
+  function buildThemeMsg() {{
+    var resolved = resolveTheme(themeState.theme);
+    return {{
+      type: "lukit:theme",
+      theme: resolved,
+      resolvedTheme: resolved,
+      rawTheme: themeState.theme || "dark",
+      material: themeState.material || "mica"
+    }};
+  }}
+  function publishTheme() {{
+    var msg = buildThemeMsg();
+    window.__LUKIT_THEME__ = msg;
+    if (document.documentElement) {{
+      document.documentElement.setAttribute("data-resolved-theme", msg.resolvedTheme);
+      document.documentElement.setAttribute("data-material", msg.material);
+    }}
+    try {{ window.postMessage(msg, "*"); }} catch (_) {{}}
+  }}
+  window.__lukitDispatchHostMessage = function(msg) {{
+    if (!msg || typeof msg !== "object") return;
+    try {{ window.postMessage(msg, "*"); }} catch (_) {{}}
+  }};
+  window.__lukitApplyTheme = function(next) {{
+    if (next && typeof next === "object") {{
+      if (typeof next.theme === "string") themeState.theme = next.theme;
+      if (typeof next.material === "string") themeState.material = next.material;
+    }}
+    publishTheme();
+  }};
+  if (window.matchMedia) {{
+    try {{
+      window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", function() {{
+        if (themeState.theme === "system") publishTheme();
+      }});
+    }} catch (_) {{}}
+  }}
+  publishTheme();
+  window.addEventListener("DOMContentLoaded", publishTheme, {{ once: true }});
+  window.__LUKIT_STANDALONE__ = ctx;
+  window.__lukitNativeInvoke = function(action, payload) {{
+    if (!window.__TAURI_INTERNALS__ || typeof window.__TAURI_INTERNALS__.invoke !== "function") {{
+      return Promise.reject(new Error("Lukit standalone IPC bridge unavailable"));
+    }}
+    return window.__TAURI_INTERNALS__.invoke("plugin_invoke", {{
+      pluginId: ctx.pluginId,
+      action: action,
+      payload: payload || {{}}
+    }});
+  }};{esc_guard}
+}})();"#,
+    )
+}
+
+pub(super) fn snapshot_window_info(win: &WebviewWindow, mode_hint: &str) -> PluginWindowInfo {
+    let pos = win.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
+    let size = win.outer_size().unwrap_or(PhysicalSize::new(0, 0));
+    let visible = win.is_visible().unwrap_or(false);
+    PluginWindowInfo {
+        label: win.label().to_string(),
+        mode: mode_hint.to_string(),
+        visible,
+        width: size.width,
+        height: size.height,
+        x: pos.x,
+        y: pos.y,
+    }
+}
+
+/// 打开或聚焦插件的独立窗口（支持 fullscreen-overlay / floating / custom）
+pub fn open_plugin_window(
+    app: &AppHandle,
+    plugin_id: &str,
+    opts: PluginWindowOptions,
+) -> LukitResult<PluginWindowInfo> {
+    validate_plugin_id(plugin_id)?;
+    capture_external_foreground_window();
+    let mode = validate_window_mode(&opts.mode)?;
+    let label = build_plugin_window_label(plugin_id, opts.label_suffix.as_deref());
+    let cursor_pos = find_cursor_position_from_app(app);
+
+    // 若同名独立窗口已存在，按配置隐藏主窗并在隐藏态或 cursor 锚点时重定位后可靠置前聚焦
+    if let Some(existing) = app.get_webview_window(&label) {
+        if opts.hide_main_window {
+            let _ = hide_launcher(app);
+        }
+        let is_cursor_anchor = opts
+            .layout
+            .anchor
+            .as_deref()
+            .map(|a| a.trim().eq_ignore_ascii_case("cursor"))
+            .unwrap_or(false);
+        if is_cursor_anchor || !existing.is_visible().unwrap_or(false) {
+            if let Some(mon) = find_cursor_monitor_from_app(app) {
+                let pos = mon.position();
+                let size = mon.size();
+                let work = mon.work_area();
+                let (x, y, width, height) = compute_plugin_window_rect_with_layout(
+                    mode,
+                    pos.x,
+                    pos.y,
+                    size.width,
+                    size.height,
+                    work.position.x,
+                    work.position.y,
+                    work.size.width,
+                    work.size.height,
+                    mon.scale_factor(),
+                    &opts.layout,
+                    cursor_pos,
+                );
+                let _ = existing.set_size(Size::Physical(PhysicalSize::new(width, height)));
+                let _ = existing.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+            }
+        }
+        mark_plugin_window_shown(&label, PLUGIN_WARM_BLUR_GRACE_MS);
+        force_activate_window(&existing);
+        let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
+        emit_plugin_window_lifecycle(&existing, &label, "shown", "open");
+        return Ok(snapshot_window_info(&existing, mode));
+    }
+
+    // 限制单个插件最多同时开启 MAX_WINDOWS_PER_PLUGIN 个独立窗口，防止资源滥用
+    let prefix = plugin_window_prefix(plugin_id);
+    let existing_count = app
+        .webview_windows()
+        .keys()
+        .filter(|k| k.starts_with(&prefix))
+        .count();
+    if existing_count >= MAX_WINDOWS_PER_PLUGIN {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "插件 {plugin_id} 最多同时打开 {MAX_WINDOWS_PER_PLUGIN} 个独立窗口，请先关闭已有窗口"
+        )));
+    }
+
+    if opts.hide_main_window {
+        let _ = hide_launcher(app);
+    }
+
+    let entry_file = if opts.entry.trim().is_empty() {
+        "index.html"
+    } else {
+        opts.entry.trim()
+    };
+    let entry_url_str = build_plugin_entry_url(plugin_id, entry_file);
+    let parsed_url = tauri::Url::parse(&entry_url_str).map_err(|e| {
+        LukitError::InvalidPluginAction(format!("构造插件独立窗口入口 URL 失败：{e}"))
+    })?;
+
+    let (mon_x, mon_y, mon_w, mon_h, work_x, work_y, work_w, work_h, scale) =
+        if let Some(mon) = find_cursor_monitor_from_app(app) {
+            let pos = mon.position();
+            let size = mon.size();
+            let work = mon.work_area();
+            (
+                pos.x,
+                pos.y,
+                size.width,
+                size.height,
+                work.position.x,
+                work.position.y,
+                work.size.width,
+                work.size.height,
+                mon.scale_factor(),
+            )
+        } else {
+            (0, 0, 1920, 1080, 0, 0, 1920, 1040, 1.0)
+        };
+
+    let (x, y, width, height) = compute_plugin_window_rect_with_layout(
+        mode,
+        mon_x,
+        mon_y,
+        mon_w,
+        mon_h,
+        work_x,
+        work_y,
+        work_w,
+        work_h,
+        scale,
+        &opts.layout,
+        cursor_pos,
+    );
+
+    let transparent = match mode {
+        "fullscreen-overlay" => true,
+        _ => opts.transparent.unwrap_or(false),
+    };
+    let always_on_top = match mode {
+        "fullscreen-overlay" | "custom" => opts.always_on_top.unwrap_or(true),
+        _ => opts.always_on_top.unwrap_or(false),
+    };
+    let decorations = match mode {
+        "fullscreen-overlay" => false,
+        "custom" => opts.decorations.unwrap_or(false),
+        _ => opts.decorations.unwrap_or(true),
+    };
+    let resizable = opts.resizable.unwrap_or(mode == "floating");
+    let skip_taskbar = opts.skip_taskbar.unwrap_or(mode != "floating");
+    let shadow = mode != "fullscreen-overlay";
+    let hide_on_blur = opts.hide_on_blur.unwrap_or(false);
+
+    let title = opts
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Lukit · {plugin_id}"));
+
+    let (cur_theme, cur_material) = app
+        .try_state::<crate::commands::AppState>()
+        .and_then(|s| s.config.lock().ok().map(|c| (c.theme.clone(), c.material.clone())))
+        .unwrap_or_else(|| ("dark".to_string(), "mica".to_string()));
+    let init_script = build_standalone_init_script(
+        plugin_id,
+        &label,
+        mode,
+        opts.feature_code.as_deref(),
+        &cur_theme,
+        &cur_material,
+    );
+
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
+        .title(&title)
+        .decorations(decorations)
+        .transparent(transparent)
+        .always_on_top(always_on_top)
+        .skip_taskbar(skip_taskbar)
+        .resizable(resizable)
+        .shadow(shadow)
+        .visible(false)
+        .initialization_script(&init_script);
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(crate::memory::LOW_MEM_BROWSER_ARGS);
+    }
+    let win = builder.build()?;
+    if !decorations {
+        strip_windows_nonclient_chrome(&win);
+    }
+    crate::memory::configure_webview_low_memory(&win);
+
+    let _ = win.set_size(Size::Physical(PhysicalSize::new(width, height)));
+    let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+
+    let reuse_on_blur = opts
+        .reusable
+        .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
+    if let Ok(mut map) = plugin_blur_map().lock() {
+        map.insert(label.clone(), (hide_on_blur, reuse_on_blur));
+    }
+    if let Ok(mut owners) = plugin_owner_map().lock() {
+        owners.insert(label.clone(), plugin_id.to_string());
+    }
+    {
+        let win_clone = win.clone();
+        let label_for_event = label.clone();
+        win.on_window_event(move |event| match event {
+            WindowEvent::Focused(false) => {
+                capture_external_foreground_window();
+                if is_plugin_window_within_grace(&label_for_event) {
+                    return;
+                }
+                let shown_stamp = plugin_shown_map()
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&label_for_event).map(|(ts, _)| *ts))
+                    .unwrap_or(0);
+                let win_check = win_clone.clone();
+                let lbl_check = label_for_event.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(BLUR_CONFIRM_DELAY_MS));
+                    if is_plugin_window_within_grace(&lbl_check) {
+                        return;
+                    }
+                    let current_stamp = plugin_shown_map()
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&lbl_check).map(|(ts, _)| *ts))
+                        .unwrap_or(0);
+                    if current_stamp != shown_stamp {
+                        return;
+                    }
+                    let (should_hide, should_reuse) = plugin_blur_map()
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&lbl_check).copied())
+                        .unwrap_or((false, true));
+                    if !should_hide {
+                        return;
+                    }
+                    let app_h = win_check.app_handle().clone();
+                    let _ = app_h.run_on_main_thread(move || {
+                        if is_plugin_window_within_grace(&lbl_check)
+                            || !win_check.is_visible().unwrap_or(false)
+                            || is_window_foreground_or_owned(&win_check)
+                        {
+                            return;
+                        }
+                        if should_reuse {
+                            emit_plugin_window_lifecycle(&win_check, &lbl_check, "hidden", "blur");
+                            let _ = win_check.hide();
+                        } else {
+                            let _ = win_check.close();
+                        }
+                    });
+                });
+            }
+            WindowEvent::Destroyed => {
+                clear_plugin_window_tracking(&label_for_event);
+            }
+            _ => {}
+        });
+    }
+
+    mark_plugin_window_shown(&label, PLUGIN_COLD_BLUR_GRACE_MS);
+    force_activate_window(&win);
+    let _ = win.emit(EVENT_WINDOW_SHOWN, 0u64);
+
+    Ok(PluginWindowInfo {
+        label,
+        mode: mode.to_string(),
+        visible: true,
+        width,
+        height,
+        x,
+        y,
+    })
+}
+
+/// 关闭指定插件的某个独立窗口或全部独立窗口（严格按插件前缀隔离）
+pub fn close_plugin_windows(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+) -> LukitResult<usize> {
+    validate_plugin_id(plugin_id)?;
+    let prefix = plugin_window_prefix(plugin_id);
+    let mut closed = 0usize;
+
+    if let Some(target_raw) = label_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let target_label = if target_raw.starts_with(&prefix) {
+            target_raw.to_string()
+        } else {
+            build_plugin_window_label(plugin_id, Some(target_raw))
+        };
+        if !target_label.starts_with(&prefix) {
+            return Err(LukitError::PermissionDenied {
+                plugin_id: plugin_id.to_string(),
+                permission: "window.close(cross-plugin)".to_string(),
+            });
+        }
+        if let Some(win) = app.get_webview_window(&target_label) {
+            let _ = win.close();
+            closed += 1;
+        }
+        return Ok(closed);
+    }
+
+    let targets: Vec<WebviewWindow> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| label.starts_with(&prefix))
+        .map(|(_, win)| win)
+        .collect();
+    for win in targets {
+        let _ = win.close();
+        closed += 1;
+    }
+    Ok(closed)
+}
+
+/// 插件安装、覆盖升级、停用或卸载时，销毁该插件已复用的独立窗口并通知主窗口清理 LRU 保活池
+pub fn invalidate_plugin_runtime(app: &AppHandle, plugin_id: &str) {
+    let _ = close_plugin_windows(app, plugin_id, None);
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.emit(EVENT_PLUGIN_INVALIDATED, plugin_id);
+    }
+}
+
+/// 调整指定插件独立窗口的位置与尺寸（逻辑像素）
+pub fn set_plugin_window_bounds(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> LukitResult<PluginWindowInfo> {
+    validate_plugin_id(plugin_id)?;
+    let prefix = plugin_window_prefix(plugin_id);
+    let target_label = match label_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) if raw.starts_with(&prefix) => raw.to_string(),
+        Some(raw) => build_plugin_window_label(plugin_id, Some(raw)),
+        None => build_plugin_window_label(plugin_id, None),
+    };
+
+    let win = app
+        .get_webview_window(&target_label)
+        .ok_or_else(|| LukitError::InvalidPluginAction(format!("未找到插件窗口：{target_label}")))?;
+
+    let scale = win.scale_factor().unwrap_or(1.0);
+    if let (Some(w), Some(h)) = (width, height) {
+        let pw = (w.clamp(160.0, 3840.0) * scale).round() as u32;
+        let ph = (h.clamp(100.0, 2160.0) * scale).round() as u32;
+        win.set_size(Size::Physical(PhysicalSize::new(pw, ph)))?;
+    }
+    if let (Some(lx), Some(ly)) = (x, y) {
+        let px = (lx * scale).round() as i32;
+        let py = (ly * scale).round() as i32;
+        win.set_position(Position::Physical(PhysicalPosition::new(px, py)))?;
+    }
+
+    Ok(snapshot_window_info(&win, "custom"))
+}
+
+/// 列出当前插件已打开的全部独立窗口
+pub fn list_plugin_windows(app: &AppHandle, plugin_id: &str) -> LukitResult<Vec<PluginWindowInfo>> {
+    validate_plugin_id(plugin_id)?;
+    let prefix = plugin_window_prefix(plugin_id);
+    let mut list: Vec<PluginWindowInfo> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| label.starts_with(&prefix))
+        .map(|(_, win)| snapshot_window_info(&win, "standalone"))
+        .collect();
+    list.sort_by(|a, b| a.label.cmp(&b.label));
+    Ok(list)
+}
+
+/// 由全局快捷键或搜索触发：按插件或指定功能切换独立窗口（该目标窗口已开则关，未开则开）
+pub fn toggle_plugin_window_for_manifest(
+    app: &AppHandle,
+    manifest: &PluginManifest,
+    feature_code: Option<&str>,
+    spec: &PluginWindowSpec,
+) -> LukitResult<bool> {
+    let clean_feature = feature_code.map(str::trim).filter(|s| !s.is_empty());
+    let target_label = build_plugin_window_label(&manifest.id, clean_feature);
+    let mode = validate_window_mode(&spec.mode)?;
+    let reusable = spec
+        .reusable
+        .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
+    let layout = WindowLayoutSpec::from_spec(spec);
+
+    if should_debounce_plugin_toggle(&target_label) {
+        return Ok(false);
+    }
+
+    if let Some(existing) = app.get_webview_window(&target_label) {
+        let visible = existing.is_visible().unwrap_or(false);
+        let focused = is_window_foreground_or_owned(&existing);
+        let minimized = existing.is_minimized().unwrap_or(false);
+        // 仅当独立窗口确实可见、未最小化且处于前台聚焦态时才按热键隐藏；若被其他窗口遮挡或失焦，则直接拉起置前
+        if visible && !minimized && focused {
+            if reusable {
+                let _ = set_plugin_window_pinned(app, &manifest.id, Some(&target_label), false);
+                emit_plugin_window_lifecycle(&existing, &target_label, "hidden", "toggle");
+                let _ = existing.hide();
+            } else {
+                let _ = existing.close();
+            }
+            return Ok(false);
+        }
+        capture_external_foreground_window();
+        // 已预热/隐藏的高频独立窗口：直接重定位到当前光标所在屏幕并瞬时显示（免冷启 WebView2）
+        if spec.hide_main_window.unwrap_or(true) {
+            let _ = hide_launcher(app);
+        }
+        let cursor_pos = find_cursor_position_from_app(app);
+        if let Some(mon) = find_cursor_monitor_from_app(app) {
+            let pos = mon.position();
+            let size = mon.size();
+            let work = mon.work_area();
+            let (x, y, width, height) = compute_plugin_window_rect_with_layout(
+                mode,
+                pos.x,
+                pos.y,
+                size.width,
+                size.height,
+                work.position.x,
+                work.position.y,
+                work.size.width,
+                work.size.height,
+                mon.scale_factor(),
+                &layout,
+                cursor_pos,
+            );
+            let _ = existing.set_size(Size::Physical(PhysicalSize::new(width, height)));
+            let _ = existing.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        }
+        mark_plugin_window_shown(&target_label, PLUGIN_WARM_BLUR_GRACE_MS);
+        force_activate_window(&existing);
+        let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
+        emit_plugin_window_lifecycle(&existing, &target_label, "shown", "toggle");
+        return Ok(true);
+    }
+
+    let entry = spec
+        .entry
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if manifest.entry.ends_with(".html") {
+                manifest.entry.clone()
+            } else {
+                "index.html".to_string()
+            }
+        });
+
+    let feature_title = clean_feature
+        .and_then(|fc| manifest.features.iter().find(|f| f.code == fc))
+        .map(|f| {
+            if f.explain.is_empty() {
+                manifest.name.clone()
+            } else {
+                format!("{} · {}", manifest.name, f.explain)
+            }
+        })
+        .unwrap_or_else(|| manifest.name.clone());
+
+    let opts = PluginWindowOptions {
+        mode: mode.to_string(),
+        entry,
+        label_suffix: clean_feature.map(str::to_string),
+        feature_code: clean_feature.map(str::to_string),
+        title: Some(feature_title),
+        layout,
+        transparent: spec.transparent,
+        always_on_top: spec.always_on_top,
+        hide_on_blur: spec.hide_on_blur,
+        hide_main_window: spec.hide_main_window.unwrap_or(true),
+        decorations: spec.decorations,
+        resizable: spec.resizable,
+        skip_taskbar: spec.skip_taskbar,
+        reusable: spec.reusable,
+    };
+
+    open_plugin_window(app, &manifest.id, opts)?;
+    Ok(true)
+}
+
