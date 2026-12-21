@@ -1,0 +1,456 @@
+import React, { useEffect, useState } from "react";
+import {
+  Code2,
+  Palette,
+  Tag,
+  Wrench,
+} from "lucide-react";
+import { FluentIcon, resolveFluentIconKind } from "../FluentIcons";
+import type { LukitConfig } from "../../types/config";
+import type {
+  InstalledPluginFeatureSummary,
+  InstalledPluginPageSummary,
+  InstalledPluginSummary,
+  PluginSettingField,
+  PluginWindowSpec,
+  StorePluginView,
+} from "../../types/store";
+
+export type StoreNavKey = "all" | "installed" | string;
+
+export interface AutoUpdatedPluginInfo {
+  id: string;
+  name: string;
+  fromVersion: string;
+  toVersion: string;
+}
+
+export function parseSemverCore(raw: string): { nums: number[]; isPrerelease: boolean } {
+  const cleaned = raw.trim().replace(/^[vV]/, "").split("+")[0] ?? "";
+  const dashIdx = cleaned.indexOf("-");
+  const core = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+  const isPrerelease = dashIdx >= 0 && cleaned.slice(dashIdx + 1).trim().length > 0;
+  const nums = core.split(".").map((part) => {
+    const m = /^(\d+)/.exec(part);
+    return m ? Number(m[1]) : 0;
+  });
+  return { nums, isPrerelease };
+}
+
+export function isNewerVersion(remote?: string | null, local?: string | null): boolean {
+  const r = (remote ?? "").trim();
+  const l = (local ?? "").trim();
+  if (!r || !l) return false;
+  const rv = parseSemverCore(r);
+  const lv = parseSemverCore(l);
+  const maxLen = Math.max(rv.nums.length, lv.nums.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const a = rv.nums[i] ?? 0;
+    const b = lv.nums[i] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return !rv.isPrerelease && lv.isPrerelease;
+}
+
+export interface UnifiedPluginModel {
+  id: string;
+  name: string;
+  version: string;
+  installedVersion: string | null;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  description: string;
+  detailDescription: string;
+  detailPath: string | null;
+  detailUrl: string | null;
+  iconUrl: string | null;
+  downloads: number | null;
+  screenshots: string[];
+  screenshotThumbs: string[];
+  highlights: string[];
+  homepage: string | null;
+  author: string;
+  category: string;
+  size: string;
+  cmds: string[];
+  regexCmds: string[];
+  permissions: string[];
+  sourceName: string;
+  downloadUrl: string;
+  sha256: string;
+  installed: boolean;
+  enabled: boolean;
+  defaultFeatureCode: string;
+  settingsSchema: PluginSettingField[];
+  hasSidecar: boolean;
+  windowMode: PluginWindowSpec | null;
+  suggestedShortcut: string | null;
+  settingsEntry: string | null;
+  boundShortcut: string | null;
+  features: InstalledPluginFeatureSummary[];
+  pages: InstalledPluginPageSummary[];
+  remoteEntry: StorePluginView | null;
+}
+
+export interface LocalImportResult {
+  canceled: boolean;
+  upgraded: boolean;
+  plugin: InstalledPluginSummary | null;
+}
+
+export interface PluginStoreViewProps {
+  filterQuery: string;
+  onOpenPlugin: (pluginId: string, featureCode?: string) => void;
+  onOpenPluginSettings?: (pluginId: string) => void;
+  onConfigUpdated?: (next: LukitConfig) => void;
+}
+
+export const BUILTIN_CATEGORIES: Array<{
+  id: string;
+  label: string;
+}> = [
+  { id: "dev", label: "开发效率" },
+  { id: "productivity", label: "效率工具" },
+  { id: "design", label: "视觉设计" },
+];
+
+export const CATEGORY_LABELS: Record<string, string> = {
+  dev: "开发效率",
+  productivity: "效率工具",
+  design: "视觉设计",
+};
+
+export const PERMISSION_DESCRIPTIONS: Record<
+  string,
+  { title: string; desc: string }
+> = {
+  "clipboard.read": {
+    title: "读取剪贴板",
+    desc: "读取当前系统剪贴板中的文本内容",
+  },
+  "clipboard.write": {
+    title: "写入剪贴板",
+    desc: "将处理结果或文本一键复制到系统剪贴板",
+  },
+  "clipboard.readImage": {
+    title: "读取剪贴板图片",
+    desc: "获取当前系统剪贴板中的 PNG 图片数据",
+  },
+  "clipboard.writeImage": {
+    title: "写入剪贴板图片",
+    desc: "将生成的二维码或处理后的图片复制到系统剪贴板",
+  },
+  "dialog.openFile": {
+    title: "打开文件对话框",
+    desc: "弹出系统文件选择器并读取用户显式选中的文件",
+  },
+  "dialog.saveFile": {
+    title: "保存文件对话框",
+    desc: "弹出系统保存对话框并将数据安全写入用户选定路径",
+  },
+  "shell.openExternal": {
+    title: "打开外部链接",
+    desc: "使用默认浏览器或应用打开 http/https/mailto 链接",
+  },
+  "shell.revealInExplorer": {
+    title: "定位本地文件",
+    desc: "在系统文件管理器中打开并高亮指定文件",
+  },
+  "window.create": {
+    title: "打开独立插件窗口",
+    desc: "创建自定义工具窗（custom）或悬浮窗（floating）等独立窗口（最多 2 个）",
+  },
+  "window.overlay": {
+    title: "全屏透明覆盖层",
+    desc: "创建覆盖当前显示器的无边框透明置顶遮罩（用于截图选区、屏幕取色等，Esc 强制退出）",
+  },
+  "window.hideAndPaste": {
+    title: "隐藏并自动粘贴",
+    desc: "隐藏主窗口或独立插件窗口并向此前焦点应用模拟发送粘贴快捷键",
+  },
+  "clipboardHistory.read": {
+    title: "读取剪贴板历史",
+    desc: "查询、搜索和读取宿主后台记录的剪贴板历史文本与图片",
+  },
+  "clipboardHistory.write": {
+    title: "管理剪贴板历史",
+    desc: "置顶、删除或清空本地剪贴板历史条目",
+  },
+  "storage.read": {
+    title: "读取私有二进制存储",
+    desc: "读取插件沙箱 blobs 目录下的本地图片或二进制缓存",
+  },
+  "storage.write": {
+    title: "写入私有二进制存储",
+    desc: "在插件沙箱 blobs 目录下保存或清理本地二进制缓存（限 50 MB）",
+  },
+  "screen.capture": {
+    title: "屏幕截图",
+    desc: "截取当前屏幕或指定区域图像用于扫码、识别或标注",
+  },
+  "secrets.use": {
+    title: "使用托管凭证占位符",
+    desc: "在 http.fetch 中使用 {{secret:key}} 占位符，由宿主自动注入且不暴露明文",
+  },
+  "secrets.manage": {
+    title: "请求宿主录入/删除凭证",
+    desc: "唤起宿主原生加密录入框保存凭证至本地保险库",
+  },
+  "secrets.read": {
+    title: "读取托管凭证明文（高权限）",
+    desc: "允许该插件直接读取其名下在宿主保险库中托管的明文凭证",
+  },
+  "sidecar.exec": {
+    title: "运行原生 Sidecar 扩展",
+    desc: "通过受控 JSON-RPC 2.0 协议调用插件自带的 bin/ 本地可执行程序",
+  },
+  "fs.read": {
+    title: "读取私有数据",
+    desc: "读取该插件沙箱目录内的本地 data.json 配置",
+  },
+  "fs.write": {
+    title: "写入私有数据",
+    desc: "保存该插件沙箱目录内的本地 data.json 配置",
+  },
+  "sync.read": {
+    title: "读取云同步配置",
+    desc: "读取参与 WebDAV 跨设备同步的插件配置",
+  },
+  "sync.write": {
+    title: "写入云同步配置",
+    desc: "写入受容量上限约束的 WebDAV 可同步配置",
+  },
+  crypto: {
+    title: "隐私字段加解密",
+    desc: "通过宿主 AES-256-GCM 统一入口自动加解密敏感信息",
+  },
+  "shell.exec": {
+    title: "执行系统命令",
+    desc: "在受控权限网关下调用指定的本机命令行程序",
+  },
+};
+
+export function inferCategory(
+  rawCategory: string | undefined,
+  id: string,
+  name: string,
+  desc: string,
+  cmds: string[]
+): string {
+  const trimmed = rawCategory?.trim().toLowerCase();
+  if (trimmed) return trimmed;
+  const hay = `${id} ${name} ${desc} ${cmds.join(" ")}`.toLowerCase();
+  if (
+    hay.includes("json") ||
+    hay.includes("code") ||
+    hay.includes("dev") ||
+    hay.includes("regex") ||
+    hay.includes("api") ||
+    hay.includes("git") ||
+    hay.includes("base64") ||
+    hay.includes("uuid") ||
+    hay.includes("hash")
+  ) {
+    return "dev";
+  }
+  if (
+    hay.includes("color") ||
+    hay.includes("design") ||
+    hay.includes("svg") ||
+    hay.includes("icon") ||
+    hay.includes("image") ||
+    hay.includes("取色") ||
+    hay.includes("设计")
+  ) {
+    return "design";
+  }
+  return "productivity";
+}
+
+export function getCategoryLabel(cat: string): string {
+  return CATEGORY_LABELS[cat] || cat;
+}
+
+export function renderCategoryIcon(cat: string) {
+  if (cat === "dev") return <Code2 size={15} />;
+  if (cat === "productivity") return <Wrench size={15} />;
+  if (cat === "design") return <Palette size={15} />;
+  return <Tag size={15} />;
+}
+
+export function formatShaPreview(sha: string): string {
+  if (!sha) return "本地内置插件";
+  if (sha.length <= 20) return sha;
+  return `${sha.slice(0, 12)}…${sha.slice(-8)}`;
+}
+
+
+export function isSafeImageUrl(raw?: string | null): raw is string {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.startsWith("https://") ||
+    lower.startsWith("http://plugin.localhost/") ||
+    lower.startsWith("plugin://") ||
+    lower.startsWith("http://storemedia.localhost/") ||
+    lower.startsWith("storemedia://") ||
+    lower.startsWith("data:image/")
+  );
+}
+
+export function formatDownloads(count: number): string {
+  if (!Number.isFinite(count) || count < 0) return "0";
+  if (count >= 10000) {
+    return `${(count / 10000).toFixed(1).replace(/\.0$/, "")}万`;
+  }
+  return count.toLocaleString("zh-CN");
+}
+
+export function renderInlineRichText(text: string): React.ReactNode[] {
+  const parts: React.ReactNode[] = [];
+  const tokenRe = /\*\*([^*]+)\*\*|`([^`]+)`/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parts.push(text.slice(lastIdx, match.index));
+    }
+    if (match[1] !== undefined) {
+      parts.push(<strong key={`b-${key++}`}>{match[1]}</strong>);
+    } else if (match[2] !== undefined) {
+      parts.push(
+        <code key={`c-${key++}`} className="store-inline-code">
+          {match[2]}
+        </code>
+      );
+    }
+    lastIdx = match.index + match[0].length;
+  }
+  if (lastIdx < text.length) {
+    parts.push(text.slice(lastIdx));
+  }
+  return parts;
+}
+
+export function renderRichDescription(raw: string): React.ReactNode {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const blocks: React.ReactNode[] = [];
+  let listType: "ul" | "ol" | null = null;
+  let listItems: React.ReactNode[] = [];
+  let paraLines: string[] = [];
+  let blockKey = 0;
+
+  const flushList = () => {
+    if (!listType || listItems.length === 0) return;
+    if (listType === "ul") {
+      blocks.push(
+        <ul key={`ul-${blockKey++}`} className="store-rich-list">
+          {listItems}
+        </ul>
+      );
+    } else {
+      blocks.push(
+        <ol key={`ol-${blockKey++}`} className="store-rich-list is-ordered">
+          {listItems}
+        </ol>
+      );
+    }
+    listType = null;
+    listItems = [];
+  };
+
+  const flushPara = () => {
+    if (paraLines.length === 0) return;
+    blocks.push(
+      <p key={`p-${blockKey++}`} className="store-detail-body-text">
+        {paraLines.map((ln, idx) => (
+          <React.Fragment key={idx}>
+            {idx > 0 && <br />}
+            {renderInlineRichText(ln)}
+          </React.Fragment>
+        ))}
+      </p>
+    );
+    paraLines = [];
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    const headingMatch = line.match(/^#{1,3}\s+(.+)$/);
+    if (headingMatch) {
+      flushPara();
+      flushList();
+      blocks.push(
+        <div key={`h-${blockKey++}`} className="store-rich-heading">
+          {renderInlineRichText(headingMatch[1])}
+        </div>
+      );
+      continue;
+    }
+    const ulMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      flushPara();
+      if (listType !== "ul") {
+        flushList();
+        listType = "ul";
+      }
+      listItems.push(
+        <li key={`li-${listItems.length}`}>{renderInlineRichText(ulMatch[1])}</li>
+      );
+      continue;
+    }
+    const olMatch = line.match(/^\d+[.)]\s+(.+)$/);
+    if (olMatch) {
+      flushPara();
+      if (listType !== "ol") {
+        flushList();
+        listType = "ol";
+      }
+      listItems.push(
+        <li key={`li-${listItems.length}`}>{renderInlineRichText(olMatch[1])}</li>
+      );
+      continue;
+    }
+    flushList();
+    paraLines.push(line);
+  }
+  flushPara();
+  flushList();
+
+  return <div className="store-rich-desc">{blocks}</div>;
+}
+
+export const PluginIconView: React.FC<{
+  iconUrl: string | null;
+  name: string;
+  fallbackKind: ReturnType<typeof resolveFluentIconKind>;
+  size: number;
+}> = ({ iconUrl, name, fallbackKind, size }) => {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [iconUrl]);
+
+  if (isSafeImageUrl(iconUrl) && !failed) {
+    return (
+      <img
+        src={iconUrl}
+        alt={name}
+        className="store-plugin-img-icon"
+        style={{ width: size, height: size }}
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+  return <FluentIcon kind={fallbackKind} size={size} />;
+};
+

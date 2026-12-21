@@ -1,0 +1,861 @@
+import React from "react";
+import type { FluentIconKind } from "../FluentIcons";
+import {
+  AppWindow,
+  ArrowLeft,
+  ArrowUpCircle,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  Image as ImageIcon,
+  Keyboard,
+  ShieldCheck,
+  SlidersHorizontal,
+  ZoomIn,
+} from "lucide-react";
+import { formatWindowModeLabel } from "../../utils/shortcuts";
+import type {
+  InstalledPluginPageSummary,
+  PluginSettingsPayload,
+} from "../../types/store";
+import {
+  PERMISSION_DESCRIPTIONS,
+  PluginIconView,
+  formatDownloads,
+  formatShaPreview,
+  getCategoryLabel,
+  renderInlineRichText,
+  renderRichDescription,
+  type UnifiedPluginModel,
+} from "./helpers";
+
+export interface PluginDetailViewProps {
+  selectedPlugin: UnifiedPluginModel;
+  loadingDetail: boolean;
+  installingIds: Record<string, boolean>;
+  togglingId: string | null;
+  uninstallingId: string | null;
+  confirmUninstallId: string | null;
+  setConfirmUninstallId: React.Dispatch<React.SetStateAction<string | null>>;
+  confirmDisableId: string | null;
+  setConfirmDisableId: React.Dispatch<React.SetStateAction<string | null>>;
+  setSelectedPluginId: React.Dispatch<React.SetStateAction<string | null>>;
+  setCarouselIndex: React.Dispatch<React.SetStateAction<number>>;
+  setLightboxIndex: React.Dispatch<React.SetStateAction<number | null>>;
+  setFailedScreenshots: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
+  pluginSettings: PluginSettingsPayload | null;
+  settingsDraft: Record<string, unknown>;
+  setSettingsDraft: React.Dispatch<React.SetStateAction<Record<string, unknown>>>;
+  savingSettings: boolean;
+  recordingShortcutTarget: {
+    pluginId: string;
+    featureCode?: string | null;
+    openMode?: "main" | "window" | null;
+    label: string;
+  } | null;
+  setRecordingShortcutTarget: React.Dispatch<
+    React.SetStateAction<{
+      pluginId: string;
+      featureCode?: string | null;
+      openMode?: "main" | "window" | null;
+      label: string;
+    } | null>
+  >;
+  savingShortcut: boolean;
+  effectiveDetailDescription: string;
+  effectiveHighlights: string[];
+  validScreenshotPairs: Array<{ full: string; thumb: string }>;
+  validScreenshots: string[];
+  activeCarouselIndex: number;
+  onOpenPlugin: (pluginId: string, featureCode?: string) => void;
+  onOpenPluginSettings?: (pluginId: string) => void;
+  handleSavePluginSettings: (e: React.FormEvent) => Promise<void>;
+  handleBindPluginShortcut: (
+    pluginId: string,
+    displayLabel: string,
+    hotkey: string | null,
+    featureCode?: string | null,
+    openMode?: "main" | "window" | null
+  ) => Promise<void>;
+  handleInstall: (plugin: UnifiedPluginModel, e?: React.MouseEvent) => Promise<void>;
+  formatInstallLabel: (pluginId: string, compact?: boolean) => string;
+  handleToggleEnabled: (plugin: UnifiedPluginModel) => Promise<void>;
+  handleConfirmUninstall: (plugin: UnifiedPluginModel) => Promise<void>;
+  resolvePluginIcon: (p: UnifiedPluginModel) => FluentIconKind;
+}
+
+export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
+  selectedPlugin,
+  loadingDetail,
+  installingIds,
+  togglingId,
+  uninstallingId,
+  confirmUninstallId,
+  setConfirmUninstallId,
+  confirmDisableId,
+  setConfirmDisableId,
+  setSelectedPluginId,
+  setCarouselIndex,
+  setLightboxIndex,
+  setFailedScreenshots,
+  pluginSettings,
+  settingsDraft,
+  setSettingsDraft,
+  savingSettings,
+  recordingShortcutTarget,
+  setRecordingShortcutTarget,
+  savingShortcut,
+  effectiveDetailDescription,
+  effectiveHighlights,
+  validScreenshotPairs,
+  validScreenshots,
+  activeCarouselIndex,
+  onOpenPlugin,
+  onOpenPluginSettings,
+  handleSavePluginSettings,
+  handleBindPluginShortcut,
+  handleInstall,
+  formatInstallLabel,
+  handleToggleEnabled,
+  handleConfirmUninstall,
+  resolvePluginIcon,
+}) => {
+  return (
+          <div className="store-detail-view">
+            <div className="store-detail-topbar">
+              <button
+                type="button"
+                className="fluent-btn"
+                onClick={() => {
+                  setSelectedPluginId(null);
+                  setConfirmUninstallId(null);
+                  setConfirmDisableId(null);
+                }}
+              >
+                <ArrowLeft size={13} />
+                <span>返回列表</span>
+              </button>
+
+              <div className="store-detail-badges">
+                <span className="store-pill">
+                  {getCategoryLabel(selectedPlugin.category)}
+                </span>
+                <span className="store-verified-badge">
+                  <ShieldCheck size={12} />
+                  <span>SHA-256 已校验</span>
+                </span>
+              </div>
+            </div>
+
+            <div className="fluent-card store-detail-hero">
+              <div className="store-detail-hero-left">
+                <div className="store-detail-icon">
+                  <PluginIconView
+                    iconUrl={selectedPlugin.iconUrl}
+                    name={selectedPlugin.name}
+                    fallbackKind={resolvePluginIcon(selectedPlugin)}
+                    size={48}
+                  />
+                </div>
+                <div className="store-detail-meta">
+                  <div className="store-detail-title-row">
+                    <h3>{selectedPlugin.name}</h3>
+                    <span className="store-pill">
+                      v{selectedPlugin.installed && selectedPlugin.installedVersion
+                        ? selectedPlugin.installedVersion
+                        : selectedPlugin.version}
+                    </span>
+                    {selectedPlugin.installed &&
+                      selectedPlugin.hasUpdate &&
+                      selectedPlugin.latestVersion && (
+                        <span className="store-pill is-update">
+                          可更新至 v{selectedPlugin.latestVersion}
+                        </span>
+                      )}
+                  </div>
+                  <div className="store-detail-sub">
+                    <span>@{selectedPlugin.author}</span>
+                    <span>·</span>
+                    <span>{selectedPlugin.size}</span>
+                    {selectedPlugin.downloads !== null && (
+                      <>
+                        <span>·</span>
+                        <span className="store-downloads-inline">
+                          <Download size={11} />
+                          <span>{formatDownloads(selectedPlugin.downloads)} 次下载</span>
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="store-detail-actions">
+                {!selectedPlugin.installed ? (
+                  <button
+                    type="button"
+                    className="fluent-btn primary"
+                    disabled={Boolean(installingIds[selectedPlugin.id])}
+                    onClick={() => handleInstall(selectedPlugin)}
+                  >
+                    <Download size={13} />
+                    <span>
+                      {Boolean(installingIds[selectedPlugin.id])
+                        ? formatInstallLabel(selectedPlugin.id, false)
+                        : "获取并安装"}
+                    </span>
+                  </button>
+                ) : (
+                  <>
+                    {selectedPlugin.hasUpdate && selectedPlugin.remoteEntry && (
+                      <button
+                        type="button"
+                        className="fluent-btn primary"
+                        disabled={Boolean(installingIds[selectedPlugin.id])}
+                        onClick={() => handleInstall(selectedPlugin)}
+                      >
+                        <ArrowUpCircle size={13} />
+                        <span>
+                          {Boolean(installingIds[selectedPlugin.id])
+                            ? formatInstallLabel(selectedPlugin.id, false)
+                            : selectedPlugin.latestVersion
+                            ? `更新至 v${selectedPlugin.latestVersion}`
+                            : "更新"}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={
+                        selectedPlugin.hasUpdate && selectedPlugin.remoteEntry
+                          ? "fluent-btn"
+                          : "fluent-btn primary"
+                      }
+                      disabled={!selectedPlugin.enabled}
+                      title={
+                        selectedPlugin.enabled
+                          ? "打开并停靠至顶部输入框"
+                          : "请先启用该插件"
+                      }
+                      onClick={() =>
+                        onOpenPlugin(
+                          selectedPlugin.id,
+                          selectedPlugin.defaultFeatureCode
+                        )
+                      }
+                    >
+                      <ExternalLink size={13} />
+                      <span>打开</span>
+                    </button>
+                    {selectedPlugin.settingsEntry && onOpenPluginSettings && (
+                      <button
+                        type="button"
+                        className="fluent-btn"
+                        disabled={!selectedPlugin.enabled}
+                        title={
+                          selectedPlugin.enabled
+                            ? "打开该插件提供的独立设置页面"
+                            : "请先启用该插件"
+                        }
+                        onClick={() => onOpenPluginSettings(selectedPlugin.id)}
+                      >
+                        <SlidersHorizontal size={13} />
+                        <span>插件设置</span>
+                      </button>
+                    )}
+                    {selectedPlugin.enabled &&
+                    confirmDisableId === selectedPlugin.id ? (
+                      <div className="uninstall-confirm-group">
+                        <button
+                          type="button"
+                          className="fluent-btn warn-solid"
+                          disabled={togglingId === selectedPlugin.id}
+                          onClick={() => handleToggleEnabled(selectedPlugin)}
+                        >
+                          {togglingId === selectedPlugin.id
+                            ? "禁用中..."
+                            : "确认禁用"}
+                        </button>
+                        <button
+                          type="button"
+                          className="fluent-btn"
+                          onClick={() => setConfirmDisableId(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="fluent-btn"
+                        disabled={togglingId === selectedPlugin.id}
+                        onClick={() => {
+                          if (selectedPlugin.enabled) {
+                            setConfirmUninstallId(null);
+                            setConfirmDisableId(selectedPlugin.id);
+                          } else {
+                            handleToggleEnabled(selectedPlugin);
+                          }
+                        }}
+                      >
+                        <span>
+                          {selectedPlugin.enabled ? "禁用" : "启用插件"}
+                        </span>
+                      </button>
+                    )}
+
+                    {confirmUninstallId === selectedPlugin.id ? (
+                      <div className="uninstall-confirm-group">
+                        <button
+                          type="button"
+                          className="fluent-btn danger-solid"
+                          disabled={uninstallingId === selectedPlugin.id}
+                          onClick={() => handleConfirmUninstall(selectedPlugin)}
+                        >
+                          {uninstallingId === selectedPlugin.id
+                            ? "卸载中..."
+                            : "确认卸载"}
+                        </button>
+                        <button
+                          type="button"
+                          className="fluent-btn"
+                          onClick={() => setConfirmUninstallId(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="text-danger-btn"
+                        onClick={() => { setConfirmDisableId(null); setConfirmUninstallId(selectedPlugin.id); }}
+                      >
+                        卸载
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {validScreenshots.length > 0 && (
+              <div className="fluent-card store-detail-card store-preview-card">
+                <div className="store-preview-head">
+                  <div className="store-detail-card-title" style={{ marginBottom: 0 }}>
+                    <ImageIcon size={13} />
+                    <span>功能预览</span>
+                  </div>
+                  <span className="store-preview-count">
+                    {activeCarouselIndex + 1} / {validScreenshots.length} · 点击放大
+                  </span>
+                </div>
+                <div className="store-carousel">
+                  {validScreenshots.length > 1 && (
+                    <button
+                      type="button"
+                      className="store-carousel-nav prev"
+                      aria-label="上一张预览图"
+                      onClick={() =>
+                        setCarouselIndex(
+                          (activeCarouselIndex - 1 + validScreenshots.length) %
+                            validScreenshots.length
+                        )
+                      }
+                    >
+                      <ChevronLeft size={16} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="store-carousel-stage"
+                    onClick={() => setLightboxIndex(activeCarouselIndex)}
+                    title={`点击查看大图 (${activeCarouselIndex + 1}/${validScreenshots.length})`}
+                  >
+                    <img
+                      key={validScreenshotPairs[activeCarouselIndex]?.thumb}
+                      src={validScreenshotPairs[activeCarouselIndex]?.thumb}
+                      alt={`${selectedPlugin.name} 预览图 ${activeCarouselIndex + 1}`}
+                      loading="lazy"
+                      decoding="async"
+                      onError={() => {
+                        const pair = validScreenshotPairs[activeCarouselIndex];
+                        if (pair?.thumb) {
+                          setFailedScreenshots((prev) => ({
+                            ...prev,
+                            [pair.thumb]: true,
+                          }));
+                        }
+                      }}
+                    />
+                    <span className="store-screenshot-zoom">
+                      <ZoomIn size={13} />
+                    </span>
+                  </button>
+                  {validScreenshots.length > 1 && (
+                    <button
+                      type="button"
+                      className="store-carousel-nav next"
+                      aria-label="下一张预览图"
+                      onClick={() =>
+                        setCarouselIndex(
+                          (activeCarouselIndex + 1) % validScreenshots.length
+                        )
+                      }
+                    >
+                      <ChevronRight size={16} />
+                    </button>
+                  )}
+                </div>
+                {validScreenshots.length > 1 && (
+                  <div className="store-carousel-dots" role="tablist" aria-label="预览图切换">
+                    {validScreenshots.map((url, idx) => (
+                      <button
+                        key={`${url}-${idx}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={idx === activeCarouselIndex}
+                        aria-label={`切换到第 ${idx + 1} 张预览图`}
+                        className={`store-carousel-dot${idx === activeCarouselIndex ? " active" : ""}`}
+                        onClick={() => setCarouselIndex(idx)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="store-detail-columns">
+              {/* 左栏：核心亮点 + 功能介绍 + 触发指令 */}
+              <div className="fluent-card store-detail-card">
+                {effectiveHighlights.length > 0 && (
+                  <div className="store-highlights-block">
+                    <div className="store-detail-card-title">核心亮点</div>
+                    <ul className="store-highlights-list">
+                      {effectiveHighlights.map((hl, idx) => (
+                        <li key={idx}>
+                          <Check size={12} className="store-highlight-check" />
+                          <span>{renderInlineRichText(hl)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                <div className="store-detail-card-title">
+                  功能介绍
+                  {loadingDetail && (
+                    <span
+                      style={{
+                        marginLeft: 8,
+                        fontSize: 11,
+                        fontWeight: 400,
+                        color: "var(--text-tertiary)",
+                      }}
+                    >
+                      加载完整详情中...
+                    </span>
+                  )}
+                </div>
+                {renderRichDescription(effectiveDetailDescription)}
+
+                <div
+                  className="store-detail-card-title"
+                  style={{ marginTop: 14 }}
+                >
+                  触发指令
+                </div>
+                {selectedPlugin.cmds.length === 0 &&
+                selectedPlugin.regexCmds.length === 0 ? (
+                  <div className="store-muted-hint">
+                    通过插件名称「{selectedPlugin.name}」搜索即可呼出
+                  </div>
+                ) : (
+                  <div className="store-trigger-list">
+                    {selectedPlugin.cmds.map((cmd) => (
+                      <span key={cmd} className="kbd-chip">
+                        {cmd}
+                      </span>
+                    ))}
+                    {selectedPlugin.regexCmds.map((rx, idx) => (
+                      <span
+                        key={`rx-${idx}`}
+                        className="regex-chip"
+                        title={`正则自动匹配：${rx}`}
+                      >
+                        /{rx}/
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 右栏：沙箱权限声明 + 来源与哈希 */}
+              <div className="fluent-card store-detail-card">
+                <div className="store-detail-card-title">沙箱权限声明</div>
+                {selectedPlugin.permissions.length === 0 ? (
+                  <div className="store-muted-hint">
+                    无需敏感系统权限，运行在纯静态沙箱内
+                  </div>
+                ) : (
+                  <ul className="store-perm-list">
+                    {selectedPlugin.permissions.map((perm) => {
+                      const info =
+                        PERMISSION_DESCRIPTIONS[perm] ||
+                        (perm.startsWith("http.fetch:")
+                          ? {
+                              title: `网络请求 (${perm.slice("http.fetch:".length)})`,
+                              desc: "通过宿主代理向该白名单域名发起 HTTP/HTTPS 请求",
+                            }
+                          : {
+                              title: perm,
+                              desc: "自定义插件声明权限",
+                            });
+                      return (
+                        <li key={perm} className="store-perm-item">
+                          <ShieldCheck size={13} className="store-perm-icon" />
+                          <div>
+                            <div className="store-perm-name">{info.title}</div>
+                            <div className="store-perm-desc">{info.desc}</div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                <div className="store-detail-source-footer">
+                  <div className="store-source-line">
+                    <span>来源仓库</span>
+                    <strong>{selectedPlugin.sourceName}</strong>
+                  </div>
+                  <div className="store-source-line">
+                    <span>SHA-256</span>
+                    <code title={selectedPlugin.sha256}>
+                      {formatShaPreview(selectedPlugin.sha256)}
+                    </code>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {selectedPlugin.installed && (() => {
+              const declaredPages: InstalledPluginPageSummary[] =
+                selectedPlugin.pages.length > 0
+                  ? selectedPlugin.pages
+                  : [
+                      {
+                        id: "main",
+                        title: "主界面",
+                        kind: "main",
+                        default: true,
+                        allowShortcut: true,
+                        suggestedShortcut: selectedPlugin.suggestedShortcut,
+                        boundShortcut: selectedPlugin.boundShortcut,
+                      },
+                    ];
+              const bindablePages = declaredPages.filter((p) => p.allowShortcut);
+              const hasWindowPage = declaredPages.some((p) => p.kind === "window");
+              return (
+                <div className="fluent-card store-settings-card">
+                  <div className="store-pane-header">
+                    <div
+                      className="store-detail-card-title"
+                      style={{ display: "flex", alignItems: "center", gap: 6 }}
+                    >
+                      <Keyboard size={14} />
+                      <span>页面全局快捷键</span>
+                    </div>
+                    <span
+                      className="store-pill"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      <AppWindow size={11} />
+                      {hasWindowPage
+                        ? `共 ${declaredPages.length} 个声明页面（含独立窗口）`
+                        : declaredPages.length > 1
+                        ? `共 ${declaredPages.length} 个主界面页面`
+                        : "仅主界面"}
+                    </span>
+                  </div>
+
+                  {bindablePages.length === 0 ? (
+                    <div className="store-muted-hint">
+                      该插件未声明可绑定快捷键的页面。
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      {bindablePages.map((page) => {
+                        const isRec =
+                          recordingShortcutTarget?.pluginId === selectedPlugin.id &&
+                          recordingShortcutTarget?.featureCode === page.id;
+                        const pageLabel = `${selectedPlugin.name} · ${page.title}`;
+                        const modeBadge =
+                          page.kind === "window"
+                            ? page.windowMode
+                              ? formatWindowModeLabel(page.windowMode)
+                              : "独立窗口"
+                            : page.route
+                            ? `主界面 · ${page.route}`
+                            : "主界面";
+                        return (
+                          <div
+                            key={page.id}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              flexWrap: "wrap",
+                              padding: "8px 10px",
+                              borderRadius: 9,
+                              background: "var(--layer-sub)",
+                              border: "1px solid var(--stroke-soft)",
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 3,
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  flexWrap: "wrap",
+                                  fontSize: 12.5,
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                <span style={{ fontWeight: 500 }}>{page.title}</span>
+                                <code
+                                  style={{
+                                    fontSize: 11,
+                                    color: "var(--text-tertiary)",
+                                  }}
+                                >
+                                  {page.id}
+                                </code>
+                                <span className="store-pill">{modeBadge}</span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: "var(--text-tertiary)",
+                                }}
+                              >
+                                热键：
+                                {page.boundShortcut ? (
+                                  <span
+                                    className="kbd-chip"
+                                    style={{ marginLeft: 4, fontWeight: 600 }}
+                                  >
+                                    {page.boundShortcut}
+                                  </span>
+                                ) : (
+                                  <span style={{ marginLeft: 4 }}>未绑定</span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className={
+                                  isRec ? "fluent-btn primary" : "fluent-btn"
+                                }
+                                disabled={savingShortcut || !selectedPlugin.enabled}
+                                onClick={() =>
+                                  setRecordingShortcutTarget((prev) =>
+                                    prev?.pluginId === selectedPlugin.id &&
+                                    prev.featureCode === page.id
+                                      ? null
+                                      : {
+                                          pluginId: selectedPlugin.id,
+                                          featureCode: page.id,
+                                          openMode: page.kind,
+                                          label: pageLabel,
+                                        }
+                                  )
+                                }
+                              >
+                                {isRec
+                                  ? "请按下组合键（Esc 取消）..."
+                                  : page.boundShortcut
+                                  ? "重新录制"
+                                  : "录制快捷键"}
+                              </button>
+                              {page.suggestedShortcut &&
+                                page.suggestedShortcut !== page.boundShortcut && (
+                                  <button
+                                    type="button"
+                                    className="fluent-btn"
+                                    disabled={
+                                      savingShortcut || !selectedPlugin.enabled
+                                    }
+                                    onClick={() =>
+                                      handleBindPluginShortcut(
+                                        selectedPlugin.id,
+                                        pageLabel,
+                                        page.suggestedShortcut ?? null,
+                                        page.id,
+                                        page.kind
+                                      )
+                                    }
+                                  >
+                                    采用推荐 ({page.suggestedShortcut})
+                                  </button>
+                                )}
+                              {page.boundShortcut && (
+                                <button
+                                  type="button"
+                                  className="text-danger-btn"
+                                  disabled={savingShortcut}
+                                  onClick={() =>
+                                    handleBindPluginShortcut(
+                                      selectedPlugin.id,
+                                      pageLabel,
+                                      null,
+                                      page.id,
+                                      page.kind
+                                    )
+                                  }
+                                >
+                                  清除
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {pluginSettings && pluginSettings.schema.length > 0 && (
+              <form
+                className="fluent-card store-settings-card"
+                onSubmit={handleSavePluginSettings}
+              >
+                <div className="store-pane-header">
+                  <div className="store-detail-card-title">
+                    插件配置（声明式表单）
+                  </div>
+                  <button
+                    type="submit"
+                    className="fluent-btn primary"
+                    disabled={savingSettings}
+                  >
+                    {savingSettings ? "保存中..." : "保存配置"}
+                  </button>
+                </div>
+                <div className="store-settings-list">
+                  {pluginSettings.schema.map((field) => {
+                    const masked = pluginSettings.secretPreviews?.[field.key];
+                    const curVal = settingsDraft[field.key];
+                    return (
+                      <label key={field.key} className="store-settings-field">
+                        <div className="store-settings-label-row">
+                          <span className="store-settings-label">
+                            {field.label}
+                          </span>
+                          {field.secret && (
+                            <span className="store-pill">
+                              {masked ? `已加密托管：${masked}` : "宿主加密托管"}
+                            </span>
+                          )}
+                          {field.sync && !field.secret && (
+                            <span className="store-pill">参与云同步</span>
+                          )}
+                        </div>
+                        {field.description && (
+                          <span className="store-perm-desc">
+                            {field.description}
+                          </span>
+                        )}
+                        {field.type === "boolean" ? (
+                          <input
+                            type="checkbox"
+                            checked={Boolean(curVal)}
+                            onChange={(e) =>
+                              setSettingsDraft((prev) => ({
+                                ...prev,
+                                [field.key]: e.target.checked,
+                              }))
+                            }
+                          />
+                        ) : field.type === "select" && field.options?.length ? (
+                          <select
+                            className="fluent-input"
+                            value={String(curVal ?? "")}
+                            onChange={(e) =>
+                              setSettingsDraft((prev) => ({
+                                ...prev,
+                                [field.key]: e.target.value,
+                              }))
+                            }
+                          >
+                            {field.options.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            type={
+                              field.secret || field.type === "password"
+                                ? "password"
+                                : field.type === "number"
+                                ? "number"
+                                : "text"
+                            }
+                            className="fluent-input"
+                            placeholder={
+                              field.secret && masked
+                                ? "留空保持现有托管凭证，输入新值将覆盖"
+                                : field.placeholder || ""
+                            }
+                            value={
+                              curVal === undefined || curVal === null
+                                ? ""
+                                : String(curVal)
+                            }
+                            onChange={(e) =>
+                              setSettingsDraft((prev) => ({
+                                ...prev,
+                                [field.key]:
+                                  field.type === "number"
+                                    ? Number(e.target.value)
+                                    : e.target.value,
+                              }))
+                            }
+                          />
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              </form>
+            )}
+          </div>
+  );
+};
