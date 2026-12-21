@@ -134,6 +134,7 @@ export function App() {
   const [activePlugin, setActivePlugin] = useState<PluginSession | null>(null);
   const [mainWindowVisible, setMainWindowVisible] = useState<boolean>(true);
   const pluginReturnModeRef = useRef<"search" | "store">("search");
+  const pluginEnterSeqRef = useRef(0);
   const [mountedPlugins, setMountedPlugins] = useState<PluginSession[]>([]);
   const [config, setConfig] = useState<LukitConfig>(DEFAULT_CONFIG);
   const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">("dark");
@@ -936,13 +937,18 @@ export function App() {
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.openView === "plugin" && resp.pluginSession) {
+          const enterSeq = ++pluginEnterSeqRef.current;
           const nextSession: PluginSession = attached
             ? {
                 ...resp.pluginSession,
+                enterSeq,
                 attachment: attached,
                 attachmentSeq: Date.now(),
               }
-            : resp.pluginSession;
+            : {
+                ...resp.pluginSession,
+                enterSeq,
+              };
           setActivePlugin(nextSession);
           setMountedPlugins((prev) => {
             const key = `${nextSession.pluginId}::${nextSession.entryUrl}`;
@@ -1189,14 +1195,18 @@ export function App() {
                   "open_plugin_settings_page",
                   { pluginId }
                 );
+                const nextSession: PluginSession = {
+                  ...session,
+                  enterSeq: ++pluginEnterSeqRef.current,
+                };
                 pluginReturnModeRef.current = "store";
-                setActivePlugin(session);
+                setActivePlugin(nextSession);
                 setMountedPlugins((prev) => {
-                  const key = `${session.pluginId}::${session.entryUrl}`;
+                  const key = `${nextSession.pluginId}::${nextSession.entryUrl}`;
                   const filtered = prev.filter(
                     (p) => `${p.pluginId}::${p.entryUrl}` !== key
                   );
-                  return [session, ...filtered].slice(0, 3);
+                  return [nextSession, ...filtered].slice(0, 3);
                 });
                 setPluginInputImmediate("");
                 setMode("plugin");
