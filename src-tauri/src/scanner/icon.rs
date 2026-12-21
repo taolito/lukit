@@ -9,8 +9,8 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 
 const MAX_ICON_MEM_ENTRIES: usize = 64;
-const MAX_ICON_PIXEL_DIM: u32 = 128;
-const ICON_CACHE_VERSION: &str = "v3_hires:";
+const MAX_ICON_PIXEL_DIM: u32 = 256;
+const ICON_CACHE_VERSION: &str = "v4_pe_png:";
 
 static ICON_MEM_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
 static ICON_INIT_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
@@ -306,6 +306,114 @@ fn expand_windows_env_vars(input: &str) -> String {
     out
 }
 
+/// 将原始 RT_ICON / .ico 单帧字节解码为无损 PNG：
+/// 1) 若帧本身是 Vista+ 嵌入的 PNG（常见 256x256 高清图标），直接原样返回零重编码；
+/// 2) 若帧是 32bpp 未压缩 DIB（BITMAPINFOHEADER），直接解析原始 BGRA 像素为无损直通 RGBA PNG（不经 GDI）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn decode_icon_resource_payload_to_png(payload: &[u8]) -> Option<Vec<u8>> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if payload.len() >= 8 && &payload[..8] == PNG_SIG {
+        return Some(payload.to_vec());
+    }
+    if payload.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(payload[0..4].try_into().ok()?) as usize;
+    if bi_size < 40 || bi_size > payload.len() {
+        return None;
+    }
+    let bi_width = i32::from_le_bytes(payload[4..8].try_into().ok()?);
+    let bi_height = i32::from_le_bytes(payload[8..12].try_into().ok()?);
+    let bi_bit_count = u16::from_le_bytes(payload[14..16].try_into().ok()?);
+    let bi_compression = u32::from_le_bytes(payload[16..20].try_into().ok()?);
+
+    // 仅直接解析 32bpp BI_RGB（含完整 8-bit Alpha 通道）；传统低色深掩码帧交由 Win32 渲染兜底
+    if bi_bit_count != 32 || bi_compression != 0 || bi_width <= 0 || bi_height == 0 {
+        return None;
+    }
+    let width = bi_width as u32;
+    // ICO/RT_ICON DIB 的 biHeight 包含 XOR + AND 掩码两倍高度
+    let raw_h = bi_height.unsigned_abs();
+    let height = if raw_h == width * 2 { raw_h / 2 } else { raw_h };
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        return None;
+    }
+    let pixel_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if bi_size + pixel_bytes > payload.len() {
+        return None;
+    }
+    let src = &payload[bi_size..bi_size + pixel_bytes];
+    let has_alpha = src.chunks_exact(4).any(|px| px[3] != 0);
+    if !has_alpha {
+        return None;
+    }
+
+    let bottom_up = bi_height > 0;
+    let row_bytes = (width as usize) * 4;
+    let mut rgba = Vec::with_capacity(pixel_bytes);
+    for y in 0..(height as usize) {
+        let src_y = if bottom_up {
+            (height as usize) - 1 - y
+        } else {
+            y
+        };
+        let row = &src[src_y * row_bytes..(src_y + 1) * row_bytes];
+        for px in row.chunks_exact(4) {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// 直接解析 .ico 文件头并提取分辨率最高的 PNG/32bpp 图标帧（优先 256x256 原生 PNG）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn extract_best_png_from_ico_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes(data[0..2].try_into().ok()?);
+    let ico_type = u16::from_le_bytes(data[2..4].try_into().ok()?);
+    let count = u16::from_le_bytes(data[4..6].try_into().ok()?) as usize;
+    if reserved != 0 || ico_type != 1 || count == 0 || 6 + count * 16 > data.len() {
+        return None;
+    }
+
+    let mut entries: Vec<(u32, u16, u32, usize, usize)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let w = if data[off] == 0 { 256u32 } else { data[off] as u32 };
+        let h = if data[off + 1] == 0 { 256u32 } else { data[off + 1] as u32 };
+        let bit_count = u16::from_le_bytes(data[off + 6..off + 8].try_into().ok()?);
+        let bytes_in_res = u32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?);
+        let img_offset = u32::from_le_bytes(data[off + 12..off + 16].try_into().ok()?) as usize;
+        let img_len = bytes_in_res as usize;
+        if img_offset.checked_add(img_len).map(|end| end <= data.len()).unwrap_or(false) {
+            entries.push((w.max(h), bit_count, bytes_in_res, img_offset, img_len));
+        }
+    }
+
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+    for (_, _, _, offset, len) in entries {
+        if let Some(png_bytes) = decode_icon_resource_payload_to_png(&data[offset..offset + len]) {
+            return Some(png_bytes);
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
     // Microsoft Store / UWP 应用解析出的 AppxManifest PNG 图标直接读取，清晰且免 GDI 转换
@@ -555,18 +663,173 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
         Some((width, height, rgba))
     }
 
-    /// 通过 IShellItemImageFactory 获取 128x128 高清 Shell 图标（用于 MSI 广告快捷方式等无法直接提取 .exe 的场景）
+    /// 直接从 .ico 或 PE (.exe/.dll/.cpl) 的 RT_GROUP_ICON / RT_ICON 资源无损提取最高分辨率原始 PNG/32bpp 帧，
+    /// 彻底绕开 PrivateExtractIconsW / GDI 拉伸导致的锯齿和模糊
+    unsafe fn extract_pe_or_ico_highres_png(path: &str, index: i32) -> Option<Vec<u8>> {
+        use windows_sys::Win32::Foundation::{FreeLibrary, BOOL, HMODULE};
+        use windows_sys::Win32::System::LibraryLoader::{
+            EnumResourceNamesW, FindResourceW, LoadLibraryExW, LoadResource,
+            LockResource, SizeofResource, LOAD_LIBRARY_AS_DATAFILE,
+            LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        };
+
+        let expanded = expand_windows_env_vars(path);
+        let lower = expanded.to_ascii_lowercase();
+        if lower.ends_with(".ico") {
+            let bytes = fs::read(&expanded).ok()?;
+            return extract_best_png_from_ico_bytes(&bytes);
+        }
+        if !(lower.ends_with(".exe")
+            || lower.ends_with(".dll")
+            || lower.ends_with(".cpl")
+            || lower.ends_with(".ocx")
+            || lower.ends_with(".scr"))
+        {
+            return None;
+        }
+
+        const RT_ICON: *const u16 = 3usize as *const u16;
+        const RT_GROUP_ICON: *const u16 = 14usize as *const u16;
+
+        let wide = to_wide(&expanded);
+        let hmod: HMODULE = LoadLibraryExW(
+            wide.as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        );
+        if hmod.is_null() {
+            return None;
+        }
+
+        enum ResName {
+            Id(u16),
+            Str(Vec<u16>),
+        }
+
+        struct EnumCtx {
+            names: Vec<ResName>,
+        }
+
+        unsafe extern "system" fn enum_group_cb(
+            _hmod: HMODULE,
+            _res_type: *const u16,
+            res_name: *const u16,
+            lparam: isize,
+        ) -> BOOL {
+            let ctx = &mut *(lparam as *mut EnumCtx);
+            let raw = res_name as usize;
+            if (raw >> 16) == 0 {
+                ctx.names.push(ResName::Id(raw as u16));
+            } else {
+                let mut len = 0usize;
+                while *res_name.add(len) != 0 && len < 512 {
+                    len += 1;
+                }
+                let mut buf = Vec::with_capacity(len + 1);
+                buf.extend_from_slice(std::slice::from_raw_parts(res_name, len));
+                buf.push(0);
+                ctx.names.push(ResName::Str(buf));
+            }
+            1
+        }
+
+        let target_group: Option<ResName> = if index < 0 {
+            Some(ResName::Id(index.unsigned_abs() as u16))
+        } else {
+            let mut ctx = EnumCtx { names: Vec::new() };
+            let _ = EnumResourceNamesW(
+                hmod,
+                RT_GROUP_ICON,
+                Some(enum_group_cb),
+                &mut ctx as *mut EnumCtx as isize,
+            );
+            ctx.names.into_iter().nth(index as usize)
+        };
+
+        let result = target_group.and_then(|grp_name| {
+            let grp_ptr: *const u16 = match &grp_name {
+                ResName::Id(id) => (*id as usize) as *const u16,
+                ResName::Str(buf) => buf.as_ptr(),
+            };
+            let hrsrc = FindResourceW(hmod, grp_ptr, RT_GROUP_ICON);
+            if hrsrc.is_null() {
+                return None;
+            }
+            let hglobal = LoadResource(hmod, hrsrc);
+            if hglobal.is_null() {
+                return None;
+            }
+            let size = SizeofResource(hmod, hrsrc) as usize;
+            let ptr = LockResource(hglobal) as *const u8;
+            if ptr.is_null() || size < 6 {
+                return None;
+            }
+            let data = std::slice::from_raw_parts(ptr, size);
+            let reserved = u16::from_le_bytes(data[0..2].try_into().ok()?);
+            let res_type = u16::from_le_bytes(data[2..4].try_into().ok()?);
+            let count = u16::from_le_bytes(data[4..6].try_into().ok()?) as usize;
+            if reserved != 0 || res_type != 1 || count == 0 || 6 + count * 14 > data.len() {
+                return None;
+            }
+
+            let mut candidates: Vec<(u32, u16, u32, u16)> = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = 6 + i * 14;
+                let w = if data[off] == 0 { 256u32 } else { data[off] as u32 };
+                let h = if data[off + 1] == 0 { 256u32 } else { data[off + 1] as u32 };
+                let bit_count = u16::from_le_bytes(data[off + 6..off + 8].try_into().ok()?);
+                let bytes_in_res = u32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?);
+                let icon_id = u16::from_le_bytes(data[off + 12..off + 14].try_into().ok()?);
+                candidates.push((w.max(h), bit_count, bytes_in_res, icon_id));
+            }
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+            });
+
+            for (_, _, _, icon_id) in candidates {
+                let icon_rsrc = FindResourceW(hmod, (icon_id as usize) as *const u16, RT_ICON);
+                if icon_rsrc.is_null() {
+                    continue;
+                }
+                let icon_global = LoadResource(hmod, icon_rsrc);
+                if icon_global.is_null() {
+                    continue;
+                }
+                let icon_size = SizeofResource(hmod, icon_rsrc) as usize;
+                let icon_ptr = LockResource(icon_global) as *const u8;
+                if icon_ptr.is_null() || icon_size == 0 {
+                    continue;
+                }
+                let payload = std::slice::from_raw_parts(icon_ptr, icon_size);
+                if let Some(png_bytes) = decode_icon_resource_payload_to_png(payload) {
+                    return Some(png_bytes);
+                }
+            }
+            None
+        });
+
+        FreeLibrary(hmod);
+        result
+    }
+
+    /// 通过 IShellItemImageFactory 获取 256x256 高清 Shell 图标（带 SIIGBF_BIGGERSIZEOK 避免 GDI 低质量拉伸）
     unsafe fn extract_shell_item_image_png(path: &str) -> Option<Vec<u8>> {
         use windows::Win32::Foundation::SIZE;
         use windows::Win32::UI::Shell::{
-            IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+            IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+            SIIGBF_ICONONLY,
         };
         use windows_core::HSTRING;
 
         let wide = HSTRING::from(path);
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&wide, None).ok()?;
         let hbm = factory
-            .GetImage(SIZE { cx: 128, cy: 128 }, SIIGBF_ICONONLY)
+            .GetImage(
+                SIZE { cx: 256, cy: 256 },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
             .ok()?;
         let raw_hbm = hbm.0 as HBITMAP;
         let result = read_32bpp_hbitmap_rgba(raw_hbm, true)
@@ -768,17 +1031,29 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
         let mut hicon: HICON = null_mut();
         let lower_spec = spec_path.to_ascii_lowercase();
 
-        // 1. 若是 .lnk 快捷方式，优先通过 IShellLinkW 解析自定义 IconLocation 与目标 .exe，提取 256/128 原生高清图标
+        // 1. 若是 .lnk 快捷方式，优先通过 IShellLinkW 解析自定义 IconLocation 与目标 .exe，
+        //    直接从 PE/ICO 资源无损提取最高清原始 PNG/32bpp 帧（避免 PrivateExtractIconsW/GDI 锯齿）
         if lower_spec.ends_with(".lnk") {
             let (icon_loc, target_exe) = resolve_lnk_icon_sources(spec_path);
-            if let Some((icon_file, icon_idx)) = icon_loc {
+            if let Some((ref icon_file, icon_idx)) = icon_loc {
                 if icon_file.to_ascii_lowercase().ends_with(".png") {
-                    if let Ok(bytes) = fs::read(&icon_file) {
+                    if let Ok(bytes) = fs::read(icon_file) {
                         if !bytes.is_empty() {
                             return Some(bytes);
                         }
                     }
                 }
+                if let Some(png_bytes) = extract_pe_or_ico_highres_png(icon_file, icon_idx) {
+                    return Some(png_bytes);
+                }
+            }
+            if let Some(ref exe_path) = target_exe {
+                if let Some(png_bytes) = extract_pe_or_ico_highres_png(exe_path, 0) {
+                    return Some(png_bytes);
+                }
+            }
+            // 若 PE/ICO 中只有传统低色深帧，再回退 HICON 提取
+            if let Some((icon_file, icon_idx)) = icon_loc {
                 hicon = extract_hicon_from_file(&icon_file, icon_idx);
             }
             if hicon.is_null() {
@@ -788,17 +1063,21 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
             }
         }
 
-        // 2. 若明确带有 ",index" 或直接指向 .ico/.exe/.dll，直接精准提取原生高清图标
+        // 2. 若明确带有 ",index" 或直接指向 .ico/.exe/.dll/.cpl，先直接无损读取 PE/ICO 最高清帧
         if hicon.is_null()
             && (target.contains(',')
                 || lower_spec.ends_with(".ico")
                 || lower_spec.ends_with(".exe")
-                || lower_spec.ends_with(".dll"))
+                || lower_spec.ends_with(".dll")
+                || lower_spec.ends_with(".cpl"))
         {
+            if let Some(png_bytes) = extract_pe_or_ico_highres_png(spec_path, spec_idx) {
+                return Some(png_bytes);
+            }
             hicon = extract_hicon_from_file(spec_path, spec_idx);
         }
 
-        // 3. 回退到 Shell IconLocation（覆盖特殊关联文件）
+        // 3. 回退到 Shell IconLocation（先走 PE/ICO 无损提取，再走 HICON）
         if hicon.is_null() {
             let wide = to_wide(spec_path);
             let mut shfi_loc: SHFILEINFOW = zeroed();
@@ -811,13 +1090,17 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
             );
             if loc_res != 0 {
                 let icon_file = utf16_z_to_string(&shfi_loc.szDisplayName);
-                if !icon_file.trim().is_empty() {
-                    hicon = extract_hicon_from_file(icon_file.trim(), shfi_loc.iIcon);
+                let trimmed_loc = icon_file.trim();
+                if !trimmed_loc.is_empty() {
+                    if let Some(png_bytes) = extract_pe_or_ico_highres_png(trimmed_loc, shfi_loc.iIcon) {
+                        return Some(png_bytes);
+                    }
+                    hicon = extract_hicon_from_file(trimmed_loc, shfi_loc.iIcon);
                 }
             }
         }
 
-        // 4. 若仍未拿到 HICON，优先使用 IShellItemImageFactory 获取 128x128 高清 Shell 图标（避免跌落 32x32）
+        // 4. 若仍未拿到图标，优先使用 IShellItemImageFactory 获取 256x256 高清 Shell 图标
         if hicon.is_null() {
             if let Some(png_bytes) = extract_shell_item_image_png(spec_path) {
                 return Some(png_bytes);
