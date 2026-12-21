@@ -186,6 +186,8 @@ pub fn run() {
             config: Mutex::new(initial_config),
             clipboard_history,
             paths,
+            hotkey_recording_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            hotkey_shortcuts_paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![
             commands::search_items,
@@ -213,6 +215,8 @@ pub fn run() {
             commands::open_data_dir,
             commands::get_autostart_status,
             commands::set_autostart,
+            commands::start_hotkey_recording,
+            commands::stop_hotkey_recording,
             commands::update_hotkey,
             commands::set_plugin_shortcut,
             commands::open_plugin_settings_page,

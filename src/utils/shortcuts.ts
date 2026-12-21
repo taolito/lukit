@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { PluginWindowSpec } from "../types/store";
 
 export type ShortcutOpenMode = "window" | "main" | null;
@@ -40,7 +42,7 @@ export function formatKeyEventToHotkey(e: KeyboardEvent): string | null {
   if (e.metaKey) mods.push("Super");
 
   let keyPart: string | null = null;
-  if (code === "Space" || e.key === " ") {
+  if (code === "Space" || e.key === " " || e.keyCode === 32) {
     keyPart = "Space";
   } else if (/^Key[A-Z]$/.test(code)) {
     keyPart = code.slice(3).toUpperCase();
@@ -133,4 +135,87 @@ export function formatWindowModeLabel(spec: PluginWindowSpec | null): string {
   return sizeParts.length > 0 || posPart
     ? `自定义独立窗 (${sizeParts.join("×")}${posPart})`
     : "自定义独立窗口 (custom)";
+}
+
+export interface HotkeyRecordingHandlers {
+  onCapture: (combo: string) => void;
+  onCancel: () => void;
+  onInvalid?: () => void;
+}
+
+/**
+ * 启动一次快捷键录制会话：
+ * 1. 通知 Rust 暂停已注册的全局快捷键，并在 Windows 启用底层按键轮询（绕过中文输入法拦截 Ctrl+Space）。
+ * 2. 同时监听 DOM keydown、IME 吞键后的 Space keyup 兜底以及原生 lukit://hotkey-recorded 事件。
+ * 3. 单次会话内严格去重，确保每个组合键仅触发一次回调。
+ */
+export function startHotkeyRecordingSession(
+  handlers: HotkeyRecordingHandlers
+): () => void {
+  let disposed = false;
+  let settled = false;
+
+  const triggerCancel = () => {
+    if (disposed || settled) return;
+    settled = true;
+    handlers.onCancel();
+  };
+
+  const triggerCapture = (combo: string) => {
+    if (disposed || settled) return;
+    settled = true;
+    handlers.onCapture(combo);
+  };
+
+  invoke("start_hotkey_recording").catch(() => {});
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape" || e.code === "Escape") {
+      triggerCancel();
+      return;
+    }
+    const combo = formatKeyEventToHotkey(e);
+    if (!combo) {
+      handlers.onInvalid?.();
+      return;
+    }
+    triggerCapture(combo);
+  };
+
+  // 部分输入法在 Ctrl+Space 时吞掉 keydown 但仍会派发 Space keyup，这里做兜底捕获
+  const onKeyUp = (e: KeyboardEvent) => {
+    if (disposed || settled) return;
+    const isSpace = e.code === "Space" || e.key === " " || e.keyCode === 32;
+    if (!isSpace) return;
+    if (!(e.ctrlKey || e.altKey || e.shiftKey || e.metaKey)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const combo = formatKeyEventToHotkey(e);
+    if (combo) {
+      triggerCapture(combo);
+    }
+  };
+
+  window.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("keyup", onKeyUp, true);
+
+  const unlistenPromise = listen<string>("lukit://hotkey-recorded", (event) => {
+    const payload = (event.payload || "").trim();
+    if (!payload) return;
+    if (payload === "Escape") {
+      triggerCancel();
+      return;
+    }
+    triggerCapture(payload);
+  });
+
+  return () => {
+    disposed = true;
+    window.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("keyup", onKeyUp, true);
+    unlistenPromise.then((fn) => fn()).catch(() => {});
+    invoke("stop_hotkey_recording").catch(() => {});
+  };
 }

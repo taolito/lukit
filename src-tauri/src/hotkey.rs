@@ -164,6 +164,124 @@ fn parse_key_code(lower: &str) -> LukitResult<(Code, String)> {
     Ok(pair)
 }
 
+
+pub const EVENT_HOTKEY_RECORDED: &str = "lukit://hotkey-recorded";
+
+/// Windows 平台专用底层键盘轮询录制器：
+/// 解决中文输入法（微软拼音/搜狗等）拦截 Ctrl+Space 导致 WebView2 收不到 keydown 的问题。
+#[cfg(target_os = "windows")]
+pub fn spawn_windows_hotkey_recorder(
+    app: tauri::AppHandle,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    my_gen: u64,
+) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tauri::{Emitter, Manager};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+    const CANDIDATE_KEYS: &[(i32, &str, bool)] = &[
+        (0x1B, "Escape", true),
+        (0x20, "Space", false),
+        (0x09, "Tab", false),
+        (0x0D, "Enter", false),
+        (0xC0, "`", false),
+        (0xBD, "-", false),
+        (0xBB, "=", false),
+        (0xBF, "/", false),
+        (0xDC, "\\", false),
+        (0xBA, ";", false),
+        (0xBC, ",", false),
+        (0xBE, ".", false),
+        (0x41, "A", false), (0x42, "B", false), (0x43, "C", false), (0x44, "D", false),
+        (0x45, "E", false), (0x46, "F", false), (0x47, "G", false), (0x48, "H", false),
+        (0x49, "I", false), (0x4A, "J", false), (0x4B, "K", false), (0x4C, "L", false),
+        (0x4D, "M", false), (0x4E, "N", false), (0x4F, "O", false), (0x50, "P", false),
+        (0x51, "Q", false), (0x52, "R", false), (0x53, "S", false), (0x54, "T", false),
+        (0x55, "U", false), (0x56, "V", false), (0x57, "W", false), (0x58, "X", false),
+        (0x59, "Y", false), (0x5A, "Z", false),
+        (0x30, "0", false), (0x31, "1", false), (0x32, "2", false), (0x33, "3", false),
+        (0x34, "4", false), (0x35, "5", false), (0x36, "6", false), (0x37, "7", false),
+        (0x38, "8", false), (0x39, "9", false),
+        (0x70, "F1", true), (0x71, "F2", true), (0x72, "F3", true), (0x73, "F4", true),
+        (0x74, "F5", true), (0x75, "F6", true), (0x76, "F7", true), (0x77, "F8", true),
+        (0x78, "F9", true), (0x79, "F10", true), (0x7A, "F11", true), (0x7B, "F12", true),
+    ];
+
+    fn is_vk_down(vk: i32) -> bool {
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    std::thread::spawn(move || {
+        let mut prev_down: Vec<bool> = CANDIDATE_KEYS
+            .iter()
+            .map(|(vk, _, _)| is_vk_down(*vk))
+            .collect();
+
+        // 最多轮询 60 秒，避免异常状态下残留后台线程
+        for _ in 0..4000 {
+            if generation.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+            if generation.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+
+            let is_focused = app
+                .get_webview_window(crate::window::MAIN_WINDOW_LABEL)
+                .and_then(|w| w.is_focused().ok())
+                .unwrap_or(false);
+
+            if !is_focused {
+                for (idx, (vk, _, _)) in CANDIDATE_KEYS.iter().enumerate() {
+                    prev_down[idx] = is_vk_down(*vk);
+                }
+                continue;
+            }
+
+            for (idx, (vk, label, allow_without_mod)) in CANDIDATE_KEYS.iter().enumerate() {
+                let down = is_vk_down(*vk);
+                let rising = down && !prev_down[idx];
+                prev_down[idx] = down;
+                if !rising {
+                    continue;
+                }
+
+                if *label == "Escape" {
+                    if generation.load(Ordering::SeqCst) == my_gen {
+                        let _ = app.emit(EVENT_HOTKEY_RECORDED, "Escape");
+                    }
+                    return;
+                }
+
+                let mut mods: Vec<&str> = Vec::new();
+                if is_vk_down(0x11) {
+                    mods.push("Ctrl");
+                }
+                if is_vk_down(0x12) {
+                    mods.push("Alt");
+                }
+                if is_vk_down(0x10) {
+                    mods.push("Shift");
+                }
+                if is_vk_down(0x5B) || is_vk_down(0x5C) {
+                    mods.push("Super");
+                }
+
+                if !mods.is_empty() || *allow_without_mod {
+                    mods.push(label);
+                    let combo = mods.join("+");
+                    if generation.load(Ordering::SeqCst) == my_gen {
+                        let _ = app.emit(EVENT_HOTKEY_RECORDED, combo);
+                    }
+                    return;
+                }
+            }
+        }
+    });
+}
+
 #[cfg(all(test, desktop))]
 mod tests {
     use super::*;

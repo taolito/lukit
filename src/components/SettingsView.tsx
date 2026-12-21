@@ -49,7 +49,7 @@ import type {
 } from "../types/config";
 import type { InstalledPluginSummary } from "../types/store";
 import {
-  formatKeyEventToHotkey,
+  startHotkeyRecordingSession,
   formatOpenModeBadge,
   parsePluginShortcutTarget,
   type ParsedPluginShortcutTarget,
@@ -418,39 +418,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     if (!recordingPluginTarget) return;
     document.body.dataset.recordingHotkey = "true";
+    const target = recordingPluginTarget;
 
-    const onKeyDown = async (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-
-      if (e.key === "Escape") {
+    const stop = startHotkeyRecordingSession({
+      onCancel: () => {
         setRecordingPluginTarget(null);
         setPluginHotkeyFeedback("已取消插件快捷键录制");
-        return;
-      }
+      },
+      onCapture: async (combo) => {
+        setRecordingPluginTarget(null);
+        try {
+          const updated = await invoke<LukitConfig>("set_plugin_shortcut", {
+            pluginId: target.pluginId,
+            featureCode: target.featureCode,
+            openMode: target.openMode,
+            hotkey: combo,
+          });
+          onApplyRemoteConfig(updated);
+          setPluginHotkeyFeedback(`已绑定「${target.label}」为 ${combo}`);
+        } catch (err) {
+          setPluginHotkeyFeedback(String(err));
+        }
+      },
+    });
 
-      const combo = formatKeyEventToHotkey(e);
-      if (!combo) return;
-
-      const target = recordingPluginTarget;
-      setRecordingPluginTarget(null);
-      try {
-        const updated = await invoke<LukitConfig>("set_plugin_shortcut", {
-          pluginId: target.pluginId,
-          featureCode: target.featureCode,
-          openMode: target.openMode,
-          hotkey: combo,
-        });
-        onApplyRemoteConfig(updated);
-        setPluginHotkeyFeedback(`已绑定「${target.label}」为 ${combo}`);
-      } catch (err) {
-        setPluginHotkeyFeedback(String(err));
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown, true);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
+      stop();
       if (!recordingHotkey) {
         delete document.body.dataset.recordingHotkey;
       }
@@ -467,37 +460,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
     document.body.dataset.recordingHotkey = "true";
 
-    const onKeyDown = async (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-
-      if (e.key === "Escape") {
+    const stop = startHotkeyRecordingSession({
+      onCancel: () => {
         setRecordingHotkey(false);
         setHotkeyFeedback("已取消快捷键录制");
-        return;
-      }
-
-      const combo = formatKeyEventToHotkey(e);
-      if (!combo) {
+      },
+      onInvalid: () => {
         setHotkeyFeedback("请按下修饰键（Ctrl/Alt/Shift/Win）+ 主键，或按 Esc 取消");
-        return;
-      }
+      },
+      onCapture: async (combo) => {
+        setRecordingHotkey(false);
+        try {
+          const updated = await invoke<LukitConfig>("update_hotkey", {
+            hotkey: combo,
+          });
+          onApplyRemoteConfig(updated);
+          setHotkeyFeedback(`已生效：${updated.shortcut}`);
+        } catch (err) {
+          setHotkeyFeedback(String(err));
+        }
+      },
+    });
 
-      setRecordingHotkey(false);
-      try {
-        const updated = await invoke<LukitConfig>("update_hotkey", {
-          hotkey: combo,
-        });
-        onApplyRemoteConfig(updated);
-        setHotkeyFeedback(`已生效：${updated.shortcut}`);
-      } catch (err) {
-        setHotkeyFeedback(String(err));
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown, true);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
+      stop();
       delete document.body.dataset.recordingHotkey;
     };
   }, [recordingHotkey, onApplyRemoteConfig]);
@@ -1987,7 +1973,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   className={`win-kbd-trigger ${recordingHotkey ? "is-recording" : ""}`}
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.currentTarget.blur();
                     setHotkeyFeedback(null);
                     setRecordingHotkey((v) => !v);
                   }}
