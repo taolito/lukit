@@ -114,6 +114,9 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
 }) => {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const loadedRef = useRef(false);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const lastEmittedFeatureKeyRef = useRef<string | null>(null);
   const suppressedInputEchoRef = useRef<string | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -139,6 +142,35 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
       resolvedTheme,
       material,
       accent,
+    };
+  };
+
+  const getHostContext = () => {
+    const cur = sessionRef.current;
+    return {
+      standalone: false as const,
+      pluginId: cur.pluginId,
+      featureCode: cur.featureCode || null,
+      name: cur.name,
+      version: cur.version,
+      route: cur.route ?? null,
+      params: cur.routeParams ?? null,
+      mode: "embedded" as const,
+    };
+  };
+
+  const buildFeatureMessage = () => {
+    const cur = sessionRef.current;
+    return {
+      type: "lukit:feature" as const,
+      pluginId: cur.pluginId,
+      featureCode: cur.featureCode,
+      name: cur.name,
+      version: cur.version,
+      route: cur.route ?? null,
+      params: cur.routeParams ?? null,
+      standalone: false as const,
+      enterSeq: cur.enterSeq ?? 0,
     };
   };
 
@@ -341,6 +373,16 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
           return;
         }
 
+        if (data.action === "context.get") {
+          postToSandbox({
+            type: "lukit:response",
+            reqId: data.reqId,
+            ok: true,
+            data: getHostContext(),
+          });
+          return;
+        }
+
         // 参考 DBX 凭证边界：由宿主原生界面直接采集并加密存储凭证，插件无法接触明文
         if (data.action === "secrets.requestInput") {
           const canManage =
@@ -433,6 +475,54 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
     material,
   ]);
 
+  // 功能入口切换/重入推送（必须先于 route / attachment / input / lifecycle 派发，避免复用 iframe 时上下文错乱）
+  useEffect(() => {
+    if (!loadedRef.current || !active) return;
+    const featureKey = `${session.featureCode}::${session.enterSeq ?? 0}`;
+    if (lastEmittedFeatureKeyRef.current === featureKey) return;
+    lastEmittedFeatureKeyRef.current = featureKey;
+    postToSandbox(buildFeatureMessage());
+  }, [session.featureCode, session.enterSeq, active]);
+
+  useEffect(() => {
+    if (!loadedRef.current || !session.routeSeq) return;
+    postToSandbox({
+      type: "lukit:route",
+      route: session.route ?? null,
+      params: session.routeParams ?? null,
+      featureCode: sessionRef.current.featureCode,
+      pluginId: sessionRef.current.pluginId,
+    });
+  }, [session.routeSeq, session.route, session.routeParams]);
+
+  useEffect(() => {
+    if (!loadedRef.current || !session.attachmentSeq || !session.attachment) return;
+    postToSandbox({
+      type: "lukit:attachment",
+      attachment: session.attachment,
+      featureCode: sessionRef.current.featureCode,
+      pluginId: sessionRef.current.pluginId,
+    });
+  }, [session.attachmentSeq, session.attachment]);
+
+  useEffect(() => {
+    if (!loadedRef.current || !active) return;
+    if (
+      suppressedInputEchoRef.current !== null &&
+      suppressedInputEchoRef.current === pluginInput
+    ) {
+      suppressedInputEchoRef.current = null;
+      return;
+    }
+    suppressedInputEchoRef.current = null;
+    postToSandbox({
+      type: "lukit:input",
+      value: pluginInput,
+      featureCode: sessionRef.current.featureCode,
+      pluginId: sessionRef.current.pluginId,
+    });
+  }, [pluginInput, active]);
+
   // 统一生命周期推送（shown/hidden）及退出插件时同步重置钉住状态
   useEffect(() => {
     const wasActive = prevActiveRef.current;
@@ -462,6 +552,8 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
       state: vis ? "shown" : "hidden",
       reason,
       pinned: pinnedRef.current,
+      featureCode: sessionRef.current.featureCode,
+      pluginId: sessionRef.current.pluginId,
     });
   }, [active, mainWindowVisible]);
 
@@ -498,39 +590,9 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
   }, [canReadClipboardHistory]);
 
   useEffect(() => {
-    if (!loadedRef.current || !active) return;
-    if (
-      suppressedInputEchoRef.current !== null &&
-      suppressedInputEchoRef.current === pluginInput
-    ) {
-      suppressedInputEchoRef.current = null;
-      return;
-    }
-    suppressedInputEchoRef.current = null;
-    postToSandbox({ type: "lukit:input", value: pluginInput });
-  }, [pluginInput, active]);
-
-  useEffect(() => {
     if (!loadedRef.current) return;
     postToSandbox({ type: "lukit:theme", ...getThemeInfo() });
   }, [resolvedTheme, material]);
-
-  useEffect(() => {
-    if (!loadedRef.current || !session.routeSeq) return;
-    postToSandbox({
-      type: "lukit:route",
-      route: session.route ?? null,
-      params: session.routeParams ?? null,
-    });
-  }, [session.routeSeq, session.route, session.routeParams]);
-
-  useEffect(() => {
-    if (!loadedRef.current || !session.attachmentSeq || !session.attachment) return;
-    postToSandbox({
-      type: "lukit:attachment",
-      attachment: session.attachment,
-    });
-  }, [session.attachmentSeq, session.attachment]);
 
   return (
     <div className="plugin-host">
@@ -594,22 +656,34 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
         sandbox="allow-scripts allow-forms allow-same-origin allow-downloads"
         onLoad={() => {
           loadedRef.current = true;
+          const cur = sessionRef.current;
+          lastEmittedFeatureKeyRef.current = `${cur.featureCode}::${cur.enterSeq ?? 0}`;
           postToSandbox({ type: "lukit:theme", ...getThemeInfo() });
-          if (session.route || session.routeParams !== undefined) {
+          postToSandbox(buildFeatureMessage());
+          if (cur.route || cur.routeParams !== undefined) {
             postToSandbox({
               type: "lukit:route",
-              route: session.route ?? null,
-              params: session.routeParams ?? null,
+              route: cur.route ?? null,
+              params: cur.routeParams ?? null,
+              featureCode: cur.featureCode,
+              pluginId: cur.pluginId,
             });
           }
-          if (session.attachment) {
+          if (cur.attachment) {
             postToSandbox({
               type: "lukit:attachment",
-              attachment: session.attachment,
+              attachment: cur.attachment,
+              featureCode: cur.featureCode,
+              pluginId: cur.pluginId,
             });
           }
           if (pluginInput) {
-            postToSandbox({ type: "lukit:input", value: pluginInput });
+            postToSandbox({
+              type: "lukit:input",
+              value: pluginInput,
+              featureCode: cur.featureCode,
+              pluginId: cur.pluginId,
+            });
           }
           const vis = effectiveVisibleRef.current;
           lastEmittedVisibleRef.current = vis;
@@ -618,6 +692,8 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
             state: vis ? "shown" : "hidden",
             reason: vis ? "mount" : "background-mount",
             pinned: pinnedRef.current,
+            featureCode: cur.featureCode,
+            pluginId: cur.pluginId,
           });
         }}
       />
