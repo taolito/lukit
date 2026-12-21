@@ -595,7 +595,9 @@ pub fn open_plugin_window(
         win.on_window_event(move |event| match event {
             WindowEvent::Focused(false) => {
                 capture_external_foreground_window();
-                if is_plugin_window_within_grace(&label_for_event) {
+                if is_plugin_window_within_grace(&label_for_event)
+                    || super::focus::is_modal_dialog_active()
+                {
                     return;
                 }
                 let shown_stamp = plugin_shown_map()
@@ -607,7 +609,9 @@ pub fn open_plugin_window(
                 let lbl_check = label_for_event.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(BLUR_CONFIRM_DELAY_MS));
-                    if is_plugin_window_within_grace(&lbl_check) {
+                    if is_plugin_window_within_grace(&lbl_check)
+                        || super::focus::is_modal_dialog_active()
+                    {
                         return;
                     }
                     let current_stamp = plugin_shown_map()
@@ -629,6 +633,7 @@ pub fn open_plugin_window(
                     let app_h = win_check.app_handle().clone();
                     let _ = app_h.run_on_main_thread(move || {
                         if is_plugin_window_within_grace(&lbl_check)
+                            || super::focus::is_modal_dialog_active()
                             || !win_check.is_visible().unwrap_or(false)
                             || is_window_foreground_or_owned(&win_check)
                         {

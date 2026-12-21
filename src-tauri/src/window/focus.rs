@@ -6,7 +6,8 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use super::chrome::hide_window_and_schedule_trim;
 use super::{
-    EVENT_EXIT_PLUGIN,
+    ACTIVE_MODAL_DIALOG_COUNT, EVENT_EXIT_PLUGIN, EVENT_MAIN_PINNED_CHANGED,
+    POST_DIALOG_GRACE_UNTIL_MS,
     now_ms, LAST_EXTERNAL_HWND, LAST_SHOWN_MS, MAIN_APP_HANDLE, MAIN_HAD_FOREGROUND,
     MAIN_SHOW_GEN, MAIN_VISIBLE, MAIN_WINDOW_LABEL, MAIN_WINDOW_PINNED, PINNED_PLUGIN_WINDOWS,
     PINNED_TRACKER_RUNNING,
@@ -22,6 +23,8 @@ const MAX_ACTIVATE_RETRIES: u8 = 3;
 pub(super) const BLUR_CONFIRM_DELAY_MS: u64 = 60;
 /// 主窗口可见期前台不变式轮询间隔（毫秒）：隐藏时零线程零开销，可见时兜底任何丢失的 WM_ACTIVATE(WA_INACTIVE)
 const FOREGROUND_WATCHDOG_INTERVAL_MS: u64 = 100;
+/// 系统文件选择框关闭后的焦点归还宽限期（毫秒），避免对话框销毁瞬间误触发失焦隐藏
+const POST_MODAL_DIALOG_GRACE_MS: u64 = 650;
 /// 全局热键/托盘重复触发防抖窗口（毫秒）
 
 /// 纯状态决策：根据当前显示阶段决定“未处于前台”时应采取的动作（可单测）
@@ -92,10 +95,108 @@ pub fn is_within_show_grace_period() -> bool {
     elapsed_since_shown_ms() < SHOW_BLUR_GRACE_MS
 }
 
+/// 延长系统模态对话框（如文件选择框）关闭后的焦点归还宽限期
+pub fn extend_modal_dialog_grace(ms: u64) {
+    let target = now_ms().saturating_add(ms);
+    let mut cur = POST_DIALOG_GRACE_UNTIL_MS.load(Ordering::Acquire);
+    while target > cur {
+        match POST_DIALOG_GRACE_UNTIL_MS.compare_exchange_weak(
+            cur,
+            target,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// 当前是否有系统文件选择等模态对话框正在打开，或处于其刚关闭后的焦点归还宽限期内
+pub fn is_modal_dialog_active() -> bool {
+    ACTIVE_MODAL_DIALOG_COUNT.load(Ordering::Acquire) > 0
+        || now_ms() < POST_DIALOG_GRACE_UNTIL_MS.load(Ordering::Acquire)
+}
+
+/// RAII 守卫：在系统文件选择/保存对话框弹出期间阻止失焦自动隐藏，关闭后平稳归还焦点
+pub struct ModalDialogGuard;
+
+pub fn enter_modal_dialog() -> ModalDialogGuard {
+    ACTIVE_MODAL_DIALOG_COUNT.fetch_add(1, Ordering::AcqRel);
+    ModalDialogGuard
+}
+
+impl Drop for ModalDialogGuard {
+    fn drop(&mut self) {
+        extend_modal_dialog_grace(POST_MODAL_DIALOG_GRACE_MS);
+        let prev = ACTIVE_MODAL_DIALOG_COUNT.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 && MAIN_VISIBLE.load(Ordering::Acquire) {
+            if let Some(app) = MAIN_APP_HANDLE.get() {
+                let app_for_main = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if !MAIN_VISIBLE.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(main_win) = app_for_main.get_webview_window(MAIN_WINDOW_LABEL) {
+                        if main_win.is_visible().unwrap_or(false)
+                            && !is_window_foreground_or_owned(&main_win)
+                        {
+                            force_activate_window(&main_win);
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// 获取适合作为 Windows 原生文件对话框父窗口的 HWND，确保对话框显示在置顶主窗之上且归属清晰
+#[cfg(target_os = "windows")]
+pub fn active_dialog_owner_hwnd() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_null() && IsWindowVisible(fg) != 0 {
+            let mut fg_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid != 0 && fg_pid == GetCurrentProcessId() {
+                return fg;
+            }
+        }
+    }
+    if let Some(app) = MAIN_APP_HANDLE.get() {
+        if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            if main_win.is_visible().unwrap_or(false) {
+                if let Ok(raw) = main_win.hwnd() {
+                    return raw.0 as windows_sys::Win32::Foundation::HWND;
+                }
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn is_win32_common_dialog(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut class_buf = [0u16; 32];
+    let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+    if len <= 0 {
+        return false;
+    }
+    String::from_utf16_lossy(&class_buf[..len as usize]) == "#32770"
+}
+
 #[cfg(target_os = "windows")]
 fn is_hwnd_foreground_or_owned(hwnd_raw: isize) -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetForegroundWindow, IsChild, GA_ROOTOWNER,
+        GetAncestor, GetForegroundWindow, GetParent, GetWindow, GetWindowThreadProcessId, IsChild,
+        GA_ROOTOWNER, GW_OWNER,
     };
     if hwnd_raw == 0 {
         return false;
@@ -106,10 +207,42 @@ fn is_hwnd_foreground_or_owned(hwnd_raw: isize) -> bool {
         if fg.is_null() {
             return false;
         }
-        if fg == hwnd || IsChild(hwnd, fg) != 0 {
-            return true;
+        let mut owned = fg == hwnd
+            || IsChild(hwnd, fg) != 0
+            || GetAncestor(fg, GA_ROOTOWNER) == hwnd;
+
+        if !owned {
+            let mut cur = fg;
+            for _ in 0..8 {
+                let owner = GetWindow(cur, GW_OWNER);
+                let parent = if owner.is_null() { GetParent(cur) } else { owner };
+                if parent.is_null() || parent == cur {
+                    break;
+                }
+                if parent == hwnd || IsChild(hwnd, parent) != 0 {
+                    owned = true;
+                    break;
+                }
+                cur = parent;
+            }
         }
-        GetAncestor(fg, GA_ROOTOWNER) == hwnd
+
+        let is_dialog = is_win32_common_dialog(fg);
+        if !owned && is_dialog {
+            let mut fg_pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid != 0 && fg_pid == GetCurrentProcessId() {
+                owned = true;
+            }
+        }
+
+        // 若前台正是归属本窗口的 Windows 原生文件/系统对话框（含 WebView2 <input type="file">），
+        // 同步刷新关闭后宽限期，防止对话框关闭切回焦点的瞬间误触发失焦隐藏
+        if owned && is_dialog {
+            extend_modal_dialog_grace(POST_MODAL_DIALOG_GRACE_MS);
+        }
+
+        owned
     }
 }
 
@@ -188,7 +321,7 @@ fn read_hide_on_blur(app: &AppHandle) -> bool {
 
 /// 主窗口收到原生失焦事件后做短延迟二次校验：不盲目吞掉事件，仅过滤仍属于主窗/WebView2 子窗口的内部焦点交接
 pub fn schedule_main_blur_hide(app: &AppHandle) {
-    if is_main_window_pinned() {
+    if is_main_window_pinned() || is_modal_dialog_active() {
         return;
     }
     let expected_gen = current_main_show_gen();
@@ -198,6 +331,7 @@ pub fn schedule_main_blur_hide(app: &AppHandle) {
         if current_main_show_gen() != expected_gen
             || !MAIN_VISIBLE.load(Ordering::Acquire)
             || is_main_window_pinned()
+            || is_modal_dialog_active()
         {
             return;
         }
@@ -209,6 +343,7 @@ pub fn schedule_main_blur_hide(app: &AppHandle) {
             if current_main_show_gen() != expected_gen
                 || !MAIN_VISIBLE.load(Ordering::Acquire)
                 || is_main_window_pinned()
+                || is_modal_dialog_active()
             {
                 return;
             }
@@ -285,7 +420,7 @@ pub fn spawn_main_foreground_watchdog(app: &AppHandle, window: &WebviewWindow, e
             }
 
             let hide_on_blur = read_hide_on_blur(&app_handle);
-            let pinned = is_main_window_pinned();
+            let pinned = is_main_window_pinned() || is_modal_dialog_active();
             #[cfg(target_os = "windows")]
             let external_click = is_any_mouse_button_down() && !is_cursor_inside_hwnd(hwnd_raw);
             #[cfg(not(target_os = "windows"))]
@@ -330,6 +465,7 @@ pub fn spawn_main_foreground_watchdog(app: &AppHandle, window: &WebviewWindow, e
                             if current_main_show_gen() != expected_gen
                                 || !MAIN_VISIBLE.load(Ordering::Acquire)
                                 || is_main_window_pinned()
+                                || is_modal_dialog_active()
                                 || !read_hide_on_blur(&app_for_main)
                             {
                                 return;
@@ -856,16 +992,34 @@ pub fn is_main_window_pinned() -> bool {
     MAIN_WINDOW_PINNED.load(Ordering::Acquire)
 }
 
+fn notify_main_window_pinned_changed(pinned: bool) {
+    if let Some(app) = MAIN_APP_HANDLE.get() {
+        if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            if pinned {
+                let _ = win.set_always_on_top(true);
+            }
+            let _ = win.emit(EVENT_MAIN_PINNED_CHANGED, pinned);
+        }
+    }
+}
+
 pub fn set_main_window_pinned(pinned: bool) {
-    MAIN_WINDOW_PINNED.store(pinned, Ordering::Release);
+    let prev = MAIN_WINDOW_PINNED.swap(pinned, Ordering::AcqRel);
     if pinned {
         capture_external_foreground_window();
         ensure_pinned_foreground_tracker();
+    }
+    if prev != pinned {
+        notify_main_window_pinned_changed(pinned);
     }
 }
 
 /// 原子取消主窗口钉住状态，并返回取消前是否原本处于钉住状态
 pub fn take_main_window_pinned() -> bool {
-    MAIN_WINDOW_PINNED.swap(false, Ordering::AcqRel)
+    let was = MAIN_WINDOW_PINNED.swap(false, Ordering::AcqRel);
+    if was {
+        notify_main_window_pinned_changed(false);
+    }
+    was
 }
 

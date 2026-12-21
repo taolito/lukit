@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Ellipsis, File, Folder, X } from "lucide-react";
+import { Ellipsis, File, Folder, Pin, PinOff, X } from "lucide-react";
 import { FluentIcon, type FluentIconKind } from "./FluentIcons";
 import type { ClipboardAttachment } from "../types/search";
 
@@ -49,6 +49,7 @@ interface SearchBarProps {
   clipboardAttachment?: ClipboardAttachment | null;
   solo?: boolean;
   menuOpen: boolean;
+  pinned?: boolean;
   inputRef: React.RefObject<HTMLInputElement>;
   onChange: (value: string) => void;
   onCompositionChange?: (composing: boolean, value: string) => void;
@@ -58,6 +59,7 @@ interface SearchBarProps {
   onExitPlugin: () => void;
   onToggleMenu: () => void;
   onCloseMenu: () => void;
+  onTogglePin?: () => void;
   onOpenSettings: () => void;
   onOpenStore: () => void;
 }
@@ -68,6 +70,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   clipboardAttachment = null,
   solo = false,
   menuOpen,
+  pinned = false,
   inputRef,
   onChange,
   onCompositionChange,
@@ -77,6 +80,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   onExitPlugin,
   onToggleMenu,
   onCloseMenu,
+  onTogglePin,
   onOpenSettings,
   onOpenStore,
 }) => {
@@ -355,18 +359,33 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       <div ref={menuWrapRef} className="search-menu-wrap">
         <button
           type="button"
-          className={`search-menu-trigger ${menuOpen ? "is-open" : ""}`}
+          className={`search-menu-trigger ${menuOpen ? "is-open" : ""} ${pinned ? "is-pinned" : ""}`}
           onClick={onToggleMenu}
-          title="更多入口（偏好设置 / 插件商店）"
+          title={pinned ? "已钉在前台 · 更多入口" : "更多入口（钉在前台 / 软件设置 / 插件商店）"}
           aria-label="更多入口"
           aria-expanded={menuOpen}
           aria-haspopup="menu"
         >
           <Ellipsis size={17} />
+          {pinned && <span className="search-menu-pin-dot" aria-hidden="true" />}
         </button>
 
         {menuOpen && (
           <div className="win11-flyout-menu" role="menu">
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={pinned}
+              className={`flyout-menu-item ${pinned ? "is-active" : ""}`}
+              onClick={() => {
+                onCloseMenu();
+                onTogglePin?.();
+              }}
+            >
+              {pinned ? <PinOff size={16} /> : <Pin size={16} />}
+              <span>{pinned ? "取消钉住" : "钉在前台"}</span>
+            </button>
+            <div className="flyout-menu-divider" role="separator" />
             <button
               type="button"
               role="menuitem"

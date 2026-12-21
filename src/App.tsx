@@ -117,7 +117,7 @@ function computeWindowHeight(
   }
   const statusExtra = hasStatus ? 32 : 0;
   if (!hasQuery && itemCount === 0) {
-    return Math.max(BAR_HEIGHT + statusExtra, menuOpen ? 172 : 0);
+    return Math.max(BAR_HEIGHT + statusExtra, menuOpen ? 216 : 0);
   }
   if (hasQuery && itemCount === 0) {
     return BAR_HEIGHT + 92 + statusExtra;
@@ -167,6 +167,8 @@ export function App() {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [mainPinned, setMainPinned] = useState(false);
+  const userPinnedRef = useRef(false);
   const [appCount, setAppCount] = useState<number>(0);
   const [dataRoot, setDataRoot] = useState<string>("~/.lukit");
 
@@ -476,6 +478,9 @@ export function App() {
       .finally(() => {
         setBootstrapped(true);
       });
+    invoke<boolean>("get_main_window_pinned")
+      .then((pinned) => setMainPinned(Boolean(pinned)))
+      .catch(() => {});
     checkNewClipboard();
     return () => {
       if (resizeRafRef.current !== null) {
@@ -797,6 +802,7 @@ export function App() {
       unlistenAutoSync = fn;
     });
     let unlistenConfigUpdated: (() => void) | undefined;
+    let unlistenMainPinned: (() => void) | undefined;
     listen<string>("lukit:sync-notice", (event) => {
       if (event.payload) {
         flashStatus(event.payload, 5000);
@@ -811,6 +817,15 @@ export function App() {
     }).then((fn) => {
       unlistenConfigUpdated = fn;
     });
+    listen<boolean>("lukit://main-pinned-changed", (event) => {
+      const next = Boolean(event.payload);
+      setMainPinned(next);
+      if (!next) {
+        userPinnedRef.current = false;
+      }
+    }).then((fn) => {
+      unlistenMainPinned = fn;
+    });
 
     return () => {
       unlistenShown?.();
@@ -824,10 +839,26 @@ export function App() {
       unlistenAutoSync?.();
       unlistenSyncNotice?.();
       unlistenConfigUpdated?.();
+      unlistenMainPinned?.();
     };
   }, [loadRecent, runSearch, syncWindowHeight, checkNewClipboard, flashStatus, setPluginInputImmediate]);
 
+  const handleToggleMainPin = useCallback(async () => {
+    const next = !mainPinned;
+    try {
+      const applied = await invoke<boolean>("set_main_window_pinned", {
+        pinned: next,
+      });
+      userPinnedRef.current = applied;
+      setMainPinned(applied);
+      flashStatus(applied ? "已钉在前台" : "已取消钉住");
+    } catch (err) {
+      flashStatus(`切换钉住状态失败：${String(err)}`);
+    }
+  }, [mainPinned, flashStatus]);
+
   const unpinAndResetPinnedPlugin = useCallback(() => {
+    if (userPinnedRef.current) return;
     const exitingPlugin = activePluginRef.current;
     invoke<boolean>("unpin_main_window")
       .then((wasPinned) => {
@@ -1085,6 +1116,7 @@ export function App() {
         clipboardAttachment={isGlobalSearch ? clipboardAttachment : null}
         solo={isSoloBar}
         menuOpen={menuOpen}
+        pinned={mainPinned}
         inputRef={inputRef}
         onChange={(val) => {
           if (isGlobalSearch) {
@@ -1140,6 +1172,7 @@ export function App() {
         onExitPlugin={exitPluginMode}
         onToggleMenu={() => setMenuOpen((prev) => !prev)}
         onCloseMenu={() => setMenuOpen(false)}
+        onTogglePin={handleToggleMainPin}
         onOpenSettings={() => {
           if (modeRef.current === "plugin") unpinAndResetPinnedPlugin();
           setMode("settings");
