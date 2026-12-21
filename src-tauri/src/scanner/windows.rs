@@ -476,16 +476,18 @@ fn resolve_uwp_logo_path(install_dir: &Path, rel_logo: &str) -> Option<PathBuf> 
             if lower.contains("altform-unplated") {
                 score += 40;
             }
-            if lower.contains("targetsize-48") {
-                score += 35;
-            } else if lower.contains("targetsize-64") {
-                score += 30;
-            } else if lower.contains("targetsize-32") {
-                score += 25;
-            } else if lower.contains("targetsize-96") {
-                score += 22;
+            if lower.contains("targetsize-96") {
+                score += 38;
             } else if lower.contains("targetsize-256") {
-                score += 20;
+                score += 36;
+            } else if lower.contains("targetsize-64") {
+                score += 32;
+            } else if lower.contains("targetsize-48") {
+                score += 24;
+            } else if lower.contains("targetsize-32") {
+                score += 14;
+            } else if lower.contains("scale-400") {
+                score += 26;
             } else if lower.contains("scale-200") {
                 score += 18;
             } else if lower.contains("scale-150") {

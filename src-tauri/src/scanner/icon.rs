@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 const MAX_ICON_MEM_ENTRIES: usize = 64;
 const MAX_ICON_PIXEL_DIM: u32 = 128;
-const ICON_CACHE_VERSION: &str = "v2_128:";
+const ICON_CACHE_VERSION: &str = "v3_hires:";
 
 static ICON_MEM_CACHE: OnceLock<RwLock<HashMap<String, Option<String>>>> = OnceLock::new();
 static ICON_INIT_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
@@ -271,6 +271,41 @@ pub fn prune_icon_cache_dir(cache_dir: &Path, max_files: usize) {
     }
 }
 
+/// 展开 Windows 快捷方式图标路径中常见的 `%VAR%` 环境变量（如 `%ProgramFiles%`、`%LocalAppData%`）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn expand_windows_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name)
+                    .or_else(|_| std::env::var(var_name.to_ascii_uppercase()))
+                {
+                    out.push_str(&val);
+                    rest = &after_start[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after_start[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(target_os = "windows")]
 fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
     // Microsoft Store / UWP 应用解析出的 AppxManifest PNG 图标直接读取，清晰且免 GDI 转换
@@ -289,8 +324,8 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
     use std::sync::{Mutex, OnceLock};
 
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetObjectW, SelectObject,
-        BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
+        SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
     };
     use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows_sys::Win32::UI::Shell::{
@@ -313,6 +348,11 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
             .collect()
     }
 
+    fn utf16_z_to_string(buf: &[u16]) -> String {
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..nul])
+    }
+
     fn parse_icon_spec(spec: &str) -> (&str, i32) {
         if let Some((path, idx_str)) = spec.rsplit_once(',') {
             if let Ok(idx) = idx_str.trim().parse::<i32>() {
@@ -322,9 +362,65 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
         (spec, 0)
     }
 
+    /// 通过 Windows COM IShellLinkW 解析 .lnk 快捷方式的自定义 IconLocation 与目标可执行文件路径，
+    /// 避免直接对 .lnk 调用 SHGetFileInfoW(SHGFI_ICONLOCATION) 返回空字符串后跌落到 32x32 SHGFI_LARGEICON
+    unsafe fn resolve_lnk_icon_sources(lnk_path: &str) -> (Option<(String, i32)>, Option<String>) {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows_core::{Interface, HSTRING};
+
+        let mut icon_loc: Option<(String, i32)> = None;
+        let mut target_exe: Option<String> = None;
+
+        if let Ok(shell_link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) {
+            if let Ok(persist) = shell_link.cast::<IPersistFile>() {
+                let wide_lnk = HSTRING::from(lnk_path);
+                if persist.Load(&wide_lnk, STGM_READ).is_ok() {
+                    let mut icon_buf = [0u16; 1024];
+                    let mut icon_idx: i32 = 0;
+                    if shell_link.GetIconLocation(&mut icon_buf, &mut icon_idx).is_ok() {
+                        let raw = utf16_z_to_string(&icon_buf);
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            let expanded = expand_windows_env_vars(trimmed);
+                            icon_loc = Some((expanded, icon_idx));
+                        }
+                    }
+
+                    let mut path_buf = [0u16; 1024];
+                    if shell_link.GetPath(&mut path_buf, null_mut(), 0).is_ok() {
+                        let raw = utf16_z_to_string(&path_buf);
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            let expanded = expand_windows_env_vars(trimmed);
+                            target_exe = Some(expanded);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 兜底：若 COM 未解析出目标路径，使用纯 Rust MS-SHLLINK 解析器提取 TargetPath
+        if target_exe.is_none() {
+            if let Ok(bytes) = fs::read(lnk_path) {
+                if let Some((parsed_target, _, _)) = super::parse_lnk_bytes(&bytes) {
+                    let trimmed = parsed_target.trim();
+                    if !trimmed.is_empty() {
+                        target_exe = Some(expand_windows_env_vars(trimmed));
+                    }
+                }
+            }
+        }
+
+        (icon_loc, target_exe)
+    }
+
     unsafe fn extract_hicon_from_file(path: &str, index: i32) -> HICON {
-        let wide = to_wide(path);
-        if path.to_ascii_lowercase().ends_with(".ico") {
+        let expanded = expand_windows_env_vars(path);
+        let wide = to_wide(&expanded);
+        if expanded.to_ascii_lowercase().ends_with(".ico") {
             for dim in [256, 128] {
                 let h = LoadImageW(
                     null_mut(),
@@ -365,6 +461,118 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
             return large;
         }
         null_mut()
+    }
+
+    /// 直接通过 GetDIBits 读取 32bpp HBITMAP 的原始像素，避免 DrawIconEx 预乘黑边
+    unsafe fn read_32bpp_hbitmap_rgba(hbm: HBITMAP, unpremultiply: bool) -> Option<(u32, u32, Vec<u8>)> {
+        if hbm.is_null() {
+            return None;
+        }
+        let mut bm: BITMAP = zeroed();
+        if GetObjectW(
+            hbm as _,
+            size_of::<BITMAP>() as i32,
+            &mut bm as *mut _ as *mut core::ffi::c_void,
+        ) <= 0
+        {
+            return None;
+        }
+        let width = bm.bmWidth.unsigned_abs();
+        let height = bm.bmHeight.unsigned_abs();
+        if width == 0 || height == 0 || width > 1024 || height > 1024 {
+            return None;
+        }
+        if bm.bmBitsPixel != 32 {
+            return None;
+        }
+
+        let hdc = CreateCompatibleDC(null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+
+        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        let lines = GetDIBits(
+            hdc,
+            hbm,
+            0,
+            height,
+            bgra.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        DeleteDC(hdc);
+        if lines == 0 {
+            return None;
+        }
+
+        let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+        if !has_alpha {
+            return None;
+        }
+
+        // 检测是否为预乘 Alpha（若存在任意通道 > alpha 则已经是 straight alpha，无需反预乘）
+        let should_unpremultiply = unpremultiply
+            && !bgra
+                .chunks_exact(4)
+                .any(|px| px[3] > 0 && (px[0] > px[3] || px[1] > px[3] || px[2] > px[3]));
+
+        let mut rgba = Vec::with_capacity(bgra.len());
+        let mut has_visible = false;
+        for px in bgra.chunks_exact(4) {
+            let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+            if a > 0 {
+                has_visible = true;
+            }
+            if should_unpremultiply && a > 0 && a < 255 {
+                let a_u32 = a as u32;
+                let ur = (((r as u32) * 255 + (a_u32 / 2)) / a_u32).min(255) as u8;
+                let ug = (((g as u32) * 255 + (a_u32 / 2)) / a_u32).min(255) as u8;
+                let ub = (((b as u32) * 255 + (a_u32 / 2)) / a_u32).min(255) as u8;
+                rgba.extend_from_slice(&[ur, ug, ub, a]);
+            } else {
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        if !has_visible {
+            return None;
+        }
+        Some((width, height, rgba))
+    }
+
+    /// 通过 IShellItemImageFactory 获取 128x128 高清 Shell 图标（用于 MSI 广告快捷方式等无法直接提取 .exe 的场景）
+    unsafe fn extract_shell_item_image_png(path: &str) -> Option<Vec<u8>> {
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::UI::Shell::{
+            IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+        };
+        use windows_core::HSTRING;
+
+        let wide = HSTRING::from(path);
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&wide, None).ok()?;
+        let hbm = factory
+            .GetImage(SIZE { cx: 128, cy: 128 }, SIIGBF_ICONONLY)
+            .ok()?;
+        let raw_hbm = hbm.0 as HBITMAP;
+        let result = read_32bpp_hbitmap_rgba(raw_hbm, true)
+            .and_then(|(w, h, rgba)| encode_rgba_png(w, h, &rgba));
+        DeleteObject(raw_hbm as _);
+        result
     }
 
     /// 读取 HICON 内部实际位图尺寸，以 1:1 原生分辨率渲染，避免 GDI 强制拉伸造成边缘发虚
@@ -475,8 +683,27 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
         result
     }
 
-    /// 使用 DrawIconEx 按原生分辨率双通道渲染，兼容 32bpp RGBA、PNG 压缩 ICO、Electron/Qt 应用与传统掩码图标
+    /// 优先通过 GetDIBits 无损直读 32bpp HICON 原始 RGBA 像素（零 GDI 预乘黑边），
+    /// 传统非 32bpp 掩码图标则回退至 DrawIconEx 黑白双通道抗锯齿还原
     unsafe fn hicon_to_png(hicon: HICON) -> Option<Vec<u8>> {
+        let mut info: ICONINFO = zeroed();
+        if GetIconInfo(hicon, &mut info) != 0 {
+            let direct = if !info.hbmColor.is_null() {
+                read_32bpp_hbitmap_rgba(info.hbmColor, false)
+            } else {
+                None
+            };
+            if !info.hbmColor.is_null() {
+                DeleteObject(info.hbmColor as _);
+            }
+            if !info.hbmMask.is_null() {
+                DeleteObject(info.hbmMask as _);
+            }
+            if let Some((w, h, rgba)) = direct {
+                return encode_rgba_png(w, h, &rgba);
+            }
+        }
+
         let size = get_hicon_size(hicon);
         let black_bgra = render_hicon_to_dib(hicon, size, false)?;
         let pixel_count = (size as usize) * (size as usize);
@@ -491,10 +718,18 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
                 if a > 0 {
                     has_visible_pixel = true;
                 }
-                rgba.extend_from_slice(&[r, g, b, a]);
+                if a > 0 && a < 255 {
+                    let a_u32 = a as u32;
+                    let ur = (((r as u32) * 255 + (a_u32 / 2)) / a_u32).min(255) as u8;
+                    let ug = (((g as u32) * 255 + (a_u32 / 2)) / a_u32).min(255) as u8;
+                    let ub = (((b as u32) * 255 + (a_u32 / 2)) / a_u32).min(255) as u8;
+                    rgba.extend_from_slice(&[ur, ug, ub, a]);
+                } else {
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
             }
         } else {
-            // 传统非 32bpp 图标：通过黑底与白底差值精确还原抗锯齿 Alpha
+            // 传统非 32bpp 图标：通过黑底与白底差值精确还原抗锯齿 Alpha 并反预乘
             let white_bgra = render_hicon_to_dib(hicon, size, true)?;
             for i in 0..pixel_count {
                 let base = i * 4;
@@ -508,7 +743,15 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
                 if a > 0 {
                     has_visible_pixel = true;
                 }
-                rgba.extend_from_slice(&[br, bg, bb, a]);
+                if a > 0 && a < 255 {
+                    let a_u32 = a as u32;
+                    let ur = (((br as u32) * 255 + (a_u32 / 2)) / a_u32).min(255) as u8;
+                    let ug = (((bg as u32) * 255 + (a_u32 / 2)) / a_u32).min(255) as u8;
+                    let ub = (((bb as u32) * 255 + (a_u32 / 2)) / a_u32).min(255) as u8;
+                    rgba.extend_from_slice(&[ur, ug, ub, a]);
+                } else {
+                    rgba.extend_from_slice(&[br, bg, bb, a]);
+                }
             }
         }
 
@@ -523,18 +766,39 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
 
         let (spec_path, spec_idx) = parse_icon_spec(target);
         let mut hicon: HICON = null_mut();
-
-        // 1. 若明确带有 ",index" 或直接指向 .ico/.exe/.dll，优先精准提取原生高清图标
         let lower_spec = spec_path.to_ascii_lowercase();
-        if target.contains(',')
-            || lower_spec.ends_with(".ico")
-            || lower_spec.ends_with(".exe")
-            || lower_spec.ends_with(".dll")
+
+        // 1. 若是 .lnk 快捷方式，优先通过 IShellLinkW 解析自定义 IconLocation 与目标 .exe，提取 256/128 原生高清图标
+        if lower_spec.ends_with(".lnk") {
+            let (icon_loc, target_exe) = resolve_lnk_icon_sources(spec_path);
+            if let Some((icon_file, icon_idx)) = icon_loc {
+                if icon_file.to_ascii_lowercase().ends_with(".png") {
+                    if let Ok(bytes) = fs::read(&icon_file) {
+                        if !bytes.is_empty() {
+                            return Some(bytes);
+                        }
+                    }
+                }
+                hicon = extract_hicon_from_file(&icon_file, icon_idx);
+            }
+            if hicon.is_null() {
+                if let Some(exe_path) = target_exe {
+                    hicon = extract_hicon_from_file(&exe_path, 0);
+                }
+            }
+        }
+
+        // 2. 若明确带有 ",index" 或直接指向 .ico/.exe/.dll，直接精准提取原生高清图标
+        if hicon.is_null()
+            && (target.contains(',')
+                || lower_spec.ends_with(".ico")
+                || lower_spec.ends_with(".exe")
+                || lower_spec.ends_with(".dll"))
         {
             hicon = extract_hicon_from_file(spec_path, spec_idx);
         }
 
-        // 2. 若是 .lnk 或普通可执行文件，先查询 Shell IconLocation（覆盖钉钉、Apifox 等自定义快捷方式图标）
+        // 3. 回退到 Shell IconLocation（覆盖特殊关联文件）
         if hicon.is_null() {
             let wide = to_wide(spec_path);
             let mut shfi_loc: SHFILEINFOW = zeroed();
@@ -546,19 +810,21 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
                 SHGFI_ICONLOCATION,
             );
             if loc_res != 0 {
-                let nul_pos = shfi_loc
-                    .szDisplayName
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(shfi_loc.szDisplayName.len());
-                let icon_file = String::from_utf16_lossy(&shfi_loc.szDisplayName[..nul_pos]);
+                let icon_file = utf16_z_to_string(&shfi_loc.szDisplayName);
                 if !icon_file.trim().is_empty() {
                     hicon = extract_hicon_from_file(icon_file.trim(), shfi_loc.iIcon);
                 }
             }
         }
 
-        // 3. 回退到 SHGetFileInfoW(SHGFI_ICON | SHGFI_LARGEICON)
+        // 4. 若仍未拿到 HICON，优先使用 IShellItemImageFactory 获取 128x128 高清 Shell 图标（避免跌落 32x32）
+        if hicon.is_null() {
+            if let Some(png_bytes) = extract_shell_item_image_png(spec_path) {
+                return Some(png_bytes);
+            }
+        }
+
+        // 5. 最终兜底：SHGetFileInfoW(SHGFI_ICON | SHGFI_LARGEICON) / ExtractIconExW
         if hicon.is_null() {
             let wide = to_wide(spec_path);
             let mut shfi: SHFILEINFOW = zeroed();
@@ -574,7 +840,6 @@ fn extract_platform_icon_png(target: &str) -> Option<Vec<u8>> {
             }
         }
 
-        // 4. 最终回退：直接尝试 ExtractIconExW(spec_path, 0)
         if hicon.is_null() {
             hicon = extract_hicon_from_file(spec_path, 0);
         }
@@ -618,6 +883,19 @@ fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod icon_mem_tests {
     use super::*;
+
+    #[test]
+    fn test_expand_windows_env_vars() {
+        std::env::set_var("LUKIT_TEST_DIR", r"C:\Program Files");
+        assert_eq!(
+            expand_windows_env_vars(r"%LUKIT_TEST_DIR%\Google\Chrome\chrome.exe"),
+            r"C:\Program Files\Google\Chrome\chrome.exe"
+        );
+        assert_eq!(
+            expand_windows_env_vars(r"C:\NoVars\app.exe"),
+            r"C:\NoVars\app.exe"
+        );
+    }
 
     #[test]
     fn test_downscale_large_png_reduces_dimensions() {
