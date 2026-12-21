@@ -183,6 +183,74 @@
           routeListeners.delete(fn);
         };
       },
+      input: {
+        set: function (value, options) {
+          if (isStandalone() || !globalScope.parent) return;
+          var opts = options || {};
+          globalScope.parent.postMessage(
+            {
+              type: "lukit:set-input",
+              value: value == null ? "" : String(value),
+              focus: Boolean(opts.focus),
+              select: Boolean(opts.select),
+              silent: Boolean(opts.silent),
+            },
+            "*"
+          );
+        },
+        clear: function (options) {
+          if (isStandalone() || !globalScope.parent) return;
+          var opts = options || {};
+          globalScope.parent.postMessage(
+            {
+              type: "lukit:set-input",
+              value: "",
+              focus: Boolean(opts.focus),
+              silent: Boolean(opts.silent),
+            },
+            "*"
+          );
+        },
+        focus: function (options) {
+          if (isStandalone() || !globalScope.parent) return;
+          var opts = options || {};
+          globalScope.parent.postMessage(
+            {
+              type: "lukit:input-control",
+              action: "focus",
+              select: Boolean(opts.select),
+            },
+            "*"
+          );
+        },
+        blur: function () {
+          if (isStandalone() || !globalScope.parent) return;
+          globalScope.parent.postMessage(
+            {
+              type: "lukit:input-control",
+              action: "blur",
+            },
+            "*"
+          );
+        },
+        setPlaceholder: function (placeholder) {
+          if (isStandalone() || !globalScope.parent) return;
+          globalScope.parent.postMessage(
+            {
+              type: "lukit:input-control",
+              action: "set-placeholder",
+              placeholder: placeholder == null ? null : String(placeholder),
+            },
+            "*"
+          );
+        },
+        onChange: function (fn) {
+          inputListeners.add(fn);
+          return function () {
+            inputListeners.delete(fn);
+          };
+        },
+      },
       dispose: function () {
         if (typeof globalScope.removeEventListener === "function") {
           globalScope.removeEventListener("message", onMessage);
