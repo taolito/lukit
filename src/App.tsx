@@ -1053,7 +1053,7 @@ export function App() {
         if (target) {
           await executeItem(
             target.item.id,
-            Boolean(target.matchedByRegex || target.matchedByAttachment),
+            Boolean(target.matchedByRegex || target.matchedByOver || target.matchedByAttachment),
             e.ctrlKey || e.metaKey
           );
         }
