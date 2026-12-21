@@ -1,4 +1,5 @@
 pub mod icon;
+pub mod watcher;
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};

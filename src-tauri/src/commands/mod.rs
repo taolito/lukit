@@ -181,11 +181,38 @@ pub(super) fn schedule_frecency_cache_flush(app: AppHandle) {
     });
 }
 
-/// 启动期后台扫描本地应用、预处理拼音并原子写入二进制缓存
+/// 后台扫描本地应用、预处理拼音并原子写入二进制缓存（带并发防重入与待重扫合并，避免安装/卸载高峰期重复扫描）
 pub fn spawn_background_app_scan(app: AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static APP_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static APP_SCAN_PENDING: AtomicBool = AtomicBool::new(false);
+
+    if APP_SCAN_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        APP_SCAN_PENDING.store(true, Ordering::SeqCst);
+        return;
+    }
+
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = run_app_scan_now(app).await {
-            eprintln!("[lukit] background scan failed: {err}");
+        loop {
+            APP_SCAN_PENDING.store(false, Ordering::SeqCst);
+            if let Err(err) = run_app_scan_now(app.clone()).await {
+                eprintln!("[lukit] background scan failed: {err}");
+            }
+            if !APP_SCAN_PENDING.swap(false, Ordering::SeqCst) {
+                APP_SCAN_IN_FLIGHT.store(false, Ordering::SeqCst);
+                // 再次检查释放锁瞬间是否有新通知到达，避免漏扫
+                if APP_SCAN_PENDING.load(Ordering::SeqCst)
+                    && APP_SCAN_IN_FLIGHT
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
         }
     });
 }

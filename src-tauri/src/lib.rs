@@ -145,8 +145,11 @@ pub fn run() {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        // 30 分钟内已扫描且缓存非空时，冷启动跳过全量后台扫描，避免开机 CPU/磁盘抖动
-        if !cached.items.is_empty() && now_secs.saturating_sub(cached.updated_at_secs) < 1800 {
+        // 30 分钟内已扫描、缓存非空且监听的应用目录无新增/删除变更时，冷启动跳过全量后台扫描
+        if !cached.items.is_empty()
+            && now_secs.saturating_sub(cached.updated_at_secs) < 1800
+            && !scanner::watcher::has_watched_dirs_modified_since(cached.updated_at_secs)
+        {
             cache_is_fresh = true;
         }
         initial_indexed.extend(cached.items);
@@ -573,6 +576,7 @@ pub fn run() {
                 let watcher_paths = prewarm_paths.clone();
                 store::spawn_store_catalog_prewarm(app.handle().clone(), prewarm_paths);
                 plugin::watcher::spawn_local_plugins_watcher(app.handle().clone(), watcher_paths);
+                scanner::watcher::spawn_installed_apps_watcher(app.handle().clone());
                 spawn_clipboard_watcher(clipboard_watcher_store, app.handle().clone());
                 Ok(())
             });
