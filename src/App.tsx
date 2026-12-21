@@ -12,7 +12,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
 import { CompactTileGrid, seedIconCache, trimIconCache } from "./components/CompactTileGrid";
-import { PluginHostView } from "./components/PluginHostView";
+import {
+  PluginHostView,
+  type HostInputControlOptions,
+} from "./components/PluginHostView";
 
 const SettingsView = lazy(() =>
   import("./components/SettingsView").then((m) => ({ default: m.SettingsView }))
@@ -137,6 +140,9 @@ export function App() {
   const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
   const exitPluginModeRef = useRef<() => void>(() => {});
   const noticeTimerRef = useRef<number | null>(null);
+  const [pluginPlaceholders, setPluginPlaceholders] = useState<
+    Record<string, string>
+  >({});
   const [bootstrapped, setBootstrapped] = useState(false);
   const lastHeightRef = useRef<number>(187);
   const resizeRafRef = useRef<number | null>(null);
@@ -174,6 +180,8 @@ export function App() {
       };
     }
     if (mode === "plugin" && activePlugin) {
+      const sessionKey = `${activePlugin.pluginId}::${activePlugin.entryUrl}`;
+      const customPlaceholder = pluginPlaceholders[sessionKey];
       return {
         id: activePlugin.pluginId,
         name: activePlugin.name,
@@ -184,15 +192,16 @@ export function App() {
         ),
         iconUrl: activePlugin.iconUrl ?? null,
         placeholder:
-          activePlugin.pluginId === "json-formatter"
+          customPlaceholder ||
+          (activePlugin.pluginId === "json-formatter"
             ? "输入或粘贴 JSON 文本，实时同步至编辑器..."
             : activePlugin.pluginId === "calculator"
             ? "输入数学表达式，如 (128 + 32) * 1.5..."
-            : `输入内容传递给 ${activePlugin.name}...`,
+            : `输入内容传递给 ${activePlugin.name}...`),
       };
     }
     return null;
-  }, [mode, activePlugin]);
+  }, [mode, activePlugin, pluginPlaceholders]);
 
   const syncWindowHeight = useCallback((height: number, force = false) => {
     const rounded = Math.ceil(height);
@@ -213,6 +222,40 @@ export function App() {
         invoke("resize_window", { height: rounded }).catch(() => {});
       });
     }
+  }, []);
+
+  const handlePluginSetInput = useCallback(
+    (nextValue: string, options?: HostInputControlOptions) => {
+      setPluginInput(nextValue);
+      if (options?.focus || options?.select) {
+        window.setTimeout(() => {
+          const el = inputRef.current;
+          if (!el) return;
+          el.focus();
+          if (options.select) {
+            el.select();
+          } else {
+            el.setSelectionRange(nextValue.length, nextValue.length);
+          }
+        }, 0);
+      }
+    },
+    []
+  );
+
+  const handlePluginFocusInput = useCallback((select?: boolean) => {
+    window.setTimeout(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      if (select) {
+        el.select();
+      }
+    }, 0);
+  }, []);
+
+  const handlePluginBlurInput = useCallback(() => {
+    inputRef.current?.blur();
   }, []);
 
   const flashStatus = useCallback((msg: string, ms = 2800) => {
@@ -1029,6 +1072,20 @@ export function App() {
               mainWindowVisible={mainWindowVisible}
               onBack={exitPluginMode}
               onNotify={flashStatus}
+              onSetInput={handlePluginSetInput}
+              onFocusInput={handlePluginFocusInput}
+              onBlurInput={handlePluginBlurInput}
+              onSetInputPlaceholder={(ph) => {
+                setPluginPlaceholders((prev) => {
+                  const next = { ...prev };
+                  if (ph) {
+                    next[sessionKey] = ph;
+                  } else {
+                    delete next[sessionKey];
+                  }
+                  return next;
+                });
+              }}
             />
           </div>
         );

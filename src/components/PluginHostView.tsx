@@ -4,6 +4,12 @@ import { listen } from "@tauri-apps/api/event";
 import { KeyRound, ShieldCheck, X } from "lucide-react";
 import type { PluginSession } from "../types/search";
 
+export interface HostInputControlOptions {
+  focus?: boolean;
+  select?: boolean;
+  silent?: boolean;
+}
+
 interface PluginHostViewProps {
   session: PluginSession;
   pluginInput: string;
@@ -13,6 +19,10 @@ interface PluginHostViewProps {
   mainWindowVisible?: boolean;
   onBack: () => void;
   onNotify: (message: string, ms?: number) => void;
+  onSetInput?: (value: string, options?: HostInputControlOptions) => void;
+  onFocusInput?: (select?: boolean) => void;
+  onBlurInput?: () => void;
+  onSetInputPlaceholder?: (placeholder: string | null) => void;
 }
 
 interface PluginInvokeMessage {
@@ -24,6 +34,24 @@ interface PluginInvokeMessage {
 
 interface PluginEscapeMessage {
   type: "lukit:escape";
+}
+
+interface PluginSetInputMessage {
+  type: "lukit:set-input";
+  value?: unknown;
+  focus?: boolean;
+  select?: boolean;
+  silent?: boolean;
+}
+
+interface PluginInputControlMessage {
+  type: "lukit:input-control";
+  action?: "set" | "clear" | "focus" | "blur" | "set-placeholder" | string;
+  value?: unknown;
+  placeholder?: unknown;
+  focus?: boolean;
+  select?: boolean;
+  silent?: boolean;
 }
 
 interface ClipboardChangedEvent {
@@ -49,9 +77,14 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
   mainWindowVisible = true,
   onBack,
   onNotify,
+  onSetInput,
+  onFocusInput,
+  onBlurInput,
+  onSetInputPlaceholder,
 }) => {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const loadedRef = useRef(false);
+  const suppressedInputEchoRef = useRef<string | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
   const effectiveVisible = active && mainWindowVisible;
@@ -128,11 +161,76 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
   useEffect(() => {
     const handleMessage = async (event: MessageEvent) => {
       if (event.source !== iframeRef.current?.contentWindow) return;
-      const data = event.data as PluginInvokeMessage | PluginEscapeMessage | null;
+      const data = event.data as
+        | PluginInvokeMessage
+        | PluginEscapeMessage
+        | PluginSetInputMessage
+        | PluginInputControlMessage
+        | null;
       if (!data || typeof data !== "object") return;
 
       if (data.type === "lukit:escape") {
         if (activeRef.current) onBack();
+        return;
+      }
+
+      if (data.type === "lukit:set-input") {
+        if (!activeRef.current || !onSetInput) return;
+        const nextVal =
+          typeof data.value === "string"
+            ? data.value.slice(0, 100_000)
+            : data.value == null
+            ? ""
+            : String(data.value).slice(0, 100_000);
+        if (data.silent) {
+          suppressedInputEchoRef.current = nextVal;
+        }
+        onSetInput(nextVal, {
+          focus: Boolean(data.focus),
+          select: Boolean(data.select),
+          silent: Boolean(data.silent),
+        });
+        return;
+      }
+
+      if (data.type === "lukit:input-control") {
+        if (!activeRef.current) return;
+        if (data.action === "set" || data.action === "clear") {
+          if (!onSetInput) return;
+          const nextVal =
+            data.action === "clear"
+              ? ""
+              : typeof data.value === "string"
+              ? data.value.slice(0, 100_000)
+              : data.value == null
+              ? ""
+              : String(data.value).slice(0, 100_000);
+          if (data.silent) {
+            suppressedInputEchoRef.current = nextVal;
+          }
+          onSetInput(nextVal, {
+            focus: Boolean(data.focus),
+            select: Boolean(data.select),
+            silent: Boolean(data.silent),
+          });
+          return;
+        }
+        if (data.action === "focus") {
+          onFocusInput?.(Boolean(data.select));
+          return;
+        }
+        if (data.action === "blur") {
+          onBlurInput?.();
+          return;
+        }
+        if (data.action === "set-placeholder") {
+          const ph =
+            typeof data.placeholder === "string"
+              ? data.placeholder.trim().slice(0, 120) || null
+              : null;
+          onSetInputPlaceholder?.(ph);
+          return;
+        }
         return;
       }
 
@@ -245,7 +343,19 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
 
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [session.pluginId, session.permissions, active, onBack, onNotify, resolvedTheme, material]);
+  }, [
+    session.pluginId,
+    session.permissions,
+    active,
+    onBack,
+    onNotify,
+    onSetInput,
+    onFocusInput,
+    onBlurInput,
+    onSetInputPlaceholder,
+    resolvedTheme,
+    material,
+  ]);
 
   // 统一生命周期推送（shown/hidden）及退出插件时同步重置钉住状态
   useEffect(() => {
@@ -313,6 +423,14 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
 
   useEffect(() => {
     if (!loadedRef.current || !active) return;
+    if (
+      suppressedInputEchoRef.current !== null &&
+      suppressedInputEchoRef.current === pluginInput
+    ) {
+      suppressedInputEchoRef.current = null;
+      return;
+    }
+    suppressedInputEchoRef.current = null;
     postToSandbox({ type: "lukit:input", value: pluginInput });
   }, [pluginInput, active]);
 
