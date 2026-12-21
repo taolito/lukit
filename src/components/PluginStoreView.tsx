@@ -29,7 +29,7 @@ import {
 import { FluentIcon, resolveFluentIconKind } from "./FluentIcons";
 import type { LukitConfig } from "../types/config";
 import {
-  formatKeyEventToHotkey,
+  startHotkeyRecordingSession,
   formatWindowModeLabel,
 } from "../utils/shortcuts";
 import type {
@@ -506,7 +506,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   });
   const [installed, setInstalled] = useState<InstalledPluginSummary[]>([]);
   const [loading, setLoading] = useState(false);
-  const [installingId, setInstallingId] = useState<string | null>(null);
+  const [installingIds, setInstallingIds] = useState<Record<string, boolean>>({});
   const [installProgress, setInstallProgress] = useState<
     Record<string, PluginInstallProgress>
   >({});
@@ -1090,28 +1090,25 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       return;
     }
     document.body.dataset.recordingHotkey = "true";
+    const target = recordingShortcutTarget;
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.key === "Escape") {
+    const stop = startHotkeyRecordingSession({
+      onCancel: () => {
         setRecordingShortcutTarget(null);
-        return;
-      }
-      const combo = formatKeyEventToHotkey(e);
-      if (!combo) return;
-      handleBindPluginShortcut(
-        recordingShortcutTarget.pluginId,
-        recordingShortcutTarget.label,
-        combo,
-        recordingShortcutTarget.featureCode,
-        recordingShortcutTarget.openMode ?? null
-      );
-    };
+      },
+      onCapture: (combo) => {
+        handleBindPluginShortcut(
+          target.pluginId,
+          target.label,
+          combo,
+          target.featureCode,
+          target.openMode ?? null
+        );
+      },
+    });
 
-    window.addEventListener("keydown", onKeyDown, true);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
+      stop();
       delete document.body.dataset.recordingHotkey;
     };
   }, [recordingShortcutTarget, handleBindPluginShortcut]);
@@ -1129,9 +1126,9 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     e?: React.MouseEvent
   ) => {
     e?.stopPropagation();
-    if (!plugin.remoteEntry || installingId === plugin.id) return;
+    if (!plugin.remoteEntry || installingIds[plugin.id]) return;
     const isUpdate = plugin.installed && plugin.hasUpdate;
-    setInstallingId(plugin.id);
+    setInstallingIds((prev) => ({ ...prev, [plugin.id]: true }));
     setNotice(
       isUpdate
         ? `正在下载并更新 ${plugin.name} 至 v${plugin.remoteEntry.version}...`
@@ -1172,7 +1169,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     } catch (err) {
       setNotice(`${isUpdate ? "更新" : "安装"}失败：${String(err)}`);
     } finally {
-      setInstallingId(null);
+      setInstallingIds((prev) => {
+        if (!prev[plugin.id]) return prev;
+        const next = { ...prev };
+        delete next[plugin.id];
+        return next;
+      });
       setInstallProgress((prev) => {
         if (!(plugin.id in prev)) return prev;
         const next = { ...prev };
@@ -1396,12 +1398,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                   <button
                     type="button"
                     className="fluent-btn primary"
-                    disabled={installingId === selectedPlugin.id}
+                    disabled={Boolean(installingIds[selectedPlugin.id])}
                     onClick={() => handleInstall(selectedPlugin)}
                   >
                     <Download size={13} />
                     <span>
-                      {installingId === selectedPlugin.id
+                      {Boolean(installingIds[selectedPlugin.id])
                         ? formatInstallLabel(selectedPlugin.id, false)
                         : "获取并安装"}
                     </span>
@@ -1412,12 +1414,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                       <button
                         type="button"
                         className="fluent-btn primary"
-                        disabled={installingId === selectedPlugin.id}
+                        disabled={Boolean(installingIds[selectedPlugin.id])}
                         onClick={() => handleInstall(selectedPlugin)}
                       >
                         <ArrowUpCircle size={13} />
                         <span>
-                          {installingId === selectedPlugin.id
+                          {Boolean(installingIds[selectedPlugin.id])
                             ? formatInstallLabel(selectedPlugin.id, false)
                             : selectedPlugin.latestVersion
                             ? `更新至 v${selectedPlugin.latestVersion}`
@@ -2219,7 +2221,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                         <button
                           type="button"
                           className="store-quick-btn is-update"
-                          disabled={installingId === p.id}
+                          disabled={Boolean(installingIds[p.id])}
                           title={
                             p.latestVersion
                               ? `点击更新至 v${p.latestVersion}`
@@ -2229,7 +2231,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                         >
                           <ArrowUpCircle size={11} />
                           <span>
-                            {installingId === p.id
+                            {Boolean(installingIds[p.id])
                               ? formatInstallLabel(p.id, true)
                               : "有更新"}
                           </span>
@@ -2250,10 +2252,10 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
                         <button
                           type="button"
                           className="store-quick-btn is-primary"
-                          disabled={installingId === p.id}
+                          disabled={Boolean(installingIds[p.id])}
                           onClick={(e) => handleInstall(p, e)}
                         >
-                          {installingId === p.id
+                          {Boolean(installingIds[p.id])
                             ? formatInstallLabel(p.id, true)
                             : "获取"}
                         </button>

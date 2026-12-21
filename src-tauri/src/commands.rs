@@ -40,6 +40,8 @@ pub struct AppState {
     pub config: Mutex<LukitConfig>,
     pub clipboard_history: ClipboardHistoryStore,
     pub paths: LukitPaths,
+    pub hotkey_recording_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub hotkey_shortcuts_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -964,17 +966,90 @@ pub fn spawn_background_app_scan(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn start_hotkey_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<()> {
+    use std::sync::atomic::Ordering;
+
+    let my_gen = state.hotkey_recording_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.hotkey_shortcuts_paused.store(true, Ordering::SeqCst);
+
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        let _ = app.global_shortcut().unregister_all();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::hotkey::spawn_windows_hotkey_recorder(
+            app.clone(),
+            state.hotkey_recording_gen.clone(),
+            my_gen,
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = (&app, my_gen);
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn stop_hotkey_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<()> {
+    use std::sync::atomic::Ordering;
+
+    state.hotkey_recording_gen.fetch_add(1, Ordering::SeqCst);
+    let was_paused = state.hotkey_shortcuts_paused.swap(false, Ordering::SeqCst);
+
+    #[cfg(desktop)]
+    if was_paused {
+        if let Ok(cfg) = state.config.lock() {
+            let _ = reregister_all_shortcuts(&app, &cfg);
+        }
+    }
+
+    #[cfg(not(desktop))]
+    let _ = (&app, was_paused);
+
+    Ok(())
+}
+
+#[tauri::command]
 pub fn update_hotkey(
     hotkey: String,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
+    use std::sync::atomic::Ordering;
+    state.hotkey_recording_gen.fetch_add(1, Ordering::SeqCst);
+    let was_paused = state.hotkey_shortcuts_paused.swap(false, Ordering::SeqCst);
+
     #[cfg(desktop)]
     {
-        let (_new_shortcut, canonical) = crate::hotkey::parse_hotkey(&hotkey)?;
+        let (_new_shortcut, canonical) = match crate::hotkey::parse_hotkey(&hotkey) {
+            Ok(v) => v,
+            Err(err) => {
+                if was_paused {
+                    if let Ok(cfg) = state.config.lock() {
+                        let _ = reregister_all_shortcuts(&app, &cfg);
+                    }
+                }
+                return Err(err);
+            }
+        };
         let prev_cfg = {
             let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
-            check_shortcut_conflict(&cfg, None, &canonical)?;
+            if let Err(err) = check_shortcut_conflict(&cfg, None, &canonical) {
+                if was_paused {
+                    let _ = reregister_all_shortcuts(&app, &cfg);
+                }
+                return Err(err);
+            }
             cfg.clone()
         };
 
@@ -1146,15 +1221,30 @@ pub fn set_plugin_shortcut(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
-    let (updated, _) = bind_plugin_shortcut_internal(
+    use std::sync::atomic::Ordering;
+    state.hotkey_recording_gen.fetch_add(1, Ordering::SeqCst);
+    let was_paused = state.hotkey_shortcuts_paused.swap(false, Ordering::SeqCst);
+    match bind_plugin_shortcut_internal(
         &app,
         &state,
         &plugin_id,
         feature_code.as_deref(),
         open_mode.as_deref(),
         hotkey.as_deref(),
-    )?;
-    Ok(updated)
+    ) {
+        Ok((updated, _)) => Ok(updated),
+        Err(err) => {
+            #[cfg(desktop)]
+            if was_paused {
+                if let Ok(cfg) = state.config.lock() {
+                    let _ = reregister_all_shortcuts(&app, &cfg);
+                }
+            }
+            #[cfg(not(desktop))]
+            let _ = was_paused;
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
