@@ -1,35 +1,12 @@
 import React, { useEffect, useMemo, useState } from "react";
-import appIconUrl from "../../src-tauri/icons/128x128@2x.png";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  Check,
-  Clock,
   Cloud,
-  CloudDownload,
-  CloudUpload,
-  Bug,
-  Copy,
-  ExternalLink,
-  EyeOff,
   FileCode2,
-  FolderOpen,
-  GitBranch,
-  HardDrive,
   Info,
   Keyboard,
-  Languages,
-  Layers,
-  Lock,
   Palette,
-  Plus,
-  Power,
-  RefreshCw,
-  RotateCcw,
-  Save,
-  ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
-  X,
 } from "lucide-react";
 import type {
   AppInfo,
@@ -50,175 +27,20 @@ import type {
 import type { InstalledPluginSummary } from "../types/store";
 import {
   startHotkeyRecordingSession,
-  formatOpenModeBadge,
   parsePluginShortcutTarget,
   type ParsedPluginShortcutTarget,
 } from "../utils/shortcuts";
 import {
-  SearchableComboBox,
-  SegmentedControl,
-  SettingsCard,
-  ThemeThumbCard,
-  WinToggleSwitch,
-} from "./settings/FluentControls";
-
-type SettingsSection =
-  | "appearance"
-  | "behavior"
-  | "sync"
-  | "config"
-  | "shortcuts"
-  | "about";
-
-interface SettingsViewProps {
-  config: LukitConfig;
-  appCount: number;
-  dataRoot: string;
-  filterQuery: string;
-  onUpdateConfig: (next: LukitConfig) => Promise<void>;
-  onApplyRemoteConfig: (synced: LukitConfig) => void;
-  onRescanned: (count: number) => void;
-}
-
-const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[] }> = [
-  {
-    section: "appearance",
-    keywords: [
-      "常规",
-      "开机",
-      "自启",
-      "自启动",
-      "启动",
-      "autostart",
-      "startup",
-      "外观",
-      "材质",
-      "主题",
-      "深色",
-      "浅色",
-      "色彩",
-      "mica",
-      "acrylic",
-      "亚克力",
-      "柔雾",
-      "冰霜",
-      "失焦",
-      "隐藏",
-      "dark",
-      "light",
-    ],
-  },
-  {
-    section: "behavior",
-    keywords: [
-      "导入",
-      "快捷方式",
-      "自定义应用",
-      "本地应用",
-      "正则",
-      "regex",
-      "匹配规则",
-      "最近",
-      "上限",
-      "检索",
-      "拼音",
-      "正则",
-      "扫描",
-      "索引",
-      "uwp",
-      "recent",
-      "pinyin",
-      "regex",
-      "scan",
-    ],
-  },
-  {
-    section: "sync",
-    keywords: [
-      "同步",
-      "webdav",
-      "git",
-      "s3",
-      "云",
-      "加密",
-      "解密",
-      "密钥",
-      "隐私",
-      "aes",
-      "定时",
-      "自动同步",
-      "频率",
-      "interval",
-      "sync",
-      "crypto",
-    ],
-  },
-  {
-    section: "config",
-    keywords: ["配置", "本地", "json", "路径", "目录", "数据", "config"],
-  },
-  {
-    section: "shortcuts",
-    keywords: [
-      "快捷",
-      "按键",
-      "热键",
-      "hotkey",
-      "shortcut",
-      "alt",
-      "esc",
-      "backspace",
-      "网格",
-    ],
-  },
-  {
-    section: "about",
-    keywords: [
-      "关于",
-      "about",
-      "版本",
-      "version",
-      "更新",
-      "update",
-      "github",
-      "仓库",
-      "开源",
-      "反馈",
-      "issue",
-      "release",
-    ],
-  },
-];
-
-const PROTOCOL_META: Record<
-  SyncProtocol,
-  { name: string; statusText: string; nativeReady: boolean }
-> = {
-  webdav: {
-    name: "WebDAV",
-    statusText: "支持原生加密直连",
-    nativeReady: true,
-  },
-  git: {
-    name: "Git 仓库",
-    statusText: "独立配置托管（直连开发中）",
-    nativeReady: false,
-  },
-  s3: {
-    name: "S3 对象存储",
-    statusText: "独立配置托管（直连开发中）",
-    nativeReady: false,
-  },
-};
-
-function formatTimestamp(unixSecs: number | null): string {
-  if (!unixSecs) return "尚未执行云端同步";
-  try {
-    return `最近同步：${new Date(unixSecs * 1000).toLocaleString()}`;
-  } catch {
-    return "最近同步：已完成";
-  }
-}
+  KEYWORD_ROUTES,
+  PROTOCOL_META,
+  type SettingsSection,
+  type SettingsViewProps,
+} from "./settings/constants";
+import { AppearanceSection } from "./settings/AppearanceSection";
+import { BehaviorSection } from "./settings/BehaviorSection";
+import { SyncSection } from "./settings/SyncSection";
+import { ShortcutsSection } from "./settings/ShortcutsSection";
+import { AboutSection, ConfigSection } from "./settings/AboutAndConfigSections";
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   config,
@@ -1119,1349 +941,157 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* 右侧 9 列 WinUI 3 内容区 */}
       <section className="win-settings-content">
         {section === "appearance" && (
-          <>
-            <header className="win-pane-header">
-              <div className="win-pane-header-text">
-                <h2 className="win-pane-title">常规与外观</h2>
-                <p className="win-pane-subtitle">
-                  管理开机自启动、色彩主题、窗口柔雾表面材质与失焦隐藏行为，变更实时生效
-                </p>
-              </div>
-            </header>
-
-            <SettingsCard
-              icon={<Power size={16} />}
-              title="开机自动启动"
-              description={
-                autostartNotice ||
-                "默认开启，可随时自定义关闭；登录系统时自动在后台静默启动并驻留系统托盘"
-              }
-              action={
-                <WinToggleSwitch
-                  checked={autostartEnabled}
-                  disabled={togglingAutostart}
-                  onChange={handleToggleAutostart}
-                  ariaLabel="开机自动启动"
-                />
-              }
-            />
-
-            <div className="win-section-block">
-              <div className="win-block-label">色彩模式</div>
-              <div className="win-theme-grid">
-                <ThemeThumbCard
-                  mode="dark"
-                  label="深色柔雾"
-                  active={config.theme === "dark"}
-                  onSelect={handleThemeChange}
-                />
-                <ThemeThumbCard
-                  mode="light"
-                  label="浅色冰霜"
-                  active={config.theme === "light"}
-                  onSelect={handleThemeChange}
-                />
-                <ThemeThumbCard
-                  mode="system"
-                  label="跟随系统"
-                  active={config.theme === "system"}
-                  onSelect={handleThemeChange}
-                />
-              </div>
-            </div>
-
-            <SettingsCard
-              icon={<Layers size={16} />}
-              title="窗口表面材质"
-              description="默认使用高不透明 Mica 柔雾，彻底避免底层窗口文字透出干扰"
-              action={
-                <SegmentedControl<MaterialMode>
-                  value={config.material || "mica"}
-                  onChange={handleMaterialChange}
-                  options={[
-                    { value: "mica", label: "Mica 柔雾" },
-                    { value: "acrylic", label: "Acrylic" },
-                  ]}
-                />
-              }
-            />
-
-            <SettingsCard
-              icon={<EyeOff size={16} />}
-              title="失焦时自动隐藏窗口"
-              description="切换到其他桌面应用时自动收起 Lukit 悬浮主窗"
-              action={
-                <WinToggleSwitch
-                  checked={config.window.hideOnBlur}
-                  onChange={handleHideOnBlurChange}
-                  ariaLabel="失焦时自动隐藏窗口"
-                />
-              }
-            />
-
-            <SettingsCard
-              icon={<RefreshCw size={16} />}
-              title="插件自动更新"
-              description="检测到已安装插件存在商店新版本时自动静默升级；关闭后需在插件商店手动更新"
-              action={
-                <WinToggleSwitch
-                  checked={config.autoUpdatePlugins ?? true}
-                  onChange={handleAutoUpdatePluginsChange}
-                  ariaLabel="插件自动更新"
-                />
-              }
-            />
-          </>
+          <AppearanceSection
+            config={config}
+            autostartEnabled={autostartEnabled}
+            togglingAutostart={togglingAutostart}
+            autostartNotice={autostartNotice}
+            handleThemeChange={handleThemeChange}
+            handleMaterialChange={handleMaterialChange}
+            handleHideOnBlurChange={handleHideOnBlurChange}
+            handleAutoUpdatePluginsChange={handleAutoUpdatePluginsChange}
+            handleToggleAutostart={handleToggleAutostart}
+          />
         )}
 
         {section === "behavior" && (
-          <>
-            <header className="win-pane-header">
-              <div className="win-pane-header-text">
-                <h2 className="win-pane-title">检索与索引</h2>
-                <p className="win-pane-subtitle">
-                  控制中文拼音检索、插件正则直达与本地应用索引（最近打开数量随窗口宽度自适应）
-                </p>
-              </div>
-            </header>
-
-            <SettingsCard
-              icon={<Languages size={16} />}
-              title="中文全拼与首字母检索"
-              description="使用 nucleo-matcher 索引，应用始终优先于插件"
-              action={
-                <WinToggleSwitch
-                  checked={config.search.pinyin}
-                  onChange={handlePinyinChange}
-                  ariaLabel="中文全拼与首字母检索"
-                />
-              }
-            />
-
-            <SettingsCard
-              icon={<Sparkles size={16} />}
-              title="插件正则自动识别"
-              description="粘贴 JSON、色值或输入算式时自动置顶匹配插件"
-              action={
-                <WinToggleSwitch
-                  checked={config.search.regexMatch ?? true}
-                  onChange={handleRegexMatchChange}
-                  ariaLabel="插件正则自动识别"
-                />
-              }
-            />
-
-            <SettingsCard
-              icon={<HardDrive size={16} />}
-              title="本地应用与 UWP 索引"
-              description={`当前已索引 ${appCount} 个应用（含系统工具、Store 应用与手动导入项）`}
-              action={
-                <button
-                  type="button"
-                  className="win-btn-secondary"
-                  disabled={rescanning}
-                  onClick={handleRescan}
-                >
-                  <RefreshCw
-                    size={13}
-                    className={rescanning ? "is-spinning" : ""}
-                  />
-                  <span>{rescanning ? "扫描中..." : "重新扫描"}</span>
-                </button>
-              }
-            />
-
-            {behaviorNotice && (
-              <div className="win-inline-notice">{behaviorNotice}</div>
-            )}
-
-            <div className="win-plugin-shortcuts-card">
-              <div className="win-plugin-shortcuts-head">
-                <div className="win-plugin-shortcuts-title-wrap">
-                  <FolderOpen size={15} />
-                  <div>
-                    <div className="win-plugin-shortcuts-title">
-                      导入本地快捷方式与应用
-                    </div>
-                    <div className="win-plugin-shortcuts-desc">
-                      选择任意目录的 .lnk / .exe / 脚本等快捷方式或便携应用，选择后即自动加入搜索索引
-                    </div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="win-btn-primary"
-                  disabled={pickingAppFile}
-                  onClick={handlePickLocalApp}
-                >
-                  <FolderOpen size={13} />
-                  <span>{pickingAppFile ? "选择中..." : "导入文件"}</span>
-                </button>
-              </div>
-
-              {(config.customApps ?? []).length === 0 ? (
-                <div className="win-plugin-shortcuts-empty">
-                  暂未导入本地快捷方式或应用，点击右上角「导入文件」选择后即可自动添加。
-                </div>
-              ) : (
-                <div className="win-plugin-shortcuts-list">
-                  {(config.customApps ?? []).map((entry) => (
-                    <div key={entry.id} className="win-custom-row">
-                      <div className="win-custom-row-main">
-                        <div className="win-custom-row-title-line">
-                          <span className="win-custom-row-title">{entry.name}</span>
-                          {entry.aliases.map((al) => (
-                            <span key={al} className="win-tag-pill">
-                              {al}
-                            </span>
-                          ))}
-                        </div>
-                        <div className="win-custom-row-sub" title={entry.exec}>
-                          {entry.exec}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="win-icon-btn-subtle"
-                        title="移除此导入项"
-                        onClick={() => handleDeleteCustomApp(entry)}
-                      >
-                        <X size={14} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="win-plugin-shortcuts-card">
-              <div className="win-plugin-shortcuts-head">
-                <div className="win-plugin-shortcuts-title-wrap">
-                  <Sparkles size={15} />
-                  <div>
-                    <div className="win-plugin-shortcuts-title">
-                      自定义匹配正则
-                    </div>
-                    <div className="win-plugin-shortcuts-desc">
-                      为任意应用或插件添加正则表达式，输入或粘贴命中文本时自动置顶匹配
-                    </div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="win-btn-primary"
-                  onClick={() => setShowAddRegexForm((v) => !v)}
-                >
-                  <Plus size={13} />
-                  <span>{showAddRegexForm ? "收起" : "新增正则"}</span>
-                </button>
-              </div>
-
-              {showAddRegexForm && (
-                <div className="win-custom-form">
-                  <div className="win-field">
-                    <span className="win-field-label">绑定目标（应用 / 插件）</span>
-                    <SearchableComboBox
-                      options={targetOptions}
-                      value={regexTargetId}
-                      onChange={setRegexTargetId}
-                      placeholder="请选择要绑定的应用或插件..."
-                      searchPlaceholder="输入名称或路径筛选..."
-                      emptyText="未找到匹配的应用或插件"
-                    />
-                  </div>
-                  <div className="win-custom-form-grid">
-                    <label className="win-field">
-                      <span className="win-field-label">正则表达式（Rust regex 语法）</span>
-                      <input
-                        className="win-input win-input-mono"
-                        placeholder="例如：^[A-Z]{2,}-\d+$ 或 ^https?://"
-                        value={regexPattern}
-                        onChange={(e) => setRegexPattern(e.target.value)}
-                      />
-                    </label>
-                    <label className="win-field">
-                      <span className="win-field-label">备注说明（可选）</span>
-                      <input
-                        className="win-input"
-                        placeholder="例如：工单号 / 链接 / 色值"
-                        value={regexNote}
-                        onChange={(e) => setRegexNote(e.target.value)}
-                      />
-                    </label>
-                  </div>
-                  <label className="win-field">
-                    <span className="win-field-label">实时测试文本（可选）</span>
-                    <input
-                      className="win-input"
-                      placeholder="输入一段示例文本验证是否命中..."
-                      value={regexSample}
-                      onChange={(e) => setRegexSample(e.target.value)}
-                    />
-                  </label>
-                  {regexValidation && (
-                    <div
-                      className={`win-regex-test-status ${
-                        !regexValidation.valid
-                          ? "is-error"
-                          : regexValidation.matched === true
-                          ? "is-match"
-                          : "is-neutral"
-                      }`}
-                    >
-                      {!regexValidation.valid
-                        ? regexValidation.error
-                        : regexValidation.matched === true
-                        ? "正则有效 · 示例文本已命中"
-                        : regexValidation.matched === false
-                        ? "正则有效 · 示例文本未命中"
-                        : "正则语法校验通过"}
-                    </div>
-                  )}
-                  <div className="win-custom-form-actions">
-                    <button
-                      type="button"
-                      className="win-btn-secondary"
-                      onClick={() => setShowAddRegexForm(false)}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="win-btn-primary"
-                      onClick={handleSaveRegexRule}
-                    >
-                      <Save size={13} />
-                      <span>保存规则</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {(config.customRegexRules ?? []).length === 0 ? (
-                <div className="win-plugin-shortcuts-empty">
-                  暂未配置自定义匹配正则，点击右上角「新增正则」即可为常用应用或插件绑定快速匹配规则。
-                </div>
-              ) : (
-                <div className="win-plugin-shortcuts-list">
-                  {(config.customRegexRules ?? []).map((rule) => (
-                    <div key={rule.id} className="win-custom-row">
-                      <div className="win-custom-row-main">
-                        <div className="win-custom-row-title-line">
-                          <span className="win-tag-pill">
-                            {rule.targetCategory === "plugin" ? "插件" : "应用"}
-                          </span>
-                          <span className="win-custom-row-title">
-                            {rule.targetLabel || rule.targetId}
-                          </span>
-                          <code className="win-regex-pill">{rule.pattern}</code>
-                        </div>
-                        {rule.note && (
-                          <div className="win-custom-row-sub">{rule.note}</div>
-                        )}
-                      </div>
-                      <div className="win-custom-row-actions">
-                        <WinToggleSwitch
-                          checked={rule.enabled}
-                          onChange={(checked) =>
-                            handleToggleRegexRule(rule.id, checked)
-                          }
-                          ariaLabel={`启用 ${rule.targetLabel} 正则规则`}
-                        />
-                        <button
-                          type="button"
-                          className="win-icon-btn-subtle"
-                          title="删除此正则规则"
-                          onClick={() => handleDeleteRegexRule(rule)}
-                        >
-                          <X size={14} />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </>
+          <BehaviorSection
+            config={config}
+            appCount={appCount}
+            rescanning={rescanning}
+            behaviorNotice={behaviorNotice}
+            pickingAppFile={pickingAppFile}
+            showAddRegexForm={showAddRegexForm}
+            setShowAddRegexForm={setShowAddRegexForm}
+            regexTargetId={regexTargetId}
+            setRegexTargetId={setRegexTargetId}
+            regexPattern={regexPattern}
+            setRegexPattern={setRegexPattern}
+            regexNote={regexNote}
+            setRegexNote={setRegexNote}
+            regexSample={regexSample}
+            setRegexSample={setRegexSample}
+            regexValidation={regexValidation}
+            targetOptions={targetOptions}
+            handlePinyinChange={handlePinyinChange}
+            handleRegexMatchChange={handleRegexMatchChange}
+            handleRescan={handleRescan}
+            handlePickLocalApp={handlePickLocalApp}
+            handleDeleteCustomApp={handleDeleteCustomApp}
+            handleSaveRegexRule={handleSaveRegexRule}
+            handleToggleRegexRule={handleToggleRegexRule}
+            handleDeleteRegexRule={handleDeleteRegexRule}
+          />
         )}
 
         {section === "sync" && (
-          <>
-            <header className="win-pane-header">
-              <div className="win-pane-header-text">
-                <h2 className="win-pane-title">云同步与加密</h2>
-                <p className="win-pane-subtitle">
-                  跨设备加密同步本地配置与插件清单，各协议配置独立保存、互不覆盖
-                </p>
-              </div>
-              <span className="win-security-badge">
-                <ShieldCheck size={13} />
-                <span>AES-256-GCM</span>
-              </span>
-            </header>
-
-            <SettingsCard
-              icon={<Cloud size={16} />}
-              title="启用端到端加密同步"
-              description={`当前生效协议：${activeMeta.name} · ${formatTimestamp(config.webdav?.lastSyncAt ?? null)}`}
-              action={
-                <WinToggleSwitch
-                  checked={syncEnabled}
-                  onChange={handleToggleSyncEnabled}
-                  ariaLabel="启用端到端加密同步"
-                />
-              }
-            />
-
-            <div
-              className={`win-sync-panel ${syncEnabled ? "" : "is-dimmed"}`}
-              aria-disabled={!syncEnabled}
-            >
-              <div className="win-sync-row">
-                <div className="win-sync-protocol-info">
-                  <span className="win-sync-label">同步后端协议</span>
-                  <span
-                    className={`win-protocol-pill ${activeMeta.nativeReady ? "is-ready" : "is-staged"}`}
-                  >
-                    <span className="win-protocol-dot" />
-                    <span>
-                      当前：{activeMeta.name}（{activeMeta.statusText}）
-                    </span>
-                  </span>
-                </div>
-                <SegmentedControl<SyncProtocol>
-                  value={activeProtocol}
-                  onChange={handleProtocolChange}
-                  options={[
-                    { value: "webdav", label: "WebDAV" },
-                    { value: "git", label: "Git 仓库" },
-                    { value: "s3", label: "S3 对象存储" },
-                  ]}
-                />
-              </div>
-
-              {/* 按协议彻底隔离的专属表单区 */}
-              {activeProtocol === "webdav" && (
-                <>
-                  <div className="win-sync-field-label">WebDAV 服务器地址</div>
-                  <div className="win-sync-url-row">
-                    <input
-                      type="text"
-                      className="win-mono-input"
-                      value={davUrl}
-                      onChange={(e) => setDavUrl(e.target.value)}
-                      placeholder="https://dav.jianguoyun.com/dav/"
-                      spellCheck={false}
-                    />
-                    <button
-                      type="button"
-                      className="win-btn-primary"
-                      disabled={syncBusy !== null}
-                      onClick={handleSyncOrSave}
-                      title="对比本地与云端配置，执行字段级合并并将变更推送到云端"
-                    >
-                      <RefreshCw size={13} />
-                      <span>
-                        {syncBusy === "sync" ? "同步中..." : "立即同步"}
-                      </span>
-                    </button>
-                  </div>
-                </>
-              )}
-
-              {activeProtocol === "git" && (
-                <>
-                  <div className="win-sync-field-label">
-                    Git 远端仓库地址与分支
-                  </div>
-                  <div className="win-sync-url-row">
-                    <input
-                      type="text"
-                      className="win-mono-input"
-                      value={gitRepoUrl}
-                      onChange={(e) => setGitRepoUrl(e.target.value)}
-                      placeholder="https://github.com/yourname/lukit-sync.git"
-                      spellCheck={false}
-                    />
-                    <input
-                      type="text"
-                      className="win-mono-input win-branch-input"
-                      value={gitBranch}
-                      onChange={(e) => setGitBranch(e.target.value)}
-                      placeholder="main"
-                      spellCheck={false}
-                    />
-                    <button
-                      type="button"
-                      className="win-btn-primary"
-                      onClick={handleSyncOrSave}
-                    >
-                      <Save size={13} />
-                      <span>保存配置</span>
-                    </button>
-                  </div>
-                </>
-              )}
-
-              {activeProtocol === "s3" && (
-                <>
-                  <div className="win-sync-field-label">
-                    S3 Endpoint、Bucket 与 Region
-                  </div>
-                  <div className="win-sync-url-row">
-                    <input
-                      type="text"
-                      className="win-mono-input"
-                      value={s3Endpoint}
-                      onChange={(e) => setS3Endpoint(e.target.value)}
-                      placeholder="https://<account>.r2.cloudflarestorage.com"
-                      spellCheck={false}
-                    />
-                    <button
-                      type="button"
-                      className="win-btn-primary"
-                      onClick={handleSyncOrSave}
-                    >
-                      <Save size={13} />
-                      <span>保存配置</span>
-                    </button>
-                  </div>
-                  <div className="win-sync-two-col">
-                    <input
-                      type="text"
-                      className="win-mono-input"
-                      value={s3Bucket}
-                      onChange={(e) => setS3Bucket(e.target.value)}
-                      placeholder="Bucket 名称（如 lukit-backup）"
-                      spellCheck={false}
-                    />
-                    <input
-                      type="text"
-                      className="win-mono-input"
-                      value={s3Region}
-                      onChange={(e) => setS3Region(e.target.value)}
-                      placeholder="Region（默认 auto）"
-                      spellCheck={false}
-                    />
-                  </div>
-                </>
-              )}
-
-              <div className="win-sync-schedule-box">
-                <div className="win-sync-schedule-head">
-                  <div className="win-sync-schedule-info">
-                    <div className="win-sync-schedule-title">
-                      <Clock size={13} />
-                      <span>定时自动同步</span>
-                    </div>
-                    <div className="win-sync-schedule-desc">
-                      {autoSyncEnabled
-                        ? activeProtocol === "webdav"
-                          ? `已开启：启动时自动检查拉取，每 ${autoSyncIntervalText} 双向合并并补装缺失插件`
-                          : `已开启定时配置（每 ${autoSyncIntervalText}），当前协议原生直连接入后自动生效`
-                        : "启用 WebDAV 后启动时会自动检查合并，开启定时后按间隔后台双向同步"}
-                    </div>
-                  </div>
-                  <WinToggleSwitch
-                    checked={autoSyncEnabled}
-                    onChange={handleToggleAutoSync}
-                    ariaLabel="定时自动同步"
-                  />
-                </div>
-                {autoSyncEnabled && (
-                  <div className="win-sync-schedule-freq">
-                    <span className="win-sync-scope-label">同步频率</span>
-                    <SegmentedControl<number>
-                      value={autoSyncInterval}
-                      onChange={handleAutoSyncIntervalChange}
-                      options={[
-                        { value: 15, label: "15 分钟" },
-                        { value: 30, label: "30 分钟" },
-                        { value: 60, label: "1 小时" },
-                        { value: 360, label: "6 小时" },
-                        { value: 1440, label: "24 小时" },
-                      ]}
-                    />
-                  </div>
-                )}
-              </div>
-
-              <div className="win-sync-footer">
-                <div className="win-sync-scope">
-                  <span className="win-sync-scope-label">同步范围</span>
-                  <kbd className="win-kbd-pill">config.json</kbd>
-                  <kbd className="win-kbd-pill">community-plugins.json</kbd>
-                </div>
-                <button
-                  type="button"
-                  className="win-link-btn"
-                  onClick={() => setShowAdvancedSync((v) => !v)}
-                >
-                  {showAdvancedSync
-                    ? "收起凭据与拉取/推送"
-                    : activeProtocol === "webdav"
-                      ? "账号密码 / 拉取与推送 / 主密钥"
-                      : "访问令牌 / 本机主密钥"}
-                </button>
-              </div>
-
-              {showAdvancedSync && (
-                <div className="win-sync-advanced">
-                  {activeProtocol === "webdav" && (
-                    <>
-                      <div className="win-sync-two-col">
-                        <input
-                          type="text"
-                          className="win-mono-input"
-                          value={davUser}
-                          onChange={(e) => setDavUser(e.target.value)}
-                          placeholder="WebDAV 账号"
-                          spellCheck={false}
-                        />
-                        <input
-                          type="password"
-                          className="win-mono-input"
-                          value={davPass}
-                          onChange={(e) => setDavPass(e.target.value)}
-                          placeholder="WebDAV 应用密码"
-                        />
-                      </div>
-                      <div className="win-sync-manual-row">
-                        <span className="win-sync-scope-label">
-                          手动覆盖操作
-                        </span>
-                        <div className="win-sync-manual-actions">
-                          {confirmPullSync ? (
-                            <div className="win-confirm-inline">
-                              <button
-                                type="button"
-                                className="win-btn-warn"
-                                disabled={syncBusy !== null}
-                                onClick={handleConfirmPullSync}
-                              >
-                                {syncBusy === "pull"
-                                  ? "拉取中..."
-                                  : "确认覆盖本地"}
-                              </button>
-                              <button
-                                type="button"
-                                className="win-btn-secondary"
-                                onClick={() => setConfirmPullSync(false)}
-                              >
-                                取消
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              className="win-btn-secondary"
-                              disabled={syncBusy !== null}
-                              onClick={() => {
-                                setConfirmPushSync(false);
-                                setConfirmPullSync(true);
-                              }}
-                            >
-                              <CloudDownload size={13} />
-                              <span>拉取覆盖本地</span>
-                            </button>
-                          )}
-
-                          {confirmPushSync ? (
-                            <div className="win-confirm-inline">
-                              <button
-                                type="button"
-                                className="win-btn-warn"
-                                disabled={syncBusy !== null}
-                                onClick={handleConfirmPushSync}
-                              >
-                                {syncBusy === "push"
-                                  ? "推送中..."
-                                  : "确认覆盖云端"}
-                              </button>
-                              <button
-                                type="button"
-                                className="win-btn-secondary"
-                                onClick={() => setConfirmPushSync(false)}
-                              >
-                                取消
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              className="win-btn-secondary"
-                              disabled={syncBusy !== null}
-                              onClick={() => {
-                                setConfirmPullSync(false);
-                                setConfirmPushSync(true);
-                              }}
-                            >
-                              <CloudUpload size={13} />
-                              <span>推送覆盖云端</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  )}
-
-                  {activeProtocol === "git" && (
-                    <div className="win-sync-key-row">
-                      <input
-                        type="password"
-                        className="win-mono-input"
-                        value={gitToken}
-                        onChange={(e) => setGitToken(e.target.value)}
-                        placeholder="Git Personal Access Token（PAT）"
-                      />
-                      <button
-                        type="button"
-                        className="win-btn-secondary"
-                        onClick={handleSyncOrSave}
-                      >
-                        保存 Token
-                      </button>
-                    </div>
-                  )}
-
-                  {activeProtocol === "s3" && (
-                    <div className="win-sync-two-col">
-                      <input
-                        type="text"
-                        className="win-mono-input"
-                        value={s3AccessKey}
-                        onChange={(e) => setS3AccessKey(e.target.value)}
-                        placeholder="S3 Access Key ID"
-                        spellCheck={false}
-                      />
-                      <input
-                        type="password"
-                        className="win-mono-input"
-                        value={s3SecretKey}
-                        onChange={(e) => setS3SecretKey(e.target.value)}
-                        placeholder="S3 Secret Access Key"
-                      />
-                    </div>
-                  )}
-
-                  <div className="win-sync-key-row">
-                    <Lock size={13} className="win-muted-icon" />
-                    <input
-                      type="password"
-                      className="win-mono-input"
-                      value={masterKeyInput}
-                      onChange={(e) => {
-                        setMasterKeyInput(e.target.value);
-                        setConfirmClearKey(false);
-                      }}
-                      placeholder={
-                        encStatus?.configured
-                          ? "已配置本机主密钥（留空点击可清除，输入新密码可更新）"
-                          : "设置端到端加密主密钥（仅存本机）"
-                      }
-                    />
-                    {confirmClearKey ? (
-                      <div className="win-confirm-inline">
-                        <button
-                          type="button"
-                          className="win-btn-warn"
-                          onClick={handleConfirmClearKey}
-                        >
-                          确认清除
-                        </button>
-                        <button
-                          type="button"
-                          className="win-btn-secondary"
-                          onClick={() => setConfirmClearKey(false)}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="win-btn-secondary"
-                        onClick={handleSaveMasterKey}
-                      >
-                        {!masterKeyInput.trim() && encStatus?.configured
-                          ? "清除密钥"
-                          : "保存密钥"}
-                      </button>
-                    )}
-                  </div>
-                  {cryptoNotice && (
-                    <div className="win-inline-notice">{cryptoNotice}</div>
-                  )}
-                </div>
-              )}
-
-              {syncNotice && (
-                <div className="win-inline-notice">{syncNotice}</div>
-              )}
-            </div>
-          </>
+          <SyncSection
+            config={config}
+            activeProtocol={activeProtocol}
+            syncEnabled={syncEnabled}
+            activeMeta={activeMeta}
+            autoSyncEnabled={autoSyncEnabled}
+            autoSyncInterval={autoSyncInterval}
+            autoSyncIntervalText={autoSyncIntervalText}
+            davUrl={davUrl}
+            setDavUrl={setDavUrl}
+            davUser={davUser}
+            setDavUser={setDavUser}
+            davPass={davPass}
+            setDavPass={setDavPass}
+            gitRepoUrl={gitRepoUrl}
+            setGitRepoUrl={setGitRepoUrl}
+            gitBranch={gitBranch}
+            setGitBranch={setGitBranch}
+            gitToken={gitToken}
+            setGitToken={setGitToken}
+            s3Endpoint={s3Endpoint}
+            setS3Endpoint={setS3Endpoint}
+            s3Bucket={s3Bucket}
+            setS3Bucket={setS3Bucket}
+            s3Region={s3Region}
+            setS3Region={setS3Region}
+            s3AccessKey={s3AccessKey}
+            setS3AccessKey={setS3AccessKey}
+            s3SecretKey={s3SecretKey}
+            setS3SecretKey={setS3SecretKey}
+            syncBusy={syncBusy}
+            syncNotice={syncNotice}
+            showAdvancedSync={showAdvancedSync}
+            setShowAdvancedSync={setShowAdvancedSync}
+            confirmPullSync={confirmPullSync}
+            setConfirmPullSync={setConfirmPullSync}
+            confirmPushSync={confirmPushSync}
+            setConfirmPushSync={setConfirmPushSync}
+            confirmClearKey={confirmClearKey}
+            setConfirmClearKey={setConfirmClearKey}
+            encStatus={encStatus}
+            masterKeyInput={masterKeyInput}
+            setMasterKeyInput={setMasterKeyInput}
+            cryptoNotice={cryptoNotice}
+            handleToggleSyncEnabled={handleToggleSyncEnabled}
+            handleProtocolChange={handleProtocolChange}
+            handleToggleAutoSync={handleToggleAutoSync}
+            handleAutoSyncIntervalChange={handleAutoSyncIntervalChange}
+            handleSyncOrSave={handleSyncOrSave}
+            handleConfirmPushSync={handleConfirmPushSync}
+            handleConfirmPullSync={handleConfirmPullSync}
+            handleSaveMasterKey={handleSaveMasterKey}
+            handleConfirmClearKey={handleConfirmClearKey}
+          />
         )}
 
         {section === "config" && (
-          <>
-            <header className="win-pane-header">
-              <div className="win-pane-header-text">
-                <h2 className="win-pane-title">本地配置</h2>
-                <p className="win-pane-subtitle">
-                  所有设置实时持久化为明文 JSON 文件，便于 Git 版本管理与手动微调
-                </p>
-              </div>
-              <button
-                type="button"
-                className="win-btn-secondary"
-                onClick={handleOpenDataDir}
-              >
-                <FolderOpen size={13} />
-                <span>打开目录</span>
-              </button>
-            </header>
-
-            <div className="win-code-card">
-              <div className="win-code-card-head">
-                <span className="win-code-path" title={dataRoot}>
-                  ~/.lukit/config.json
-                </span>
-                <button
-                  type="button"
-                  className="win-btn-primary"
-                  onClick={handleCopyConfig}
-                >
-                  {copied ? <Check size={13} /> : <Copy size={13} />}
-                  <span>{copied ? "已复制" : "复制 JSON"}</span>
-                </button>
-              </div>
-              <pre className="win-code-preview">{configJsonText}</pre>
-            </div>
-          </>
+          <ConfigSection
+            copied={copied}
+            dataRoot={dataRoot}
+            configJsonText={configJsonText}
+            handleOpenDataDir={handleOpenDataDir}
+            handleCopyConfig={handleCopyConfig}
+          />
         )}
 
         {section === "shortcuts" && (
-          <>
-            <header className="win-pane-header">
-              <div className="win-pane-header-text">
-                <h2 className="win-pane-title">快捷键</h2>
-                <p className="win-pane-subtitle">
-                  全局唤起热键与纯键盘导航操作，点击唤起键帽可重新录制
-                </p>
-              </div>
-              {config.shortcut !== "Alt+Space" && (
-                <button
-                  type="button"
-                  className="win-btn-secondary"
-                  onClick={handleResetHotkey}
-                >
-                  <RotateCcw size={13} />
-                  <span>恢复默认</span>
-                </button>
-              )}
-            </header>
-
-            <SettingsCard
-              icon={<Keyboard size={16} />}
-              title="唤起 / 隐藏主搜索框"
-              description={
-                recordingHotkey
-                  ? "请按下新的组合键（如 Ctrl+Space），按 Esc 取消"
-                  : hotkeyFeedback || "点击右侧键帽可自定义全局唤起快捷键"
-              }
-              action={
-                <button
-                  type="button"
-                  className={`win-kbd-trigger ${recordingHotkey ? "is-recording" : ""}`}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    setHotkeyFeedback(null);
-                    setRecordingHotkey((v) => !v);
-                  }}
-                >
-                  {recordingHotkey ? (
-                    <kbd className="win-kbd is-accent">等待按键...</kbd>
-                  ) : (
-                    shortcutKeys.map((k) => (
-                      <kbd key={k} className="win-kbd">
-                        {k}
-                      </kbd>
-                    ))
-                  )}
-                </button>
-              }
-            />
-
-            <div className="win-plugin-shortcuts-card">
-              <div className="win-plugin-shortcuts-head">
-                <div className="win-plugin-shortcuts-title-wrap">
-                  <Sparkles size={15} className="win-muted-icon" />
-                  <div>
-                    <div className="win-plugin-shortcuts-title">
-                      插件快捷键管理（{boundPluginShortcuts.length}）
-                    </div>
-                    <div className="win-plugin-shortcuts-desc">
-                      集中管理所有插件绑定的全局热键，支持点击键帽重新录制、新增或解绑（窗口打开方式由插件声明决定）
-                    </div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className={
-                    showAddPluginShortcut ? "win-btn-secondary" : "win-btn-primary"
-                  }
-                  onClick={() => {
-                    setShowAddPluginShortcut((v) => !v);
-                    setPluginHotkeyFeedback(null);
-                  }}
-                >
-                  <Plus size={13} />
-                  <span>{showAddPluginShortcut ? "收起新增" : "新增快捷键"}</span>
-                </button>
-              </div>
-
-              {boundPluginShortcuts.length === 0 ? (
-                <div className="win-plugin-shortcuts-empty">
-                  暂未绑定任何插件快捷键，点击右上角「新增快捷键」绑定，或在插件设置页中通过 API 绑定
-                </div>
-              ) : (
-                <div className="win-plugin-shortcuts-list">
-                  {boundPluginShortcuts.map((item) => {
-                    const plugin = pluginById.get(item.pluginId);
-                    const pluginName = plugin?.name ?? item.pluginId;
-                    const matchedPage = plugin?.pages?.find(
-                      (p) =>
-                        (item.featureCode && p.id === item.featureCode) ||
-                        (!item.featureCode && p.default)
-                    );
-                    const feat = item.featureCode
-                      ? plugin?.features?.find((f) => f.code === item.featureCode)
-                      : null;
-                    const pageTitle =
-                      matchedPage?.title ||
-                      feat?.explain ||
-                      item.featureCode ||
-                      "主界面";
-                    const displayLabel =
-                      plugin && (plugin.pages?.length ?? 0) <= 1 && matchedPage?.default
-                        ? pluginName
-                        : `${pluginName} · ${pageTitle}`;
-                    const effectivePageId = matchedPage?.id ?? item.featureCode;
-                    const effectiveOpenMode: "main" | "window" =
-                      matchedPage?.kind ??
-                      (item.openMode === "window" ? "window" : "main");
-                    const isRec =
-                      recordingPluginTarget?.pluginId === item.pluginId &&
-                      recordingPluginTarget?.featureCode === effectivePageId &&
-                      recordingPluginTarget?.openMode === effectiveOpenMode;
-                    const keys = item.hotkey.split("+").filter(Boolean);
-
-                    return (
-                      <div key={item.targetKey} className="win-plugin-shortcut-row">
-                        <div className="win-plugin-shortcut-meta">
-                          <span className="win-plugin-shortcut-name">
-                            {displayLabel}
-                          </span>
-                          <span className="win-kbd-pill">
-                            {formatOpenModeBadge(effectiveOpenMode)}
-                          </span>
-                          {!plugin && (
-                            <span className="win-kbd-pill">未安装</span>
-                          )}
-                        </div>
-                        <div className="win-plugin-shortcut-actions">
-                          {confirmUnbindTargetKey === item.targetKey ? (
-                            <div className="win-confirm-inline">
-                              <button
-                                type="button"
-                                className="win-btn-warn"
-                                onClick={() =>
-                                  handleUnbindPluginShortcut(item, displayLabel)
-                                }
-                              >
-                                确认删除
-                              </button>
-                              <button
-                                type="button"
-                                className="win-btn-secondary"
-                                onClick={() => setConfirmUnbindTargetKey(null)}
-                              >
-                                取消
-                              </button>
-                            </div>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className={`win-kbd-trigger ${isRec ? "is-recording" : ""}`}
-                                title="点击重新录制该插件快捷键"
-                                onClick={() => {
-                                  setRecordingHotkey(false);
-                                  setConfirmUnbindTargetKey(null);
-                                  setPluginHotkeyFeedback(null);
-                                  setRecordingPluginTarget((prev) =>
-                                    prev &&
-                                    prev.pluginId === item.pluginId &&
-                                    prev.featureCode === effectivePageId &&
-                                    prev.openMode === effectiveOpenMode
-                                      ? null
-                                      : {
-                                          pluginId: item.pluginId,
-                                          featureCode: effectivePageId,
-                                          openMode: effectiveOpenMode,
-                                          label: displayLabel,
-                                        }
-                                  );
-                                }}
-                              >
-                                {isRec ? (
-                                  <kbd className="win-kbd is-accent">等待按键...</kbd>
-                                ) : (
-                                  keys.map((k) => (
-                                    <kbd key={k} className="win-kbd">
-                                      {k}
-                                    </kbd>
-                                  ))
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                className="win-btn-secondary win-btn-icon-sm"
-                                title="删除此快捷键"
-                                onClick={() => {
-                                  setRecordingPluginTarget(null);
-                                  setRecordingHotkey(false);
-                                  setPluginHotkeyFeedback(null);
-                                  setConfirmUnbindTargetKey(item.targetKey);
-                                }}
-                              >
-                                <X size={12} />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {showAddPluginShortcut && (
-                installedPlugins.length === 0 ? (
-                  <div className="win-plugin-shortcuts-empty">
-                    当前暂无已安装的插件，请先在「插件商店」安装或启用插件后再绑定快捷键
-                  </div>
-                ) : (() => {
-                  const bindablePages = (selectedAddPlugin?.pages ?? []).filter(
-                    (p) => p.allowShortcut
-                  );
-                  const fallbackDefaultPage =
-                    bindablePages.find((p) => p.default) ?? bindablePages[0] ?? null;
-                  const activePage =
-                    bindablePages.find((p) => p.id === newShortcutFeature) ??
-                    fallbackDefaultPage;
-                  const pluginOptions = installedPlugins.map((p) => ({
-                    value: p.id,
-                    label: p.name,
-                    badge: p.enabled ? undefined : "已禁用",
-                    subtitle: p.id,
-                  }));
-                  const pageOptions = bindablePages.map((p) => ({
-                    value: p.id,
-                    label: p.title || p.id,
-                    badge: p.kind === "window" ? "独立窗口" : "主界面",
-                    subtitle: p.route ? `${p.id} · ${p.route}` : p.id,
-                  }));
-
-                  return (
-                    <div className="win-plugin-shortcut-add">
-                      <div style={{ flex: "1 1 180px", minWidth: 165, maxWidth: 230 }}>
-                        <SearchableComboBox
-                          options={pluginOptions}
-                          value={newShortcutPluginId}
-                          onChange={(val) => {
-                            setNewShortcutPluginId(val);
-                            setNewShortcutFeature("");
-                          }}
-                          placeholder="选择插件..."
-                          searchPlaceholder="搜索已安装插件..."
-                          emptyText="未找到匹配插件"
-                        />
-                      </div>
-
-                      {bindablePages.length > 1 ? (
-                        <div style={{ flex: "1 1 170px", minWidth: 155, maxWidth: 220 }}>
-                          <SearchableComboBox
-                            options={pageOptions}
-                            value={activePage?.id ?? ""}
-                            onChange={(val) => setNewShortcutFeature(val)}
-                            placeholder="选择目标页面..."
-                            searchPlaceholder="筛选页面..."
-                            emptyText="无可选页面"
-                          />
-                        </div>
-                      ) : (
-                        activePage && (
-                          <span className="win-kbd-pill">
-                            {activePage.kind === "window" ? "独立窗口" : "主界面"}
-                          </span>
-                        )
-                      )}
-
-                      <button
-                        type="button"
-                        className="win-btn-primary"
-                        disabled={
-                          !selectedAddPlugin ||
-                          !selectedAddPlugin.enabled ||
-                          !activePage
-                        }
-                        onClick={() => {
-                          if (!selectedAddPlugin || !activePage) return;
-                          const label =
-                            bindablePages.length > 1
-                              ? `${selectedAddPlugin.name} · ${activePage.title}`
-                              : `${selectedAddPlugin.name}（${activePage.kind === "window" ? "独立窗口" : "主界面"}）`;
-                          setRecordingHotkey(false);
-                          setPluginHotkeyFeedback("请按下要绑定的组合键（按 Esc 取消）");
-                          setRecordingPluginTarget({
-                            pluginId: selectedAddPlugin.id,
-                            featureCode: activePage.id,
-                            openMode: activePage.kind,
-                            label,
-                          });
-                        }}
-                      >
-                        <Keyboard size={13} />
-                        <span>
-                          {recordingPluginTarget ? "等待按键..." : "录制并绑定"}
-                        </span>
-                      </button>
-                    </div>
-                  );
-                })()
-              )}
-
-              {pluginHotkeyFeedback && (
-                <div className="win-inline-notice">{pluginHotkeyFeedback}</div>
-              )}
-            </div>
-
-            <SettingsCard
-              icon={<RotateCcw size={16} />}
-              title="退出当前停靠插件"
-              description="在设置、插件商店或停靠插件内按 Esc，或空输入按 Backspace 返回"
-              action={
-                <div className="win-kbd-group">
-                  <kbd className="win-kbd">Esc</kbd>
-                  <kbd className="win-kbd">Backspace</kbd>
-                </div>
-              }
-            />
-
-            <SettingsCard
-              icon={<ShieldCheck size={16} />}
-              title="以管理员权限打开所选应用"
-              description="在搜索结果或最近打开磁贴上按住 Ctrl 配合回车或单击，直接以管理员身份提权运行"
-              action={
-                <div className="win-kbd-group">
-                  <kbd className="win-kbd">Ctrl</kbd>
-                  <kbd className="win-kbd">Enter</kbd>
-                  <span style={{ fontSize: 11, color: "var(--text-tertiary)", margin: "0 2px" }}>/</span>
-                  <kbd className="win-kbd">Ctrl</kbd>
-                  <kbd className="win-kbd">单击</kbd>
-                </div>
-              }
-            />
-
-            <SettingsCard
-              icon={<SlidersHorizontal size={16} />}
-              title="7 列正方形网格导航"
-              description="使用方向键在应用与插件磁贴间快速移动，按回车直接启动"
-              action={
-                <div className="win-kbd-group">
-                  <kbd className="win-kbd">↑</kbd>
-                  <kbd className="win-kbd">↓</kbd>
-                  <kbd className="win-kbd">←</kbd>
-                  <kbd className="win-kbd">→</kbd>
-                  <kbd className="win-kbd">Enter</kbd>
-                </div>
-              }
-            />
-          </>
+          <ShortcutsSection
+            config={config}
+            recordingHotkey={recordingHotkey}
+            setRecordingHotkey={setRecordingHotkey}
+            hotkeyFeedback={hotkeyFeedback}
+            setHotkeyFeedback={setHotkeyFeedback}
+            installedPlugins={installedPlugins}
+            recordingPluginTarget={recordingPluginTarget}
+            setRecordingPluginTarget={setRecordingPluginTarget}
+            pluginHotkeyFeedback={pluginHotkeyFeedback}
+            setPluginHotkeyFeedback={setPluginHotkeyFeedback}
+            newShortcutPluginId={newShortcutPluginId}
+            setNewShortcutPluginId={setNewShortcutPluginId}
+            newShortcutFeature={newShortcutFeature}
+            setNewShortcutFeature={setNewShortcutFeature}
+            showAddPluginShortcut={showAddPluginShortcut}
+            setShowAddPluginShortcut={setShowAddPluginShortcut}
+            confirmUnbindTargetKey={confirmUnbindTargetKey}
+            setConfirmUnbindTargetKey={setConfirmUnbindTargetKey}
+            shortcutKeys={shortcutKeys}
+            boundPluginShortcuts={boundPluginShortcuts}
+            pluginById={pluginById}
+            selectedAddPlugin={selectedAddPlugin}
+            handleUnbindPluginShortcut={handleUnbindPluginShortcut}
+            handleResetHotkey={handleResetHotkey}
+          />
         )}
 
         {section === "about" && (
-          <>
-            <h2 className="win-section-title">关于</h2>
-
-            <div className="win-about-hero">
-              <div className="win-about-brand">
-                <img
-                  src={appIconUrl}
-                  alt={appInfo?.name ?? "Lukit"}
-                  className="win-about-logo"
-                  draggable={false}
-                />
-                <div className="win-about-meta">
-                  <div className="win-about-name-row">
-                    <span className="win-about-name">
-                      {appInfo?.name ?? "Lukit"}
-                    </span>
-                    <span className="win-kbd-pill">
-                      v{appInfo?.version ?? "0.1.0"}
-                    </span>
-                  </div>
-                  <div className="win-about-tagline">
-                    本地优先、极速唤起的跨平台桌面效率启动器与插件工具箱
-                  </div>
-                  <div className="win-about-env">
-                    <span>
-                      {(appInfo?.os ?? "windows").toUpperCase()} ·{" "}
-                      {appInfo?.arch ?? "x86_64"}
-                    </span>
-                    <span>·</span>
-                    <span>{appInfo?.license ?? "MIT"} 开源协议</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="win-about-actions">
-                <button
-                  type="button"
-                  className="win-btn-primary"
-                  disabled={checkingUpdate}
-                  onClick={handleCheckUpdate}
-                >
-                  <RefreshCw
-                    size={13}
-                    className={checkingUpdate ? "spin-icon" : ""}
-                  />
-                  <span>{checkingUpdate ? "检查中..." : "检查更新"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="win-btn-secondary"
-                  onClick={handleCopyEnvInfo}
-                >
-                  <Copy size={13} />
-                  <span>复制版本信息</span>
-                </button>
-              </div>
-            </div>
-
-            {updateResult?.hasUpdate && (
-              <div className="win-about-update-card">
-                <div className="win-about-update-head">
-                  <div>
-                    <div className="win-about-update-title">
-                      {updateResult.message}
-                    </div>
-                    {updateResult.releaseName && (
-                      <div className="win-about-update-sub">
-                        {updateResult.releaseName}
-                      </div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="win-btn-primary"
-                    onClick={() => handleOpenExternalUrl(updateResult.releaseUrl)}
-                  >
-                    <ExternalLink size={13} />
-                    <span>前往下载</span>
-                  </button>
-                </div>
-                {updateResult.releaseNotes && (
-                  <pre className="win-about-release-notes">
-                    {updateResult.releaseNotes}
-                  </pre>
-                )}
-              </div>
-            )}
-
-            {aboutNotice && (
-              <div className="win-inline-notice">{aboutNotice}</div>
-            )}
-
-            <SettingsCard
-              icon={<GitBranch size={16} />}
-              title="GitHub 开源仓库"
-              description={appInfo?.repoUrl ?? "https://github.com/taolito/lukit"}
-              action={
-                <button
-                  type="button"
-                  className="win-btn-secondary"
-                  onClick={() =>
-                    handleOpenExternalUrl(
-                      appInfo?.repoUrl ?? "https://github.com/taolito/lukit"
-                    )
-                  }
-                >
-                  <ExternalLink size={13} />
-                  <span>打开仓库</span>
-                </button>
-              }
-            />
-
-            <SettingsCard
-              icon={<Sparkles size={16} />}
-              title="版本发布与更新日志"
-              description="查看历史版本说明、安装包下载与变更记录"
-              action={
-                <button
-                  type="button"
-                  className="win-btn-secondary"
-                  onClick={() =>
-                    handleOpenExternalUrl(
-                      appInfo?.releasesUrl ??
-                        "https://github.com/taolito/lukit/releases"
-                    )
-                  }
-                >
-                  <ExternalLink size={13} />
-                  <span>查看 Releases</span>
-                </button>
-              }
-            />
-
-            <SettingsCard
-              icon={<Bug size={16} />}
-              title="问题反馈与功能建议"
-              description="遇到 Bug 或有新插件/功能想法？欢迎在 GitHub Issues 留言"
-              action={
-                <button
-                  type="button"
-                  className="win-btn-secondary"
-                  onClick={() =>
-                    handleOpenExternalUrl(
-                      appInfo?.issuesUrl ??
-                        "https://github.com/taolito/lukit/issues"
-                    )
-                  }
-                >
-                  <ExternalLink size={13} />
-                  <span>提交 Issue</span>
-                </button>
-              }
-            />
-
-            <SettingsCard
-              icon={<FolderOpen size={16} />}
-              title="本地数据目录"
-              description={appInfo?.dataDir || dataRoot}
-              action={
-                <button
-                  type="button"
-                  className="win-btn-secondary"
-                  onClick={handleOpenDataDir}
-                >
-                  <FolderOpen size={13} />
-                  <span>打开目录</span>
-                </button>
-              }
-            />
-          </>
+          <AboutSection
+            appInfo={appInfo}
+            dataRoot={dataRoot}
+            checkingUpdate={checkingUpdate}
+            updateResult={updateResult}
+            aboutNotice={aboutNotice}
+            handleOpenDataDir={handleOpenDataDir}
+            handleOpenExternalUrl={handleOpenExternalUrl}
+            handleCheckUpdate={handleCheckUpdate}
+            handleCopyEnvInfo={handleCopyEnvInfo}
+          />
         )}
       </section>
     </div>
