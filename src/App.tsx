@@ -14,6 +14,7 @@ import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
 import { CompactTileGrid, seedIconCache, trimIconCache } from "./components/CompactTileGrid";
 import {
   PluginHostView,
+  type HostInputConfigPatch,
   type HostInputControlOptions,
 } from "./components/PluginHostView";
 
@@ -44,7 +45,45 @@ type ActiveMode = "search" | "settings" | "store" | "plugin";
 const GRID_COLUMNS = 7;
 const BAR_HEIGHT = 64;
 const EXPANDED_PLUGIN_HEIGHT = 492;
+const MIN_PLUGIN_CONTENT_HEIGHT = 120;
+const MAX_WINDOW_HEIGHT = 640;
+const MAX_PLUGIN_CONTENT_HEIGHT = MAX_WINDOW_HEIGHT - BAR_HEIGHT;
+const DEFAULT_PLUGIN_INPUT_DEBOUNCE_MS = 180;
 const MAX_VISIBLE_ROWS = 3;
+
+interface PluginInputConfig {
+  debounceMs: number;
+  emitDuringComposition: boolean;
+}
+
+const DEFAULT_PLUGIN_INPUT_CONFIG: PluginInputConfig = {
+  debounceMs: DEFAULT_PLUGIN_INPUT_DEBOUNCE_MS,
+  emitDuringComposition: false,
+};
+
+function getPluginSessionKey(session: PluginSession | null): string | null {
+  return session ? `${session.pluginId}::${session.entryUrl}` : null;
+}
+
+function computeExpandedHeight(
+  mode: ActiveMode,
+  activePlugin: PluginSession | null,
+  pluginHeights: Record<string, number>,
+  hasStatus: boolean
+): number {
+  if (mode === "plugin" && activePlugin) {
+    const key = getPluginSessionKey(activePlugin);
+    const customContent = key ? pluginHeights[key] : undefined;
+    if (typeof customContent === "number" && Number.isFinite(customContent)) {
+      const statusExtra = hasStatus ? 32 : 0;
+      return Math.max(
+        BAR_HEIGHT + MIN_PLUGIN_CONTENT_HEIGHT,
+        Math.min(MAX_WINDOW_HEIGHT, Math.ceil(BAR_HEIGHT + customContent + statusExtra))
+      );
+    }
+  }
+  return EXPANDED_PLUGIN_HEIGHT;
+}
 
 function resolveThemeMode(theme: LukitConfig["theme"]): "dark" | "light" {
   if (theme === "light") return "light";
@@ -70,10 +109,11 @@ function computeWindowHeight(
   hasQuery: boolean,
   itemCount: number,
   hasStatus: boolean,
-  menuOpen: boolean
+  menuOpen: boolean,
+  expandedHeight: number = EXPANDED_PLUGIN_HEIGHT
 ): number {
   if (mode !== "search") {
-    return EXPANDED_PLUGIN_HEIGHT;
+    return expandedHeight;
   }
   const statusExtra = hasStatus ? 32 : 0;
   if (!hasQuery && itemCount === 0) {
@@ -103,6 +143,7 @@ export function App() {
   const [clipboardAttachment, setClipboardAttachment] =
     useState<ClipboardAttachment | null>(null);
   const [pluginInput, setPluginInput] = useState("");
+  const [committedPluginInput, setCommittedPluginInput] = useState("");
 
   const [recentItems, setRecentItems] = useState<SearchResult[]>([]);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
@@ -143,18 +184,71 @@ export function App() {
   const [pluginPlaceholders, setPluginPlaceholders] = useState<
     Record<string, string>
   >({});
+  const [pluginHeights, setPluginHeights] = useState<Record<string, number>>({});
+  const [pluginInputConfigs, setPluginInputConfigs] = useState<
+    Record<string, PluginInputConfig>
+  >({});
   const [bootstrapped, setBootstrapped] = useState(false);
   const lastHeightRef = useRef<number>(187);
   const resizeRafRef = useRef<number | null>(null);
   const isComposingRef = useRef<boolean>(false);
   const searchTimerRef = useRef<number | null>(null);
+  const pluginInputTimerRef = useRef<number | null>(null);
+  const pluginInputRef = useRef(pluginInput);
+  const pluginHeightsRef = useRef(pluginHeights);
+  const pluginInputConfigsRef = useRef(pluginInputConfigs);
   const searchSeqRef = useRef<number>(0);
 
   queryRef.current = query;
+  pluginInputRef.current = pluginInput;
   clipboardAttachmentRef.current = clipboardAttachment;
   modeRef.current = mode;
   activePluginRef.current = activePlugin;
   configRef.current = config;
+  pluginHeightsRef.current = pluginHeights;
+  pluginInputConfigsRef.current = pluginInputConfigs;
+
+  const clearPluginInputTimer = useCallback(() => {
+    if (pluginInputTimerRef.current !== null) {
+      window.clearTimeout(pluginInputTimerRef.current);
+      pluginInputTimerRef.current = null;
+    }
+  }, []);
+
+  const setPluginInputImmediate = useCallback(
+    (nextValue: string) => {
+      clearPluginInputTimer();
+      setPluginInput(nextValue);
+      setCommittedPluginInput(nextValue);
+    },
+    [clearPluginInputTimer]
+  );
+
+  const schedulePluginInputCommit = useCallback(
+    (nextValue: string, sessionKey?: string | null) => {
+      clearPluginInputTimer();
+      const key = sessionKey ?? getPluginSessionKey(activePluginRef.current);
+      const cfg =
+        (key ? pluginInputConfigsRef.current[key] : undefined) ??
+        DEFAULT_PLUGIN_INPUT_CONFIG;
+      // 清空输入或插件配置为 0ms 实时模式时立即派发，确保零延迟响应
+      if (nextValue === "" || cfg.debounceMs <= 0) {
+        setCommittedPluginInput(nextValue);
+        return;
+      }
+      pluginInputTimerRef.current = window.setTimeout(() => {
+        pluginInputTimerRef.current = null;
+        setCommittedPluginInput(nextValue);
+      }, cfg.debounceMs);
+    },
+    [clearPluginInputTimer]
+  );
+
+  useEffect(() => {
+    return () => {
+      clearPluginInputTimer();
+    };
+  }, [clearPluginInputTimer]);
 
   const isGlobalSearch = mode === "search";
   const hasCommittedQuery =
@@ -226,7 +320,7 @@ export function App() {
 
   const handlePluginSetInput = useCallback(
     (nextValue: string, options?: HostInputControlOptions) => {
-      setPluginInput(nextValue);
+      setPluginInputImmediate(nextValue);
       if (options?.focus || options?.select) {
         window.setTimeout(() => {
           const el = inputRef.current;
@@ -240,7 +334,7 @@ export function App() {
         }, 0);
       }
     },
-    []
+    [setPluginInputImmediate]
   );
 
   const handlePluginFocusInput = useCallback((select?: boolean) => {
@@ -455,7 +549,18 @@ export function App() {
     runSearch(effectiveQuery, pluginsFirst, clipboardAttachment);
   }, [mode, committedQuery, clipboardAttachment, runSearch]);
 
-  // 确定性一步到位调整窗口高度：自适应搜索态优先贴合 .lukit-shell 实际渲染高度，彻底消除底部多余空白区域
+  const expandedHeight = useMemo(
+    () =>
+      computeExpandedHeight(
+        mode,
+        activePlugin,
+        pluginHeights,
+        Boolean(statusMessage)
+      ),
+    [mode, activePlugin, pluginHeights, statusMessage]
+  );
+
+  // 确定性一步到位调整窗口高度：自适应搜索态优先贴合 .lukit-shell 实际渲染高度，插件态按 lukit:resize 动态伸缩
   useLayoutEffect(() => {
     if (!bootstrapped) return;
     const estimated = computeWindowHeight(
@@ -463,17 +568,27 @@ export function App() {
       hasQuery,
       displayedItems.length,
       Boolean(statusMessage),
-      menuOpen
+      menuOpen,
+      expandedHeight
     );
     if (mode === "search" && !menuOpen && shellRef.current) {
       const measured = Math.ceil(shellRef.current.getBoundingClientRect().height);
-      if (measured >= 62 && measured <= EXPANDED_PLUGIN_HEIGHT) {
+      if (measured >= 62 && measured <= MAX_WINDOW_HEIGHT) {
         syncWindowHeight(measured);
         return;
       }
     }
     syncWindowHeight(estimated);
-  }, [bootstrapped, mode, hasQuery, displayedItems.length, statusMessage, menuOpen, syncWindowHeight]);
+  }, [
+    bootstrapped,
+    mode,
+    hasQuery,
+    displayedItems.length,
+    statusMessage,
+    menuOpen,
+    expandedHeight,
+    syncWindowHeight,
+  ]);
 
   useEffect(() => {
     let unlistenShown: (() => void) | undefined;
@@ -490,10 +605,16 @@ export function App() {
       const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 10;
       const retentionMs = retentionSec * 1000;
 
-      // 在保留时长内重新唤起，维持当前打开的插件 / 设置 / 商店页面；超时后恢复默认搜索框
+      // 在保留时长内重新唤起，维持当前打开的插件 / 设置 / 商店页面及插件动态高度；超时后恢复默认搜索框
       if (modeRef.current !== "search" && retentionMs > 0 && elapsedMs < retentionMs) {
         setMenuOpen(false);
-        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+        const retainedHeight = computeExpandedHeight(
+          modeRef.current,
+          activePluginRef.current,
+          pluginHeightsRef.current,
+          false
+        );
+        syncWindowHeight(retainedHeight, true);
         if (modeRef.current !== "plugin") {
           window.setTimeout(() => {
             inputRef.current?.focus();
@@ -510,7 +631,7 @@ export function App() {
       setQuery("");
       setCommittedQuery("");
       setClipboardAttachment(null);
-      setPluginInput("");
+      setPluginInputImmediate("");
       setSearchActive(false);
       setSearchResults([]);
       setSelectedIndex(0);
@@ -546,13 +667,13 @@ export function App() {
       if (event.payload === "settings") {
         setMode("settings");
         setActivePlugin(null);
-        setPluginInput("");
+        setPluginInputImmediate("");
         syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
         window.setTimeout(() => inputRef.current?.focus(), 0);
       } else if (event.payload === "store") {
         setMode("store");
         setActivePlugin(null);
-        setPluginInput("");
+        setPluginInputImmediate("");
         syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
         window.setTimeout(() => inputRef.current?.focus(), 0);
       }
@@ -623,9 +744,32 @@ export function App() {
     listen<string>("lukit://plugin-invalidated", (event) => {
       const targetId = event.payload;
       if (!targetId) return;
+      const prefix = `${targetId}::`;
       setMountedPlugins((prev) =>
         prev.filter((p) => p.pluginId !== targetId)
       );
+      setPluginHeights((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const k of Object.keys(next)) {
+          if (k.startsWith(prefix)) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setPluginInputConfigs((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const k of Object.keys(next)) {
+          if (k.startsWith(prefix)) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
       if (activePluginRef.current?.pluginId === targetId) {
         exitPluginModeRef.current();
       }
@@ -680,7 +824,7 @@ export function App() {
       unlistenSyncNotice?.();
       unlistenConfigUpdated?.();
     };
-  }, [loadRecent, runSearch, syncWindowHeight, checkNewClipboard, flashStatus]);
+  }, [loadRecent, runSearch, syncWindowHeight, checkNewClipboard, flashStatus, setPluginInputImmediate]);
 
   const unpinAndResetPinnedPlugin = useCallback(() => {
     const exitingPlugin = activePluginRef.current;
@@ -710,7 +854,8 @@ export function App() {
     pluginReturnModeRef.current = "search";
     setMode(returnTo);
     setActivePlugin(null);
-    setPluginInput("");
+    isComposingRef.current = false;
+    setPluginInputImmediate("");
     setSelectedIndex(0);
     if (returnTo === "search") {
       loadRecent();
@@ -726,7 +871,7 @@ export function App() {
       );
     }
     window.setTimeout(() => inputRef.current?.focus(), 0);
-  }, [loadRecent, runSearch, unpinAndResetPinnedPlugin]);
+  }, [loadRecent, runSearch, unpinAndResetPinnedPlugin, setPluginInputImmediate]);
   exitPluginModeRef.current = exitPluginMode;
 
   const handleSplitClipboardAttachment = useCallback(() => {
@@ -777,7 +922,7 @@ export function App() {
           setCommittedQuery("");
           setSearchActive(false);
           setClipboardAttachment(null);
-          setPluginInput("");
+          setPluginInputImmediate("");
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.openView === "settings") {
@@ -787,7 +932,7 @@ export function App() {
           setCommittedQuery("");
           setSearchActive(false);
           setClipboardAttachment(null);
-          setPluginInput("");
+          setPluginInputImmediate("");
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.openView === "plugin" && resp.pluginSession) {
@@ -811,7 +956,7 @@ export function App() {
           setCommittedQuery("");
           setSearchActive(false);
           setClipboardAttachment(null);
-          setPluginInput(carryInput);
+          setPluginInputImmediate(carryInput);
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.shouldHide) {
@@ -872,6 +1017,12 @@ export function App() {
         return;
       }
 
+      if (mode === "plugin" && e.key === "Enter" && pluginInputTimerRef.current !== null) {
+        clearPluginInputTimer();
+        setCommittedPluginInput(pluginInputRef.current);
+        return;
+      }
+
       if (mode !== "search" || displayedItems.length === 0) return;
 
       if (e.key === "ArrowRight") {
@@ -911,7 +1062,7 @@ export function App() {
 
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [mode, menuOpen, displayedItems, selectedIndex, query, clipboardAttachment, executeItem, exitPluginMode]);
+  }, [mode, menuOpen, displayedItems, selectedIndex, query, clipboardAttachment, executeItem, exitPluginMode, clearPluginInputTimer]);
 
   const isSoloBar =
     isGlobalSearch && !hasQuery && recentItems.length === 0 && !statusMessage;
@@ -920,6 +1071,7 @@ export function App() {
     <div
       ref={shellRef}
       className={`lukit-shell ${isGlobalSearch ? "is-adaptive" : "is-expanded"}`}
+      style={!isGlobalSearch ? { height: `${expandedHeight}px` } : undefined}
     >
       <SearchBar
         value={isGlobalSearch ? query : pluginInput}
@@ -934,6 +1086,17 @@ export function App() {
             if (!isComposingRef.current) {
               setCommittedQuery(val);
             }
+          } else if (mode === "plugin") {
+            setPluginInput(val);
+            const activeKey = getPluginSessionKey(activePluginRef.current);
+            const cfg =
+              (activeKey ? pluginInputConfigsRef.current[activeKey] : undefined) ??
+              DEFAULT_PLUGIN_INPUT_CONFIG;
+            if (!isComposingRef.current || cfg.emitDuringComposition) {
+              schedulePluginInputCommit(val, activeKey);
+            } else {
+              clearPluginInputTimer();
+            }
           } else {
             setPluginInput(val);
           }
@@ -945,9 +1108,24 @@ export function App() {
               window.clearTimeout(searchTimerRef.current);
               searchTimerRef.current = null;
             }
+            if (modeRef.current === "plugin") {
+              const activeKey = getPluginSessionKey(activePluginRef.current);
+              const cfg =
+                (activeKey ? pluginInputConfigsRef.current[activeKey] : undefined) ??
+                DEFAULT_PLUGIN_INPUT_CONFIG;
+              if (!cfg.emitDuringComposition) {
+                clearPluginInputTimer();
+              }
+            }
           } else if (isGlobalSearch) {
             setQuery(val);
             setCommittedQuery(val);
+          } else if (modeRef.current === "plugin") {
+            setPluginInput(val);
+            schedulePluginInputCommit(
+              val,
+              getPluginSessionKey(activePluginRef.current)
+            );
           }
         }}
         onPasteAttachment={handlePasteClipboardAttachment}
@@ -964,7 +1142,7 @@ export function App() {
           setCommittedQuery("");
           setSearchActive(false);
           setClipboardAttachment(null);
-          setPluginInput("");
+          setPluginInputImmediate("");
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         }}
@@ -976,7 +1154,7 @@ export function App() {
           setCommittedQuery("");
           setSearchActive(false);
           setClipboardAttachment(null);
-          setPluginInput("");
+          setPluginInputImmediate("");
           setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         }}
@@ -1020,7 +1198,7 @@ export function App() {
                   );
                   return [session, ...filtered].slice(0, 3);
                 });
-                setPluginInput("");
+                setPluginInputImmediate("");
                 setMode("plugin");
                 syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
               } catch (err) {
@@ -1065,7 +1243,7 @@ export function App() {
           >
             <PluginHostView
               session={session}
-              pluginInput={isCurrent ? pluginInput : ""}
+              pluginInput={isCurrent ? committedPluginInput : ""}
               resolvedTheme={resolvedTheme}
               material={config.material || "mica"}
               active={isCurrent}
@@ -1084,6 +1262,54 @@ export function App() {
                     delete next[sessionKey];
                   }
                   return next;
+                });
+              }}
+              onConfigureInput={(patch: HostInputConfigPatch) => {
+                setPluginInputConfigs((prev) => {
+                  const cur = prev[sessionKey] ?? DEFAULT_PLUGIN_INPUT_CONFIG;
+                  const nextCfg: PluginInputConfig = {
+                    debounceMs:
+                      patch.debounceMs === undefined
+                        ? cur.debounceMs
+                        : patch.debounceMs === null
+                        ? DEFAULT_PLUGIN_INPUT_DEBOUNCE_MS
+                        : patch.debounceMs,
+                    emitDuringComposition:
+                      patch.emitDuringComposition === undefined
+                        ? cur.emitDuringComposition
+                        : patch.emitDuringComposition === null
+                        ? false
+                        : patch.emitDuringComposition,
+                  };
+                  if (
+                    cur.debounceMs === nextCfg.debounceMs &&
+                    cur.emitDuringComposition === nextCfg.emitDuringComposition &&
+                    prev[sessionKey]
+                  ) {
+                    return prev;
+                  }
+                  return { ...prev, [sessionKey]: nextCfg };
+                });
+              }}
+              onResizeHeight={(rawHeight, resizeMode) => {
+                setPluginHeights((prev) => {
+                  if (rawHeight === null) {
+                    if (!(sessionKey in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[sessionKey];
+                    return next;
+                  }
+                  const rawContent =
+                    resizeMode === "window" ? rawHeight - BAR_HEIGHT : rawHeight;
+                  const clamped = Math.max(
+                    MIN_PLUGIN_CONTENT_HEIGHT,
+                    Math.min(MAX_PLUGIN_CONTENT_HEIGHT, Math.ceil(rawContent))
+                  );
+                  const prevVal = prev[sessionKey];
+                  if (prevVal !== undefined && Math.abs(prevVal - clamped) <= 1) {
+                    return prev;
+                  }
+                  return { ...prev, [sessionKey]: clamped };
                 });
               }}
             />

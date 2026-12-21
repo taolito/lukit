@@ -200,6 +200,27 @@ export interface SetHostInputOptions {
   silent?: boolean;
 }
 
+export interface ConfigureHostInputOptions {
+  /** 宿主推送输入前的防抖时长（毫秒，0 表示实时无防抖，范围 0..2000，null 恢复宿主默认 180ms） */
+  debounceMs?: number | null;
+  /** 是否在输入法（IME）组合过程中提前推送中间态（默认 false，null 恢复默认） */
+  emitDuringComposition?: boolean | null;
+}
+
+export interface SetHostHeightOptions {
+  /** "content"（默认，高度为插件内容区逻辑像素）或 "window"（含顶部搜索栏的总窗口高度） */
+  mode?: "content" | "window";
+}
+
+export interface ObserveAutoHeightOptions {
+  /** 最小内容区高度（逻辑像素，宿主仍会按安全边界兜底） */
+  minHeight?: number;
+  /** 最大内容区高度（逻辑像素，宿主仍会按安全边界兜底） */
+  maxHeight?: number;
+  /** 额外底部留白（逻辑像素，默认 0） */
+  padding?: number;
+}
+
 export interface OpenPluginWindowOptions {
   /** 必须在 manifest.json pages 中声明的独立窗口页面 ID */
   pageId?: string;
@@ -754,6 +775,21 @@ export function createLukitClient(options: LukitClientOptions = {}) {
           "*"
         );
       },
+      /** 配置当前停靠插件的宿主输入派发策略（防抖时长、IME 组合态过滤） */
+      configure(options: ConfigureHostInputOptions): void {
+        if (typeof window === "undefined" || getStandaloneBridge()) return;
+        const payload: Record<string, unknown> = {
+          type: "lukit:input-control",
+          action: "configure",
+        };
+        if (options.debounceMs !== undefined) {
+          payload.debounceMs = options.debounceMs;
+        }
+        if (options.emitDuringComposition !== undefined) {
+          payload.emitDuringComposition = options.emitDuringComposition;
+        }
+        window.parent.postMessage(payload, "*");
+      },
       /** 订阅宿主顶部输入框实时输入（onInput 的语义化别名） */
       onChange(listener: (value: string) => void): () => void {
         inputListeners.add(listener);
@@ -852,6 +888,74 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         dataUrl?: string;
         delayMs?: number;
       }) => invoke("window.hideAndPaste", payload),
+      /** 动态调整当前停靠插件的宿主窗口高度（独立窗口模式下自动安全静默跳过） */
+      setHeight(height: number, options?: SetHostHeightOptions): void {
+        if (typeof window === "undefined" || getStandaloneBridge()) return;
+        if (!Number.isFinite(height)) return;
+        window.parent.postMessage(
+          {
+            type: "lukit:resize",
+            height: Math.ceil(height),
+            mode: options?.mode === "window" ? "window" : "content",
+          },
+          "*"
+        );
+      },
+      /** 恢复当前停靠插件为宿主默认高度 */
+      resetHeight(): void {
+        if (typeof window === "undefined" || getStandaloneBridge()) return;
+        window.parent.postMessage({ type: "lukit:resize", reset: true }, "*");
+      },
+      /** 自动监听指定容器（默认 document.body）的高度变化并实时同步给宿主窗口 */
+      observeAutoHeight(
+        target?: HTMLElement | null,
+        options?: ObserveAutoHeightOptions
+      ): () => void {
+        if (
+          typeof window === "undefined" ||
+          typeof document === "undefined" ||
+          getStandaloneBridge()
+        ) {
+          return () => {};
+        }
+        const el = target ?? document.body ?? document.documentElement;
+        if (!el) return () => {};
+        const padding =
+          typeof options?.padding === "number" && Number.isFinite(options.padding)
+            ? options.padding
+            : 0;
+        let lastSent = -1;
+        const measureAndSend = () => {
+          const rectH = el.getBoundingClientRect().height;
+          const scrollH = el.scrollHeight;
+          let h = Math.ceil(Math.max(rectH, scrollH) + padding);
+          if (
+            typeof options?.minHeight === "number" &&
+            Number.isFinite(options.minHeight)
+          ) {
+            h = Math.max(Math.ceil(options.minHeight), h);
+          }
+          if (
+            typeof options?.maxHeight === "number" &&
+            Number.isFinite(options.maxHeight)
+          ) {
+            h = Math.min(Math.ceil(options.maxHeight), h);
+          }
+          if (Math.abs(h - lastSent) <= 1) return;
+          lastSent = h;
+          window.parent.postMessage(
+            { type: "lukit:resize", height: h, mode: "content" },
+            "*"
+          );
+        };
+        measureAndSend();
+        if (typeof ResizeObserver === "undefined") {
+          return () => {};
+        }
+        const ro = new ResizeObserver(() => measureAndSend());
+        ro.observe(el);
+        return () => ro.disconnect();
+      },
     },
 
     storage: {

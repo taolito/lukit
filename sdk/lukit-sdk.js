@@ -244,6 +244,21 @@
             "*"
           );
         },
+        configure: function (options) {
+          if (isStandalone() || !globalScope.parent) return;
+          var opts = options || {};
+          var payload = {
+            type: "lukit:input-control",
+            action: "configure",
+          };
+          if (opts.debounceMs !== undefined) {
+            payload.debounceMs = opts.debounceMs;
+          }
+          if (opts.emitDuringComposition !== undefined) {
+            payload.emitDuringComposition = opts.emitDuringComposition;
+          }
+          globalScope.parent.postMessage(payload, "*");
+        },
         onChange: function (fn) {
           inputListeners.add(fn);
           return function () {
@@ -370,6 +385,71 @@
         },
         hideAndPaste: function (payload) {
           return invoke("window.hideAndPaste", payload);
+        },
+        setHeight: function (height, options) {
+          if (isStandalone() || !globalScope.parent) return;
+          if (typeof height !== "number" || !isFinite(height)) return;
+          var opts = options || {};
+          globalScope.parent.postMessage(
+            {
+              type: "lukit:resize",
+              height: Math.ceil(height),
+              mode: opts.mode === "window" ? "window" : "content",
+            },
+            "*"
+          );
+        },
+        resetHeight: function () {
+          if (isStandalone() || !globalScope.parent) return;
+          globalScope.parent.postMessage(
+            { type: "lukit:resize", reset: true },
+            "*"
+          );
+        },
+        observeAutoHeight: function (target, options) {
+          if (
+            isStandalone() ||
+            !globalScope.parent ||
+            typeof document === "undefined"
+          ) {
+            return function () {};
+          }
+          var el = target || document.body || document.documentElement;
+          if (!el) return function () {};
+          var opts = options || {};
+          var padding =
+            typeof opts.padding === "number" && isFinite(opts.padding)
+              ? opts.padding
+              : 0;
+          var lastSent = -1;
+          var measureAndSend = function () {
+            var rectH = el.getBoundingClientRect().height;
+            var scrollH = el.scrollHeight;
+            var h = Math.ceil(Math.max(rectH, scrollH) + padding);
+            if (typeof opts.minHeight === "number" && isFinite(opts.minHeight)) {
+              h = Math.max(Math.ceil(opts.minHeight), h);
+            }
+            if (typeof opts.maxHeight === "number" && isFinite(opts.maxHeight)) {
+              h = Math.min(Math.ceil(opts.maxHeight), h);
+            }
+            if (Math.abs(h - lastSent) <= 1) return;
+            lastSent = h;
+            globalScope.parent.postMessage(
+              { type: "lukit:resize", height: h, mode: "content" },
+              "*"
+            );
+          };
+          measureAndSend();
+          if (typeof ResizeObserver === "undefined") {
+            return function () {};
+          }
+          var ro = new ResizeObserver(function () {
+            measureAndSend();
+          });
+          ro.observe(el);
+          return function () {
+            ro.disconnect();
+          };
         },
       },
       storage: {

@@ -30,8 +30,8 @@ pub const MAX_WINDOWS_PER_PLUGIN: usize = 2;
 
 const WINDOW_LOGICAL_WIDTH: f64 = 760.0;
 /// 主窗口在 Windows 上固定保持最大逻辑高度，通过 Win32 SetWindowRgn 动态裁剪可视/可点击区域，
-/// 彻底避免每次输入/删除调用 SetWindowPos 导致 WebView2 DirectComposition SwapChain 重建与拉伸抽动
-pub const MAIN_WINDOW_FIXED_HEIGHT: f64 = 492.0;
+/// 彻底避免每次输入/删除或插件动态调高调用 SetWindowPos 导致 WebView2 DirectComposition SwapChain 重建与拉伸抽动
+pub const MAIN_WINDOW_FIXED_HEIGHT: f64 = 640.0;
 static LAST_MAIN_LOGICAL_HEIGHT_BITS: AtomicU64 = AtomicU64::new(187.0f64.to_bits());
 #[cfg(target_os = "windows")]
 static LAST_MAIN_RGN_PACKED: AtomicU64 = AtomicU64::new(0);
@@ -2193,7 +2193,7 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow) {
 }
 
 /// 动态更新主窗口可视/可点击高度：
-/// - Windows：保持 HWND 与 WebView2 SwapChain 恒定 760×492 不缩放，仅通过 SetWindowRgn 更新裁剪区域，
+/// - Windows：保持 HWND 与 WebView2 SwapChain 恒定 760×640 不缩放，仅通过 SetWindowRgn 更新裁剪区域，
 ///   消除输入/删除时 1~2 帧的拉伸/压缩抽动，同时保证透明下方区域 100% 点击穿透；
 /// - macOS/Linux：直接调整逻辑窗口高度。
 pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f64) {
@@ -2356,7 +2356,7 @@ pub fn strip_windows_nonclient_chrome(window: &WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 pub fn strip_windows_nonclient_chrome(_window: &WebviewWindow) {}
 
-/// 启动阶段（窗口尚未显示时）一次性剥离非客户区标题栏样式并将 Windows 主窗口固定为最大逻辑高度 760×492，
+/// 启动阶段（窗口尚未显示时）一次性剥离非客户区标题栏样式并将 Windows 主窗口固定为最大逻辑高度 760×640，
 /// 随后仅用 SetWindowRgn 动态更新可视与可点击区域，避免运行期 set_size 拉伸抽动与失焦闪现系统标题栏
 pub fn init_main_window_fixed_surface(window: &WebviewWindow) {
     let _ = MAIN_APP_HANDLE.set(window.app_handle().clone());
