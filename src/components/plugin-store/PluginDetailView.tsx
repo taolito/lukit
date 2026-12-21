@@ -466,7 +466,8 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                   触发指令
                 </div>
                 {selectedPlugin.cmds.length === 0 &&
-                selectedPlugin.regexCmds.length === 0 ? (
+                selectedPlugin.regexCmds.length === 0 &&
+                !selectedPlugin.features.some((f) => (f.over?.length ?? 0) > 0) ? (
                   <div className="store-muted-hint">
                     通过插件名称「{selectedPlugin.name}」搜索即可呼出
                   </div>
@@ -486,6 +487,14 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                         /{rx}/
                       </span>
                     ))}
+                    {selectedPlugin.features.some((f) => (f.over?.length ?? 0) > 0) && (
+                      <span
+                        className="regex-chip"
+                        title="低优先级任意文本兜底匹配（不遮挡本地应用与精确指令）"
+                      >
+                        任意文本兜底 (over)
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
