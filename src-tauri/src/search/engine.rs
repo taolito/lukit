@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::pinyin_util::{preprocess_text, PreprocessedText};
 use crate::clipboard_history::ClipboardFileEntry;
 use crate::config::{CustomAppEntry, CustomRegexRule};
-use crate::plugin::manifest::PluginFileMatchRule;
+use crate::plugin::manifest::{PluginFileMatchRule, PluginOverMatchRule};
 use crate::scanner::ScannedApp;
 
 pub const CUSTOM_APP_ID_PREFIX: &str = "custom:app:";
@@ -64,6 +64,8 @@ pub struct SearchItem {
     #[serde(default)]
     pub regex_patterns: Vec<String>,
     #[serde(default)]
+    pub over_rules: Vec<PluginOverMatchRule>,
+    #[serde(default)]
     pub file_rules: Vec<PluginFileMatchRule>,
     #[serde(default)]
     pub accept_image: bool,
@@ -93,6 +95,7 @@ pub struct SearchResult {
     pub score: u32,
     pub matched_indices: Vec<u32>,
     pub matched_by_regex: bool,
+    pub matched_by_over: bool,
     pub matched_by_attachment: bool,
 }
 
@@ -204,6 +207,49 @@ impl SearchRuntimeCache {
     }
 }
 
+/// 预编译后的插件 over 兜底匹配规则（避免每次按键重复编译正则）
+#[derive(Debug, Clone)]
+pub struct CompiledOverRule {
+    pub min_length: usize,
+    pub max_length: Option<usize>,
+    pub exclude_regexes: Vec<Regex>,
+    pub include_regexes: Vec<Regex>,
+}
+
+impl CompiledOverRule {
+    pub fn matches(&self, text: &str, char_len: usize) -> bool {
+        if char_len < self.min_length {
+            return false;
+        }
+        if let Some(max_len) = self.max_length {
+            if char_len > max_len {
+                return false;
+            }
+        }
+        if self.exclude_regexes.iter().any(|re| re.is_match(text)) {
+            return false;
+        }
+        if !self.include_regexes.is_empty()
+            && !self.include_regexes.iter().any(|re| re.is_match(text))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn compile_over_rules(rules: &[PluginOverMatchRule]) -> Vec<CompiledOverRule> {
+    rules
+        .iter()
+        .map(|r| CompiledOverRule {
+            min_length: r.min_length.unwrap_or(1).max(1),
+            max_length: r.max_length,
+            exclude_regexes: compile_regexes(&r.exclude),
+            include_regexes: compile_regexes(&r.include),
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexedItem {
     pub item: SearchItem,
@@ -212,6 +258,8 @@ pub struct IndexedItem {
     pub aliases_meta: PreprocessedText,
     #[serde(skip)]
     pub compiled_regexes: Vec<Regex>,
+    #[serde(skip)]
+    pub compiled_over_rules: Vec<CompiledOverRule>,
     #[serde(skip)]
     pub runtime: SearchRuntimeCache,
 }
@@ -229,6 +277,7 @@ impl IndexedItem {
         let aliases_joined = item.aliases.join(" ");
         let aliases_meta = preprocess_text(&aliases_joined);
         let compiled_regexes = compile_regexes(&item.regex_patterns);
+        let compiled_over_rules = compile_over_rules(&item.over_rules);
         let runtime = SearchRuntimeCache::build(&item);
         Self {
             item,
@@ -236,13 +285,23 @@ impl IndexedItem {
             aliases_joined,
             aliases_meta,
             compiled_regexes,
+            compiled_over_rules,
             runtime,
         }
+    }
+
+    pub fn matches_any_over_rule(&self, text: &str, char_len: usize) -> bool {
+        self.compiled_over_rules
+            .iter()
+            .any(|rule| rule.matches(text, char_len))
     }
 
     pub fn ensure_compiled(&mut self) {
         if self.compiled_regexes.is_empty() && !self.item.regex_patterns.is_empty() {
             self.compiled_regexes = compile_regexes(&self.item.regex_patterns);
+        }
+        if self.compiled_over_rules.is_empty() && !self.item.over_rules.is_empty() {
+            self.compiled_over_rules = compile_over_rules(&self.item.over_rules);
         }
         if !self.runtime.initialized {
             self.runtime = SearchRuntimeCache::build(&self.item);
@@ -372,7 +431,8 @@ impl SearchEngine {
                     icon: e.exec.trim().to_string(),
                     aliases,
                     regex_patterns: Vec::new(),
-                    file_rules: Vec::new(),
+                over_rules: Vec::new(),
+            file_rules: Vec::new(),
                     accept_image: false,
                     frecency: 12,
                     exec: Some(e.exec.trim().to_string()),
@@ -486,7 +546,8 @@ impl SearchEngine {
                     icon: app.icon_path.unwrap_or_else(|| "app".to_string()),
                     aliases: app.aliases,
                     regex_patterns: Vec::new(),
-                    file_rules: Vec::new(),
+                over_rules: Vec::new(),
+            file_rules: Vec::new(),
                     accept_image: false,
                     frecency: 10,
                     exec: Some(app.exec),
@@ -515,6 +576,7 @@ impl SearchEngine {
                         score: entry.item.frecency,
                         matched_indices: Vec::new(),
                         matched_by_regex: false,
+                        matched_by_over: false,
                         matched_by_attachment: false,
                     });
                 }
@@ -545,6 +607,7 @@ impl SearchEngine {
                     score: entry.item.frecency,
                     matched_indices: Vec::new(),
                     matched_by_regex: false,
+                    matched_by_over: false,
                     matched_by_attachment: false,
                 });
             }
@@ -581,6 +644,7 @@ impl SearchEngine {
                     score: 10_000 + idx.item.frecency,
                     matched_indices: Vec::new(),
                     matched_by_regex: false,
+                    matched_by_over: false,
                     matched_by_attachment: true,
                 })
                 .collect();
@@ -627,6 +691,7 @@ impl SearchEngine {
                     score: idx.item.frecency,
                     matched_indices: Vec::new(),
                     matched_by_regex: false,
+                    matched_by_over: false,
                     matched_by_attachment: false,
                 })
                 .collect();
@@ -667,6 +732,7 @@ impl SearchEngine {
             let mut best_score: u32 = 0;
             let mut best_indices: Vec<u32> = Vec::new();
             let mut matched_by_regex = false;
+            let mut matched_by_over = false;
 
             let consider = |best_tier: &mut u8,
                             best_score: &mut u32,
@@ -701,8 +767,12 @@ impl SearchEngine {
                 consider(&mut best_tier, &mut best_score, &mut best_indices, 7, 1200, None);
             }
 
-            // 超长粘贴文本（如大段 JSON/文章）仅执行正则匹配，跳过无意义的标题模糊扫描
+            // 超长粘贴文本（如大段 JSON/文章）跳过无意义的标题模糊扫描，仅执行正则与 over 兜底匹配
             if q_chars > 120 {
+                if best_tier == 0 && idx.matches_any_over_rule(trimmed, q_chars) {
+                    matched_by_over = true;
+                    consider(&mut best_tier, &mut best_score, &mut best_indices, 1, 10, None);
+                }
                 if best_tier > 0 && best_score > 0 {
                     let frecency_bonus = if opts.frecency {
                         damped_frecency_bonus(idx.item.frecency, best_tier)
@@ -716,6 +786,7 @@ impl SearchEngine {
                             score: best_score.saturating_add(frecency_bonus),
                             matched_indices: best_indices,
                             matched_by_regex,
+                            matched_by_over,
                             matched_by_attachment: false,
                         },
                     });
@@ -928,6 +999,12 @@ impl SearchEngine {
                 }
             }
 
+            // 7. 低优先级兜底任意文本匹配（over）：仅当该条目未通过正则/标题/拼音/别名/副标题命中时触发
+            if best_tier == 0 && idx.matches_any_over_rule(trimmed, q_chars) {
+                matched_by_over = true;
+                consider(&mut best_tier, &mut best_score, &mut best_indices, 1, 10, None);
+            }
+
             if best_tier > 0 && best_score > 0 {
                 let frecency_bonus = if opts.frecency {
                     damped_frecency_bonus(idx.item.frecency, best_tier)
@@ -941,17 +1018,19 @@ impl SearchEngine {
                         score: best_score.saturating_add(frecency_bonus),
                         matched_indices: best_indices,
                         matched_by_regex,
+                        matched_by_over,
                         matched_by_attachment: false,
                     },
                 });
             }
         }
 
-        // 排序规则：正则精确命中 > 插件优先/本地应用优先 > 匹配质量分层 (tier) > 综合分（含对数阻尼常用度）> 标题更短者优先
+        // 排序规则：正则精确命中 > 普通命中（非 over 兜底）> 插件优先/本地应用优先 > 匹配质量分层 (tier) > 综合分（含对数阻尼常用度）> 标题更短者优先
         ranked.sort_by(|a, b| {
             b.res
                 .matched_by_regex
                 .cmp(&a.res.matched_by_regex)
+                .then_with(|| a.res.matched_by_over.cmp(&b.res.matched_by_over))
                 .then_with(|| {
                     if opts.plugins_first {
                         let a_plugin = a.res.item.category == ItemCategory::Plugin;
@@ -1085,6 +1164,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
                 "材质".into(),
             ],
             regex_patterns: Vec::new(),
+            over_rules: Vec::new(),
             file_rules: Vec::new(),
             accept_image: false,
             frecency: 50,
@@ -1100,6 +1180,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
             icon: "store".into(),
             aliases: vec!["store".into(), "plugins".into(), "商店".into(), "扩展".into()],
             regex_patterns: Vec::new(),
+            over_rules: Vec::new(),
             file_rules: Vec::new(),
             accept_image: false,
             frecency: 45,
@@ -1115,6 +1196,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
             icon: "refresh".into(),
             aliases: vec!["rescan".into(), "refresh".into(), "扫描".into(), "刷新".into()],
             regex_patterns: Vec::new(),
+            over_rules: Vec::new(),
             file_rules: Vec::new(),
             accept_image: false,
             frecency: 35,
@@ -1186,6 +1268,7 @@ mod tests {
             category: ItemCategory::Plugin,
             icon: "braces".into(),
             aliases: vec!["json".into()],
+            over_rules: Vec::new(),
             file_rules: Vec::new(),
             accept_image: false,
             regex_patterns: vec![
@@ -1204,6 +1287,7 @@ mod tests {
             category: ItemCategory::Plugin,
             icon: "calculator".into(),
             aliases: vec!["calc".into()],
+            over_rules: Vec::new(),
             file_rules: Vec::new(),
             accept_image: false,
             regex_patterns: vec![
@@ -1321,7 +1405,8 @@ mod tests {
                 icon: "app".into(),
                 aliases: vec!["json".into()],
                 regex_patterns: Vec::new(),
-                file_rules: Vec::new(),
+                over_rules: Vec::new(),
+            file_rules: Vec::new(),
                 accept_image: false,
                 frecency: 100,
                 exec: Some("json.exe".into()),
@@ -1336,7 +1421,8 @@ mod tests {
                 icon: "plugin".into(),
                 aliases: vec!["json".into()],
                 regex_patterns: Vec::new(),
-                file_rules: Vec::new(),
+                over_rules: Vec::new(),
+            file_rules: Vec::new(),
                 accept_image: false,
                 frecency: 10,
                 exec: None,
@@ -1412,6 +1498,7 @@ mod tests {
             category: ItemCategory::App,
             icon: "app".into(),
             aliases: vec!["code".into()],
+            over_rules: Vec::new(),
             file_rules: Vec::new(),
             accept_image: false,
             regex_patterns: vec![],
@@ -1427,6 +1514,7 @@ mod tests {
             category: ItemCategory::Plugin,
             icon: "plugin".into(),
             aliases: vec!["jira".into()],
+            over_rules: Vec::new(),
             file_rules: Vec::new(),
             accept_image: false,
             regex_patterns: vec![],
@@ -1476,6 +1564,7 @@ mod tests {
             icon: "braces".to_string(),
             aliases: vec!["compress".to_string()],
             regex_patterns: Vec::new(),
+            over_rules: Vec::new(),
             file_rules: vec![PluginFileMatchRule {
                 file_type: Some("file".to_string()),
                 extensions: vec!["png".to_string(), ".JPG".to_string(), "webp".to_string()],
@@ -1497,6 +1586,7 @@ mod tests {
             icon: "braces".to_string(),
             aliases: vec!["pdf".to_string()],
             regex_patterns: Vec::new(),
+            over_rules: Vec::new(),
             file_rules: vec![PluginFileMatchRule {
                 file_type: Some("file".to_string()),
                 extensions: vec!["pdf".to_string()],
@@ -1563,5 +1653,94 @@ mod tests {
         let pdf_res = engine.search_with_attachment("", 10, &opts, Some(&two_pdfs));
         assert_eq!(pdf_res.len(), 1);
         assert_eq!(pdf_res[0].item.id, "plugin:pdf-merge:run");
+    }
+
+    #[test]
+    fn test_over_fallback_matching_priority_and_exclude() {
+        let mut engine = SearchEngine::new();
+        let items = vec![
+            SearchItem {
+                id: "app:chrome".to_string(),
+                title: "Google Chrome".to_string(),
+                subtitle: "Browser".to_string(),
+                category: ItemCategory::App,
+                icon: "globe".to_string(),
+                aliases: vec!["chrome".to_string()],
+                regex_patterns: Vec::new(),
+                over_rules: Vec::new(),
+                file_rules: Vec::new(),
+                accept_image: false,
+                frecency: 50,
+                exec: None,
+                args: Vec::new(),
+                working_dir: None,
+            },
+            SearchItem {
+                id: "plugin:translate:tr".to_string(),
+                title: "翻译".to_string(),
+                subtitle: "中英互译".to_string(),
+                category: ItemCategory::Plugin,
+                icon: "languages".to_string(),
+                aliases: vec!["translate".to_string(), "fanyi".to_string()],
+                regex_patterns: vec![r"^翻译\s+.+".to_string()],
+                over_rules: vec![PluginOverMatchRule {
+                    min_length: Some(2),
+                    max_length: Some(500),
+                    exclude: vec![r"^https?://".to_string(), r"^\s*[\{\[]".to_string()],
+                    include: Vec::new(),
+                    label: None,
+                }],
+                file_rules: Vec::new(),
+                accept_image: false,
+                frecency: 100,
+                exec: None,
+                args: Vec::new(),
+                working_dir: None,
+            },
+        ];
+        engine.set_items(items);
+
+        // 1. 搜 chrome：Chrome 排第 1（普通命中），翻译排第 2（over 兜底）
+        let res_chrome = engine.search("chrome", 10);
+        assert_eq!(res_chrome.len(), 2);
+        assert_eq!(res_chrome[0].item.id, "app:chrome");
+        assert!(!res_chrome[0].matched_by_over);
+        assert_eq!(res_chrome[1].item.id, "plugin:translate:tr");
+        assert!(res_chrome[1].matched_by_over);
+
+        // 2. 搜无本地应用命中的单词 ephemeral：翻译通过 over 自动排第 1
+        let res_word = engine.search("ephemeral", 10);
+        assert_eq!(res_word.len(), 1);
+        assert_eq!(res_word[0].item.id, "plugin:translate:tr");
+        assert!(res_word[0].matched_by_over);
+        assert!(!res_word[0].matched_by_regex);
+
+        // 3. 粘贴 URL 或 JSON：被 over.exclude 排除，不触发翻译
+        assert!(engine.search("https://github.com/taolito/lukit", 10).is_empty());
+        assert!(engine.search("{"hello": "world"}", 10).is_empty());
+
+        // 4. 搜精确插件名「翻译」：按标题正常命中，不标记 matched_by_over
+        let res_title = engine.search("翻译", 10);
+        assert_eq!(res_title[0].item.id, "plugin:translate:tr");
+        assert!(!res_title[0].matched_by_over);
+
+        // 5. 显式正则前缀「翻译 hello」：走高优先级 regex 命中
+        let res_rx = engine.search("翻译 hello", 10);
+        assert_eq!(res_rx[0].item.id, "plugin:translate:tr");
+        assert!(res_rx[0].matched_by_regex);
+        assert!(!res_rx[0].matched_by_over);
+
+        // 6. 超长粘贴文本 (> 120 chars 且 <= maxLength 500)：依然能触发 over 兜底
+        let long_text = "This is a long natural language paragraph pasted into the launcher to verify that over fallback matching works beyond the 120 character fuzzy threshold.";
+        assert!(long_text.chars().count() > 120);
+        let res_long = engine.search(long_text, 10);
+        assert_eq!(res_long.len(), 1);
+        assert_eq!(res_long[0].item.id, "plugin:translate:tr");
+        assert!(res_long[0].matched_by_over);
+
+        // 7. 超过 maxLength (500) 或小于 minLength (2) 不触发 over
+        assert!(engine.search("a", 10).is_empty());
+        let too_long = "word ".repeat(120);
+        assert!(engine.search(&too_long, 10).is_empty());
     }
 }
