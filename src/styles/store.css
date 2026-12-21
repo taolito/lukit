@@ -350,17 +350,18 @@
 
 .store-detail-hero {
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 12px 14px;
 }
 
 .store-detail-hero-left {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-width: 0;
-  flex: 1;
+  min-width: 240px;
+  flex: 1 1 260px;
 }
 
 .store-detail-icon {
@@ -400,9 +401,15 @@
   display: flex;
   align-items: center;
   gap: 7px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  margin-left: auto;
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+.store-detail-actions .fluent-btn,
+.store-detail-actions .text-danger-btn {
+  white-space: nowrap;
 }
 
 .uninstall-confirm-group {

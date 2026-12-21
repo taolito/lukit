@@ -366,6 +366,8 @@
   border-radius: 6px;
   background: var(--control-bg);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .store-pill.is-update {
@@ -574,4 +576,3 @@
   color: #34d399;
   border-color: rgba(52, 211, 153, 0.35);
 }
-
