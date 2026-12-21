@@ -10,6 +10,13 @@ export interface HostInputControlOptions {
   silent?: boolean;
 }
 
+export interface HostInputConfigPatch {
+  /** 宿主推送输入前的防抖时长（毫秒，0 表示实时无防抖，null 恢复默认） */
+  debounceMs?: number | null;
+  /** 是否在输入法拼音组合过程中提前推送中间态（null 恢复默认 false） */
+  emitDuringComposition?: boolean | null;
+}
+
 interface PluginHostViewProps {
   session: PluginSession;
   pluginInput: string;
@@ -23,6 +30,11 @@ interface PluginHostViewProps {
   onFocusInput?: (select?: boolean) => void;
   onBlurInput?: () => void;
   onSetInputPlaceholder?: (placeholder: string | null) => void;
+  onConfigureInput?: (patch: HostInputConfigPatch) => void;
+  onResizeHeight?: (
+    height: number | null,
+    mode?: "content" | "window"
+  ) => void;
 }
 
 interface PluginInvokeMessage {
@@ -46,12 +58,28 @@ interface PluginSetInputMessage {
 
 interface PluginInputControlMessage {
   type: "lukit:input-control";
-  action?: "set" | "clear" | "focus" | "blur" | "set-placeholder" | string;
+  action?:
+    | "set"
+    | "clear"
+    | "focus"
+    | "blur"
+    | "set-placeholder"
+    | "configure"
+    | string;
   value?: unknown;
   placeholder?: unknown;
   focus?: boolean;
   select?: boolean;
   silent?: boolean;
+  debounceMs?: unknown;
+  emitDuringComposition?: unknown;
+}
+
+interface PluginResizeMessage {
+  type: "lukit:resize";
+  height?: unknown;
+  reset?: boolean;
+  mode?: "content" | "window" | string;
 }
 
 interface ClipboardChangedEvent {
@@ -81,6 +109,8 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
   onFocusInput,
   onBlurInput,
   onSetInputPlaceholder,
+  onConfigureInput,
+  onResizeHeight,
 }) => {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const loadedRef = useRef(false);
@@ -166,6 +196,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
         | PluginEscapeMessage
         | PluginSetInputMessage
         | PluginInputControlMessage
+        | PluginResizeMessage
         | null;
       if (!data || typeof data !== "object") return;
 
@@ -230,6 +261,49 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
               : null;
           onSetInputPlaceholder?.(ph);
           return;
+        }
+        if (data.action === "configure") {
+          const patch: HostInputConfigPatch = {};
+          if (data.debounceMs === null) {
+            patch.debounceMs = null;
+          } else if (
+            typeof data.debounceMs === "number" &&
+            Number.isFinite(data.debounceMs)
+          ) {
+            patch.debounceMs = Math.max(
+              0,
+              Math.min(2000, Math.round(data.debounceMs))
+            );
+          }
+          if (data.emitDuringComposition === null) {
+            patch.emitDuringComposition = null;
+          } else if (typeof data.emitDuringComposition === "boolean") {
+            patch.emitDuringComposition = data.emitDuringComposition;
+          }
+          if (
+            patch.debounceMs !== undefined ||
+            patch.emitDuringComposition !== undefined
+          ) {
+            onConfigureInput?.(patch);
+          }
+          return;
+        }
+        return;
+      }
+
+      if (data.type === "lukit:resize") {
+        if (!activeRef.current || !onResizeHeight) return;
+        if (
+          data.reset === true ||
+          data.height === null ||
+          data.height === "default"
+        ) {
+          onResizeHeight(null);
+          return;
+        }
+        if (typeof data.height === "number" && Number.isFinite(data.height)) {
+          const resizeMode = data.mode === "window" ? "window" : "content";
+          onResizeHeight(data.height, resizeMode);
         }
         return;
       }
@@ -353,6 +427,8 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
     onFocusInput,
     onBlurInput,
     onSetInputPlaceholder,
+    onConfigureInput,
+    onResizeHeight,
     resolvedTheme,
     material,
   ]);
