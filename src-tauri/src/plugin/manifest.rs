@@ -11,6 +11,77 @@ fn default_entry() -> String {
     "main.js".to_string()
 }
 
+/// 兼容 JSON 中单个字符串或字符串数组的反序列化器
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        Single(String),
+        Many(Vec<String>),
+    }
+
+    match Option::<StringOrVec>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(StringOrVec::Single(s)) => {
+            if s.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![s])
+            }
+        }
+        Some(StringOrVec::Many(list)) => Ok(list
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect()),
+    }
+}
+
+/// 插件功能对任意文本的低优先级兜底匹配规则（over）
+/// 命中时仍透传输入内容（carryInput），但排序优先级低于精确/模糊应用与指令匹配
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOverMatchRule {
+    /// 最小字符数（按 Unicode 字符数计，默认 1）
+    #[serde(default)]
+    pub min_length: Option<usize>,
+    /// 最大字符数（None 表示不限）
+    #[serde(default)]
+    pub max_length: Option<usize>,
+    /// 排除正则列表：只要命中任意一条即不触发（天然绕开 Rust regex 不支持 (?!...) 的限制）
+    #[serde(default, alias = "excludeRegex", deserialize_with = "deserialize_string_or_vec")]
+    pub exclude: Vec<String>,
+    /// 可选包含正则列表：若非空，则文本还须至少命中其中一条（便于限定语种或字符集）
+    #[serde(default, alias = "includeRegex", deserialize_with = "deserialize_string_or_vec")]
+    pub include: Vec<String>,
+    /// 可选展示标签（预留扩展，如 "翻译这段文本"）
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// 兼容 `over: true`、`over: { ... }`、`over: [{ ... }]` 三种声明写法
+fn deserialize_over_rules<'de, D>(deserializer: D) -> Result<Vec<PluginOverMatchRule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OverField {
+        Bool(bool),
+        Single(PluginOverMatchRule),
+        Many(Vec<PluginOverMatchRule>),
+    }
+
+    match Option::<OverField>::deserialize(deserializer)? {
+        None | Some(OverField::Bool(false)) => Ok(Vec::new()),
+        Some(OverField::Bool(true)) => Ok(vec![PluginOverMatchRule::default()]),
+        Some(OverField::Single(rule)) => Ok(vec![rule]),
+        Some(OverField::Many(rules)) => Ok(rules),
+    }
+}
+
 /// 插件功能对文件/目录附件的声明式匹配规则（支持扩展名、正则、类型与数量约束）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +113,9 @@ pub struct PluginFeature {
     /// 正则匹配规则：当用户输入匹配任一正则时，自动命中该插件并透传输入内容
     #[serde(default, alias = "matchRegex")]
     pub regex_cmds: Vec<String>,
+    /// 低优先级兜底任意文本匹配规则（支持 `over: true` / 单对象 / 规则数组）
+    #[serde(default, alias = "overCmds", alias = "matchOver", deserialize_with = "deserialize_over_rules")]
+    pub over: Vec<PluginOverMatchRule>,
     /// 文件/目录匹配规则：当搜索框附带文件且满足任一规则时自动命中该插件并透传文件列表
     #[serde(default, alias = "matchFiles")]
     pub file_cmds: Vec<PluginFileMatchRule>,
@@ -316,6 +390,8 @@ pub struct InstalledPluginFeatureSummary {
     pub explain: String,
     pub cmds: Vec<String>,
     pub regex_cmds: Vec<String>,
+    #[serde(default)]
+    pub over: Vec<PluginOverMatchRule>,
     pub window_mode: Option<PluginWindowSpec>,
     pub suggested_shortcut: Option<String>,
     pub bound_shortcut: Option<String>,
@@ -639,6 +715,7 @@ pub fn build_installed_summary(
                 },
                 cmds: f.cmds.clone(),
                 regex_cmds: f.regex_cmds.clone(),
+                over: f.over.clone(),
                 window_mode: f.window_mode.clone(),
                 suggested_shortcut: f.suggested_shortcut.clone(),
                 bound_shortcut: plugin_shortcuts
@@ -860,6 +937,7 @@ pub fn build_indexed_plugins(
                 icon: resolved_icon,
                 aliases: vec![manifest.id.clone()],
                 regex_patterns: Vec::new(),
+                over_rules: Vec::new(),
                 file_rules: Vec::new(),
                 accept_image: false,
                 frecency: 40,
@@ -888,6 +966,7 @@ pub fn build_indexed_plugins(
                 icon: resolved_icon.clone(),
                 aliases,
                 regex_patterns: feature.regex_cmds.clone(),
+                over_rules: feature.over.clone(),
                 file_rules: feature.file_cmds.clone(),
                 accept_image: feature.image_cmd,
                 frecency: 40,
@@ -914,5 +993,52 @@ mod tests {
         assert!(validate_plugin_id("a/b").is_err());
         assert!(validate_plugin_id(".hidden").is_err());
         assert!(validate_plugin_id("").is_err());
+    }
+
+    #[test]
+    fn test_manifest_over_deserialization_variants() {
+        // 1. Boolean shorthand
+        let f_bool: PluginFeature = serde_json::from_str(r#"{
+            "code": "tr",
+            "explain": "翻译",
+            "over": true
+        }"#).unwrap();
+        assert_eq!(f_bool.over.len(), 1);
+        assert_eq!(f_bool.over[0], PluginOverMatchRule::default());
+
+        // 2. Single object with exclude array and length bounds
+        let f_obj: PluginFeature = serde_json::from_str(r#"{
+            "code": "tr",
+            "explain": "翻译",
+            "over": {
+                "minLength": 2,
+                "maxLength": 2000,
+                "exclude": ["^https?://", "^\\s*[\\{\\[]"],
+                "include": "[A-Za-z\\p{Han}]",
+                "label": "翻译文本"
+            }
+        }"#).unwrap();
+        assert_eq!(f_obj.over.len(), 1);
+        assert_eq!(f_obj.over[0].min_length, Some(2));
+        assert_eq!(f_obj.over[0].max_length, Some(2000));
+        assert_eq!(f_obj.over[0].exclude.len(), 2);
+        assert_eq!(f_obj.over[0].include.len(), 1);
+        assert_eq!(f_obj.over[0].label.as_deref(), Some("翻译文本"));
+
+        // 3. Array of rules & over: false
+        let f_arr: PluginFeature = serde_json::from_str(r#"{
+            "code": "tr",
+            "explain": "翻译",
+            "over": [{ "minLength": 1, "exclude": "^https?://" }, { "minLength": 10 }]
+        }"#).unwrap();
+        assert_eq!(f_arr.over.len(), 2);
+        assert_eq!(f_arr.over[0].exclude, vec!["^https?://"]);
+
+        let f_false: PluginFeature = serde_json::from_str(r#"{
+            "code": "tr",
+            "explain": "翻译",
+            "over": false
+        }"#).unwrap();
+        assert!(f_false.over.is_empty());
     }
 }
