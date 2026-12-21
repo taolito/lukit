@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::LukitResult;
 use crate::search::engine::IndexedItem;
 
-pub const APP_INDEX_CACHE_VERSION: u32 = 2;
+pub const APP_INDEX_CACHE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppIndexCache {

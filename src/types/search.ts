@@ -39,6 +39,7 @@ export interface SearchResult {
   score: number;
   matchedIndices: number[];
   matchedByRegex?: boolean;
+  matchedByOver?: boolean;
   matchedByAttachment?: boolean;
 }
 
