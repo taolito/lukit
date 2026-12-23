@@ -156,6 +156,8 @@ export interface OpenPluginWindowOptions {
   x?: number;
   y?: number;
   transparent?: boolean;
+  /** 是否启用原生窗口阴影（透明无边框窗默认 false，常规不透明窗默认 true） */
+  shadow?: boolean;
   alwaysOnTop?: boolean;
   hideOnBlur?: boolean;
   hideMainWindow?: boolean;

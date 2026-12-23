@@ -121,7 +121,7 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
   items,
   selectedIndex,
   sectionLabel,
-  emptyText = "未找到匹配的应用或插件",
+  emptyText = "无匹配结果",
   scrollable = false,
   onSelect,
   onExecute,
@@ -189,7 +189,7 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
               aria-selected={isSelected}
               title={
                 entry.item.category === "app"
-                  ? `${entry.item.title}（Ctrl+单击 / Ctrl+Enter 以管理员权限打开）`
+                  ? `${entry.item.title}（Ctrl+点击 / Enter 以管理员运行）`
                   : entry.item.title
               }
               className={`compact-tile ${isSelected ? "is-selected" : ""}`}
