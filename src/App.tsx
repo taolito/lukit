@@ -196,6 +196,33 @@ export function App() {
   const [bootstrapped, setBootstrapped] = useState(false);
   const lastHeightRef = useRef<number>(187);
   const resizeRafRef = useRef<number | null>(null);
+  const resizeSeqRef = useRef<number>(0);
+  const attachmentSeqRef = useRef<number>(0);
+  const routeSeqRef = useRef<number>(0);
+  const focusIntentRef = useRef<{ select?: boolean; caretPos?: number } | null>(null);
+  const [focusSeq, setFocusSeq] = useState(0);
+
+  const scheduleInputFocus = useCallback(
+    (opts?: { select?: boolean; caretPos?: number }) => {
+      focusIntentRef.current = opts ?? {};
+      setFocusSeq((n) => n + 1);
+    },
+    []
+  );
+
+  useLayoutEffect(() => {
+    const intent = focusIntentRef.current;
+    if (!intent) return;
+    focusIntentRef.current = null;
+    const el = inputRef.current;
+    if (!el) return;
+    el.focus();
+    if (intent.select) {
+      el.select();
+    } else if (typeof intent.caretPos === "number") {
+      el.setSelectionRange(intent.caretPos, intent.caretPos);
+    }
+  }, [focusSeq]);
   const isComposingRef = useRef<boolean>(false);
   const searchTimerRef = useRef<number | null>(null);
   const pluginInputTimerRef = useRef<number | null>(null);
@@ -288,17 +315,14 @@ export function App() {
         name: activePlugin.name,
         iconKind: resolveFluentIconKind(
           `plugin:${activePlugin.pluginId}`,
-          activePlugin.pluginId === "calculator" ? "calculator" : "plugin",
+          "plugin",
           "plugin"
         ),
         iconUrl: activePlugin.iconUrl ?? null,
         placeholder:
           customPlaceholder ||
-          (activePlugin.pluginId === "json-formatter"
-            ? "输入或粘贴 JSON"
-            : activePlugin.pluginId === "calculator"
-            ? "输入表达式，如 (128 + 32) * 1.5"
-            : `输入内容给 ${activePlugin.name}`),
+          activePlugin.placeholder ||
+          `输入内容给 ${activePlugin.name}`,
       };
     }
     return null;
@@ -315,11 +339,13 @@ export function App() {
     }
     // 展开时立即放开透明裁剪区域，确保与 DOM 绘制同帧呈现零截断；
     // 收缩时延迟至下一帧，等 DOM 完成重绘后再收缩命中区，避免先裁后绘
+    const reqSeq = ++resizeSeqRef.current;
     if (force || rounded > prev) {
       invoke("resize_window", { height: rounded }).catch(() => {});
     } else {
       resizeRafRef.current = window.requestAnimationFrame(() => {
         resizeRafRef.current = null;
+        if (resizeSeqRef.current !== reqSeq) return;
         invoke("resize_window", { height: rounded }).catch(() => {});
       });
     }
@@ -329,38 +355,28 @@ export function App() {
     (nextValue: string, options?: HostInputControlOptions) => {
       setPluginInputImmediate(nextValue);
       if (options?.focus || options?.select) {
-        window.setTimeout(() => {
-          const el = inputRef.current;
-          if (!el) return;
-          el.focus();
-          if (options.select) {
-            el.select();
-          } else {
-            el.setSelectionRange(nextValue.length, nextValue.length);
-          }
-        }, 0);
+        scheduleInputFocus(
+          options.select ? { select: true } : { caretPos: nextValue.length }
+        );
       }
     },
-    [setPluginInputImmediate]
+    [setPluginInputImmediate, scheduleInputFocus]
   );
 
-  const handlePluginFocusInput = useCallback((select?: boolean) => {
-    window.setTimeout(() => {
-      const el = inputRef.current;
-      if (!el) return;
-      el.focus();
-      if (select) {
-        el.select();
-      }
-    }, 0);
-  }, []);
+  const handlePluginFocusInput = useCallback(
+    (select?: boolean) => {
+      scheduleInputFocus(select ? { select: true } : undefined);
+    },
+    [scheduleInputFocus]
+  );
 
   const handlePluginBlurInput = useCallback(() => {
     inputRef.current?.blur();
   }, []);
 
   const flashStatus = useCallback((_msg: string, _ms = 2800) => {
-    // 已移除底部通知条，保留空回调以兼容插件 SDK ui.notify
+    // 宿主已移除底部通知条，诚实返回 false 供协议层告知插件 ui.notify 不可用
+    return false;
   }, []);
 
   const loadRecent = useCallback(async () => {
@@ -606,9 +622,7 @@ export function App() {
         const retainedHeight = computeExpandedHeight(modeRef.current, activePluginRef.current, pluginHeightsRef.current);
         syncWindowHeight(retainedHeight, true);
         if (modeRef.current !== "plugin") {
-          window.setTimeout(() => {
-            inputRef.current?.focus();
-          }, 0);
+          scheduleInputFocus();
         }
         return;
       }
@@ -627,14 +641,11 @@ export function App() {
       loadRecent();
       checkNewClipboard();
       window.requestAnimationFrame(() => {
-        inputRef.current?.focus();
-        inputRef.current?.select();
-      });
-      window.setTimeout(() => {
-        if (modeRef.current === "search" && document.activeElement !== inputRef.current) {
+        if (modeRef.current === "search") {
           inputRef.current?.focus();
+          inputRef.current?.select();
         }
-      }, 90);
+      });
     }).then((fn) => {
       unlistenShown = fn;
     });
@@ -658,13 +669,13 @@ export function App() {
         setActivePlugin(null);
         setPluginInputImmediate("");
         syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
-        window.setTimeout(() => inputRef.current?.focus(), 0);
+        scheduleInputFocus();
       } else if (event.payload === "store") {
         setMode("store");
         setActivePlugin(null);
         setPluginInputImmediate("");
         syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
-        window.setTimeout(() => inputRef.current?.focus(), 0);
+        scheduleInputFocus();
       }
     }).then((fn) => {
       unlistenOpenView = fn;
@@ -684,7 +695,7 @@ export function App() {
         const feature = featureCode || "default";
         executeItemRef.current(`plugin:${pluginId}:${feature}`).then(() => {
           if (route || params !== undefined) {
-            const seq = Date.now();
+            const seq = ++routeSeqRef.current;
             setActivePlugin((prev) =>
               prev && prev.pluginId === pluginId
                 ? { ...prev, route: route ?? null, routeParams: params, routeSeq: seq }
@@ -885,7 +896,7 @@ export function App() {
         attached
       );
     }
-    window.setTimeout(() => inputRef.current?.focus(), 0);
+    scheduleInputFocus();
   }, [loadRecent, runSearch, unpinAndResetPinnedPlugin, setPluginInputImmediate]);
   exitPluginModeRef.current = exitPluginMode;
 
@@ -898,35 +909,17 @@ export function App() {
     setClipboardAttachment(null);
     setQuery(combined);
     setCommittedQuery(combined);
-    window.setTimeout(() => {
-      const el = inputRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(combined.length, combined.length);
-      }
-    }, 0);
+    scheduleInputFocus({ caretPos: combined.length });
   }, []);
 
   const handleClearClipboardAttachment = useCallback(() => {
     setClipboardAttachment(null);
-    window.setTimeout(() => inputRef.current?.focus(), 0);
+    scheduleInputFocus();
   }, []);
 
   const executeItem = useCallback(
     async (id: string, matchedByRegex = false, asAdmin = false) => {
-      if (id === "cmd:rescan-apps") {
-      }
       const attached = clipboardAttachmentRef.current;
-      const carryInput =
-        attached !== null
-          ? attached.kind === "text"
-            ? attached.text
-            : attached.kind === "files"
-            ? attached.files.map((f) => f.path).join("\n")
-            : attached.filePath ?? ""
-          : matchedByRegex
-          ? queryRef.current
-          : "";
       try {
         const resp = await invoke<ExecuteResponse>("execute_item", { id, asAdmin });
         if (resp.openView === "store") {
@@ -937,7 +930,7 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate("");
-          window.setTimeout(() => inputRef.current?.focus(), 0);
+          scheduleInputFocus();
         } else if (resp.openView === "settings") {
           setMode("settings");
           setActivePlugin(null);
@@ -946,15 +939,30 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate("");
-          window.setTimeout(() => inputRef.current?.focus(), 0);
+          scheduleInputFocus();
         } else if (resp.openView === "plugin" && resp.pluginSession) {
           const enterSeq = ++pluginEnterSeqRef.current;
+          const seedPolicy = resp.pluginSession.seedInputFromAttachment ?? "none";
+          const carryInput =
+            attached !== null
+              ? seedPolicy === "all"
+                ? attached.kind === "text"
+                  ? attached.text
+                  : attached.kind === "files"
+                  ? attached.files.map((f) => f.path).join("\n")
+                  : attached.filePath ?? ""
+                : seedPolicy === "text" && attached.kind === "text"
+                ? attached.text
+                : ""
+              : matchedByRegex
+              ? queryRef.current
+              : "";
           const nextSession: PluginSession = attached
             ? {
                 ...resp.pluginSession,
                 enterSeq,
                 attachment: attached,
-                attachmentSeq: Date.now(),
+                attachmentSeq: ++attachmentSeqRef.current,
               }
             : {
                 ...resp.pluginSession,
@@ -974,7 +982,7 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate(carryInput);
-          window.setTimeout(() => inputRef.current?.focus(), 0);
+          scheduleInputFocus();
         } else if (resp.shouldHide) {
           setQuery("");
           setCommittedQuery("");
@@ -1214,7 +1222,7 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate("");
-          window.setTimeout(() => inputRef.current?.focus(), 0);
+          scheduleInputFocus();
         }}
         onOpenStore={() => {
           if (modeRef.current === "plugin") unpinAndResetPinnedPlugin();
@@ -1225,7 +1233,7 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate("");
-          window.setTimeout(() => inputRef.current?.focus(), 0);
+          scheduleInputFocus();
         }}
       />
 
