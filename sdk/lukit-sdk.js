@@ -562,7 +562,7 @@
           return invoke("secrets.requestInput", opts);
         },
         list: function () {
-          return invoke("secrets.list"),
+          return invoke("secrets.list");
         },
         delete: function (key) {
           return invoke("secrets.delete", { key: key });
