@@ -52,6 +52,7 @@ interface SearchBarProps {
   pinned?: boolean;
   inputRef: React.RefObject<HTMLInputElement>;
   onChange: (value: string) => void;
+  onInputKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
   onCompositionChange?: (composing: boolean, value: string) => void;
   onPasteAttachment?: () => void;
   onSplitClipboardAttachment?: () => void;
@@ -73,6 +74,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   pinned = false,
   inputRef,
   onChange,
+  onInputKeyDown,
   onCompositionChange,
   onPasteAttachment,
   onSplitClipboardAttachment,
@@ -179,8 +181,10 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       ) {
         e.preventDefault();
         onClearClipboardAttachment?.();
+        return;
       }
     }
+    onInputKeyDown?.(e);
   };
 
   const handleInputPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
