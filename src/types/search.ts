@@ -50,6 +50,8 @@ export interface PluginSession {
   version: string;
   entryUrl: string;
   iconUrl?: string | null;
+  placeholder?: string | null;
+  seedInputFromAttachment?: "none" | "text" | "all";
   permissions: string[];
   enterSeq?: number;
   route?: string | null;

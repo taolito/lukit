@@ -54,7 +54,7 @@ Lukit 的全部状态集中存放在用户主目录下的 `~/.lukit/`，不依�
 | `components/PluginStoreView.tsx` | 官方商店浏览、本地 ZIP 导入、插件详情、独立设置页入口、单插件快捷键绑定与声明式配置表单 |
 | `components/PluginHostView.tsx` | 沙箱 `iframe` 宿主、`postMessage` 桥接、主题实时推送与隔离凭证安全弹窗 |
 | `utils/shortcuts.ts` | 统一的快捷键键盘录制格式化、目标键解析（`<plugin>[:<feature>][@window|@main]`）与窗口模式标签生成 |
-| `types/` | 前后端对齐的 TypeScript 数据契约（`config.ts`、`search.ts`、`store.ts`、`plugin-sdk.ts`） |
+| `types/` | 前后端对齐的 TypeScript 数据契约（`config.ts`、`search.ts`、`store.ts`、`plugin-protocol.ts`） |
 
 ---
 
