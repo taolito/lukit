@@ -50,6 +50,8 @@ export interface PluginDetailViewProps {
   settingsDraft: Record<string, unknown>;
   setSettingsDraft: React.Dispatch<React.SetStateAction<Record<string, unknown>>>;
   savingSettings: boolean;
+  settingsSaved?: boolean;
+  shortcutSavedPageId?: string | null;
   recordingShortcutTarget: {
     pluginId: string;
     featureCode?: string | null;
@@ -105,6 +107,8 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
   settingsDraft,
   setSettingsDraft,
   savingSettings,
+  settingsSaved = false,
+  shortcutSavedPageId = null,
   recordingShortcutTarget,
   setRecordingShortcutTarget,
   savingShortcut,
@@ -277,7 +281,7 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                       disabled={!selectedPlugin.enabled}
                       title={
                         selectedPlugin.enabled
-                          ? "打开并停靠至顶部输入框"
+                          ? "打开插件"
                           : "请先启用该插件"
                       }
                       onClick={() =>
@@ -297,7 +301,7 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                         disabled={!selectedPlugin.enabled}
                         title={
                           selectedPlugin.enabled
-                            ? "打开该插件提供的独立设置页面"
+                            ? "打开插件设置"
                             : "请先启用该插件"
                         }
                         onClick={() => onOpenPluginSettings(selectedPlugin.id)}
@@ -494,7 +498,7 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                         color: "var(--text-tertiary)",
                       }}
                     >
-                      加载完整详情中...
+                      加载中...
                     </span>
                   )}
                 </div>
@@ -510,7 +514,7 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                 selectedPlugin.regexCmds.length === 0 &&
                 !selectedPlugin.features.some((f) => (f.over?.length ?? 0) > 0) ? (
                   <div className="store-muted-hint">
-                    通过插件名称「{selectedPlugin.name}」搜索即可呼出
+                    搜索「{selectedPlugin.name}」即可打开
                   </div>
                 ) : (
                   <div className="store-trigger-list">
@@ -531,7 +535,7 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                     {selectedPlugin.features.some((f) => (f.over?.length ?? 0) > 0) && (
                       <span
                         className="regex-chip"
-                        title="低优先级任意文本兜底匹配（不遮挡本地应用与精确指令）"
+                        title="支持任意文本兜底匹配"
                       >
                         任意文本兜底 (over)
                       </span>
@@ -545,7 +549,7 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                 <div className="store-detail-card-title">沙箱权限声明</div>
                 {selectedPlugin.permissions.length === 0 ? (
                   <div className="store-muted-hint">
-                    无需敏感系统权限，运行在纯静态沙箱内
+                    无需系统权限，仅在沙箱内运行
                   </div>
                 ) : (
                   <ul className="store-perm-list">
@@ -578,8 +582,8 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                                 </span>
                               </div>
                               <div className="store-perm-desc">
-                                通过宿主代理向白名单域名发起 HTTP/HTTPS 请求，点击
-                                {httpDomainsExpanded ? "收起" : "展开"}查看域名列表
+                                仅允许访问白名单域名，点击
+                                {httpDomainsExpanded ? "收起" : "展开"}列表
                               </div>
                             </button>
                             {httpDomainsExpanded && (
@@ -687,7 +691,7 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
 
                   {bindablePages.length === 0 ? (
                     <div className="store-muted-hint">
-                      该插件未声明可绑定快捷键的页面。
+                      无可绑定快捷键的页面
                     </div>
                   ) : (
                     <div
@@ -770,6 +774,16 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                                 ) : (
                                   <span style={{ marginLeft: 4 }}>未绑定</span>
                                 )}
+                                {shortcutSavedPageId === page.id && (
+                                  <Check
+                                    size={12}
+                                    style={{
+                                      marginLeft: 6,
+                                      verticalAlign: "-2px",
+                                      color: "var(--accent)",
+                                    }}
+                                  />
+                                )}
                               </div>
                             </div>
 
@@ -802,7 +816,7 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                                 }
                               >
                                 {isRec
-                                  ? "请按下组合键（Esc 取消）..."
+                                  ? "按下组合键（Esc 取消）"
                                   : page.boundShortcut
                                   ? "重新录制"
                                   : "录制快捷键"}
@@ -863,14 +877,14 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
               >
                 <div className="store-pane-header">
                   <div className="store-detail-card-title">
-                    插件配置（声明式表单）
+                    插件配置
                   </div>
                   <button
                     type="submit"
                     className="fluent-btn primary"
                     disabled={savingSettings}
                   >
-                    {savingSettings ? "保存中..." : "保存配置"}
+                    {savingSettings ? "保存中..." : settingsSaved ? "已保存 ✓" : "保存配置"}
                   </button>
                 </div>
                 <div className="store-settings-list">
@@ -937,7 +951,7 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                             className="fluent-input"
                             placeholder={
                               field.secret && masked
-                                ? "留空保持现有托管凭证，输入新值将覆盖"
+                                ? "留空保持不变，输入新值覆盖"
                                 : field.placeholder || ""
                             }
                             value={

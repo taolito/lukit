@@ -70,7 +70,7 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
                   className="fluent-btn"
                   onClick={handleImportLocalPackage}
                   disabled={importingLocal}
-                  title="从本地选择 .zip 插件包直接导入安装"
+                  title="导入本地 .zip 插件包"
                 >
                   <FolderUp size={12} />
                   <span>{importingLocal ? "导入中..." : "导入本地包"}</span>
@@ -80,7 +80,7 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
                   className="fluent-btn"
                   onClick={() => loadAll(true)}
                   disabled={loading}
-                  title="重新拉取远程商店清单"
+                  title="刷新插件列表"
                 >
                   <RefreshCw size={12} className={loading ? "spin" : ""} />
                   <span>刷新</span>
@@ -157,12 +157,12 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
               <div className="empty-state">
                 <span>
                   {keyword
-                    ? "未找到匹配的插件"
+                    ? "无匹配插件"
                     : activeNav === "installed"
-                    ? "尚未安装任何插件"
+                    ? "暂无已安装插件"
                     : loading
-                    ? "正在拉取商店清单..."
-                    : "该分类下暂无插件"}
+                    ? "加载中..."
+                    : "暂无插件"}
                 </span>
               </div>
             ) : (

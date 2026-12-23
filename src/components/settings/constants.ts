@@ -134,23 +134,23 @@ export const PROTOCOL_META: Record<
 > = {
   webdav: {
     name: "WebDAV",
-    statusText: "支持原生加密直连",
+    statusText: "原生直连",
     nativeReady: true,
   },
   git: {
     name: "Git 仓库",
-    statusText: "独立配置托管（直连开发中）",
+    statusText: "仅保存配置",
     nativeReady: false,
   },
   s3: {
     name: "S3 对象存储",
-    statusText: "独立配置托管（直连开发中）",
+    statusText: "仅保存配置",
     nativeReady: false,
   },
 };
 
 export function formatTimestamp(unixSecs: number | null): string {
-  if (!unixSecs) return "尚未执行云端同步";
+  if (!unixSecs) return "未同步";
   try {
     return `最近同步：${new Date(unixSecs * 1000).toLocaleString()}`;
   } catch {

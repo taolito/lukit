@@ -65,20 +65,14 @@ function getPluginSessionKey(session: PluginSession | null): string | null {
   return session ? `${session.pluginId}::${session.entryUrl}` : null;
 }
 
-function computeExpandedHeight(
-  mode: ActiveMode,
-  activePlugin: PluginSession | null,
-  pluginHeights: Record<string, number>,
-  hasStatus: boolean
-): number {
+function computeExpandedHeight(mode: ActiveMode, activePlugin: PluginSession | null, pluginHeights: Record<string, number>): number {
   if (mode === "plugin" && activePlugin) {
     const key = getPluginSessionKey(activePlugin);
     const customContent = key ? pluginHeights[key] : undefined;
     if (typeof customContent === "number" && Number.isFinite(customContent)) {
-      const statusExtra = hasStatus ? 32 : 0;
       return Math.max(
         BAR_HEIGHT + MIN_PLUGIN_CONTENT_HEIGHT,
-        Math.min(MAX_WINDOW_HEIGHT, Math.ceil(BAR_HEIGHT + customContent + statusExtra))
+        Math.min(MAX_WINDOW_HEIGHT, Math.ceil(BAR_HEIGHT + customContent))
       );
     }
   }
@@ -108,25 +102,23 @@ function computeWindowHeight(
   mode: ActiveMode,
   hasQuery: boolean,
   itemCount: number,
-  hasStatus: boolean,
   menuOpen: boolean,
   expandedHeight: number = EXPANDED_PLUGIN_HEIGHT
 ): number {
   if (mode !== "search") {
     return expandedHeight;
   }
-  const statusExtra = hasStatus ? 32 : 0;
   if (!hasQuery && itemCount === 0) {
-    return Math.max(BAR_HEIGHT + statusExtra, menuOpen ? 216 : 0);
+    return Math.max(BAR_HEIGHT, menuOpen ? 216 : 0);
   }
   if (hasQuery && itemCount === 0) {
-    return BAR_HEIGHT + 92 + statusExtra;
+    return BAR_HEIGHT + 92;
   }
   const rows = Math.min(MAX_VISIBLE_ROWS, Math.ceil(itemCount / GRID_COLUMNS));
   const sectionPadding = 26;
   // 760px 宽下 7 列 8px 间距，每格严格 1:1 正方形约为 97px × 97px
   const gridHeight = rows * 97 + Math.max(0, rows - 1) * 8;
-  return BAR_HEIGHT + sectionPadding + gridHeight + statusExtra;
+  return BAR_HEIGHT + sectionPadding + gridHeight;
 }
 
 export function App() {
@@ -165,7 +157,6 @@ export function App() {
     return () => window.removeEventListener("resize", updateCols);
   }, []);
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [mainPinned, setMainPinned] = useState(false);
   const userPinnedRef = useRef(false);
@@ -183,7 +174,6 @@ export function App() {
   const configRef = useRef<LukitConfig>(config);
   const executeItemRef = useRef<(id: string, matchedByRegex?: boolean, asAdmin?: boolean) => Promise<void>>(async () => {});
   const exitPluginModeRef = useRef<() => void>(() => {});
-  const noticeTimerRef = useRef<number | null>(null);
   const [pluginPlaceholders, setPluginPlaceholders] = useState<
     Record<string, string>
   >({});
@@ -265,7 +255,7 @@ export function App() {
         id: "cmd:settings",
         name: "偏好设置",
         iconKind: "settings",
-        placeholder: "搜索设置项（自启动、外观、同步、快捷键）...",
+        placeholder: "搜索设置",
       };
     }
     if (mode === "store") {
@@ -273,7 +263,7 @@ export function App() {
         id: "cmd:plugin-store",
         name: "插件商店",
         iconKind: "store",
-        placeholder: "筛选插件商店或已安装插件...",
+        placeholder: "搜索插件",
       };
     }
     if (mode === "plugin" && activePlugin) {
@@ -291,10 +281,10 @@ export function App() {
         placeholder:
           customPlaceholder ||
           (activePlugin.pluginId === "json-formatter"
-            ? "输入或粘贴 JSON 文本，实时同步至编辑器..."
+            ? "输入或粘贴 JSON"
             : activePlugin.pluginId === "calculator"
-            ? "输入数学表达式，如 (128 + 32) * 1.5..."
-            : `输入内容传递给 ${activePlugin.name}...`),
+            ? "输入表达式，如 (128 + 32) * 1.5"
+            : `输入内容给 ${activePlugin.name}`),
       };
     }
     return null;
@@ -355,15 +345,8 @@ export function App() {
     inputRef.current?.blur();
   }, []);
 
-  const flashStatus = useCallback((msg: string, ms = 2800) => {
-    setStatusMessage(msg);
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current);
-    }
-    noticeTimerRef.current = window.setTimeout(() => {
-      setStatusMessage(null);
-      noticeTimerRef.current = null;
-    }, ms);
+  const flashStatus = useCallback((_msg: string, _ms = 2800) => {
+    // 已移除底部通知条，保留空回调以兼容插件 SDK ui.notify
   }, []);
 
   const loadRecent = useCallback(async () => {
@@ -556,14 +539,8 @@ export function App() {
   }, [mode, committedQuery, clipboardAttachment, runSearch]);
 
   const expandedHeight = useMemo(
-    () =>
-      computeExpandedHeight(
-        mode,
-        activePlugin,
-        pluginHeights,
-        Boolean(statusMessage)
-      ),
-    [mode, activePlugin, pluginHeights, statusMessage]
+    () => computeExpandedHeight(mode, activePlugin, pluginHeights),
+    [mode, activePlugin, pluginHeights]
   );
 
   // 确定性一步到位调整窗口高度：自适应搜索态优先贴合 .lukit-shell 实际渲染高度，插件态按 lukit:resize 动态伸缩
@@ -573,7 +550,6 @@ export function App() {
       mode,
       hasQuery,
       displayedItems.length,
-      Boolean(statusMessage),
       menuOpen,
       expandedHeight
     );
@@ -590,7 +566,6 @@ export function App() {
     mode,
     hasQuery,
     displayedItems.length,
-    statusMessage,
     menuOpen,
     expandedHeight,
     syncWindowHeight,
@@ -608,18 +583,13 @@ export function App() {
     listen<number>("lukit://window-shown", (event) => {
       setMainWindowVisible(true);
       const elapsedMs = typeof event.payload === "number" ? event.payload : Number.MAX_SAFE_INTEGER;
-      const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 10;
+      const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 30;
       const retentionMs = retentionSec * 1000;
 
       // 在保留时长内重新唤起，维持当前打开的插件 / 设置 / 商店页面及插件动态高度；超时后恢复默认搜索框
       if (modeRef.current !== "search" && retentionMs > 0 && elapsedMs < retentionMs) {
         setMenuOpen(false);
-        const retainedHeight = computeExpandedHeight(
-          modeRef.current,
-          activePluginRef.current,
-          pluginHeightsRef.current,
-          false
-        );
+        const retainedHeight = computeExpandedHeight(modeRef.current, activePluginRef.current, pluginHeightsRef.current);
         syncWindowHeight(retainedHeight, true);
         if (modeRef.current !== "plugin") {
           window.setTimeout(() => {
@@ -631,7 +601,6 @@ export function App() {
 
       setMode("search");
       setActivePlugin(null);
-      setStatusMessage(null);
       setMenuOpen(false);
       isComposingRef.current = false;
       setQuery("");
@@ -932,7 +901,6 @@ export function App() {
   const executeItem = useCallback(
     async (id: string, matchedByRegex = false, asAdmin = false) => {
       if (id === "cmd:rescan-apps") {
-        setStatusMessage("正在扫描本地应用...");
       }
       const attached = clipboardAttachmentRef.current;
       const carryInput =
@@ -955,7 +923,6 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate("");
-          setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.openView === "settings") {
           setMode("settings");
@@ -965,7 +932,6 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate("");
-          setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.openView === "plugin" && resp.pluginSession) {
           const enterSeq = ++pluginEnterSeqRef.current;
@@ -994,7 +960,6 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate(carryInput);
-          setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         } else if (resp.shouldHide) {
           setQuery("");
@@ -1003,7 +968,6 @@ export function App() {
           setClipboardAttachment(null);
           setSearchResults([]);
           setSelectedIndex(0);
-          setStatusMessage(null);
           loadRecent();
         } else {
           flashStatus(resp.message);
@@ -1102,7 +1066,7 @@ export function App() {
   }, [mode, menuOpen, displayedItems, selectedIndex, query, clipboardAttachment, executeItem, exitPluginMode, clearPluginInputTimer]);
 
   const isSoloBar =
-    isGlobalSearch && !hasQuery && recentItems.length === 0 && !statusMessage;
+    isGlobalSearch && !hasQuery && recentItems.length === 0;
 
   return (
     <div
@@ -1182,7 +1146,6 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate("");
-          setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         }}
         onOpenStore={() => {
@@ -1194,7 +1157,6 @@ export function App() {
           setSearchActive(false);
           setClipboardAttachment(null);
           setPluginInputImmediate("");
-          setStatusMessage(null);
           window.setTimeout(() => inputRef.current?.focus(), 0);
         }}
       />
@@ -1252,7 +1214,7 @@ export function App() {
           />
         </Suspense>
       ) : mode === "plugin" && activePlugin ? (
-        <>{statusMessage && <div className="status-strip">{statusMessage}</div>}</>
+        null
       ) : (
         <>
           {(hasQuery || recentItems.length > 0) && (
@@ -1264,7 +1226,6 @@ export function App() {
               onExecute={executeItem}
             />
           )}
-          {statusMessage && <div className="status-strip">{statusMessage}</div>}
         </>
       )}
       {/* LRU 内嵌插件保活池（最多保留 3 个高频插件实例，切回 0ms 瞬开并保留草稿状态） */}

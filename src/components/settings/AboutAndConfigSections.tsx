@@ -34,7 +34,7 @@ export const ConfigSection: React.FC<ConfigSectionProps> = ({
               <div className="win-pane-header-text">
                 <h2 className="win-pane-title">本地配置</h2>
                 <p className="win-pane-subtitle">
-                  所有设置实时持久化为明文 JSON 文件，便于 Git 版本管理与手动微调
+                  查看或复制本地 JSON 配置文件
                 </p>
               </div>
               <button
@@ -72,7 +72,7 @@ export interface AboutSectionProps {
   dataRoot: string;
   checkingUpdate: boolean;
   updateResult: UpdateCheckResult | null;
-  aboutNotice: string | null;
+  envCopied?: boolean;
   handleOpenDataDir: () => Promise<void>;
   handleOpenExternalUrl: (url: string) => Promise<void>;
   handleCheckUpdate: () => Promise<void>;
@@ -84,7 +84,7 @@ export const AboutSection: React.FC<AboutSectionProps> = ({
   dataRoot,
   checkingUpdate,
   updateResult,
-  aboutNotice,
+  envCopied = false,
   handleOpenDataDir,
   handleOpenExternalUrl,
   handleCheckUpdate,
@@ -112,7 +112,7 @@ export const AboutSection: React.FC<AboutSectionProps> = ({
                     </span>
                   </div>
                   <div className="win-about-tagline">
-                    本地优先、极速唤起的跨平台桌面效率启动器与插件工具箱
+                    本地优先的桌面效率启动器与插件工具箱
                   </div>
                   <div className="win-about-env">
                     <span>
@@ -136,15 +136,15 @@ export const AboutSection: React.FC<AboutSectionProps> = ({
                     size={13}
                     className={checkingUpdate ? "spin-icon" : ""}
                   />
-                  <span>{checkingUpdate ? "检查中..." : "检查更新"}</span>
+                  <span>{checkingUpdate ? "检查中..." : updateResult && !updateResult.hasUpdate ? "已是最新 ✓" : "检查更新"}</span>
                 </button>
                 <button
                   type="button"
                   className="win-btn-secondary"
                   onClick={handleCopyEnvInfo}
                 >
-                  <Copy size={13} />
-                  <span>复制版本信息</span>
+                  {envCopied ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{envCopied ? "已复制" : "复制版本信息"}</span>
                 </button>
               </div>
             </div>
@@ -179,10 +179,6 @@ export const AboutSection: React.FC<AboutSectionProps> = ({
               </div>
             )}
 
-            {aboutNotice && (
-              <div className="win-inline-notice">{aboutNotice}</div>
-            )}
-
             <SettingsCard
               icon={<GitBranch size={16} />}
               title="GitHub 开源仓库"
@@ -206,7 +202,7 @@ export const AboutSection: React.FC<AboutSectionProps> = ({
             <SettingsCard
               icon={<Sparkles size={16} />}
               title="版本发布与更新日志"
-              description="查看历史版本说明、安装包下载与变更记录"
+              description="查看版本日志与安装包下载"
               action={
                 <button
                   type="button"

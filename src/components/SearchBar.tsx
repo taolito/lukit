@@ -132,7 +132,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         kind: "text" as const,
         text: singleLine || "(空白文本)",
         isMono: isCodeLike,
-        tooltip: "点击拆分为普通文本放入搜索框；按 Backspace 或点击右侧 × 整块删除",
+        tooltip: "点击转为文本，Backspace 或 × 删除",
       };
     }
     if (clipboardAttachment.kind === "image") {
@@ -142,7 +142,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         thumbDataUrl: clipboardAttachment.thumbDataUrl,
         text: "图片",
         meta: dim,
-        tooltip: `剪贴板图片（${dim}）；按 Backspace 或点击右侧 × 删除`,
+        tooltip: `图片 (${dim})，Backspace 或 × 删除`,
       };
     }
     const files = clipboardAttachment.files;
@@ -159,7 +159,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       previewDataUrl: clipboardAttachment.previewDataUrl ?? null,
       text: label,
       meta,
-      tooltip: tooltip || "剪贴板文件；按 Backspace 或点击右侧 × 删除",
+      tooltip: tooltip || "文件，Backspace 或 × 删除",
     };
   }, [clipboardAttachment]);
 
@@ -330,8 +330,8 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           dockedPlugin
             ? dockedPlugin.placeholder
             : clipboardAttachment !== null
-            ? "追加关键词筛选插件，或直接回车..."
-            : "搜索应用、插件或命令..."
+            ? "输入关键词筛选，或回车执行"
+            : "搜索应用、插件或命令"
         }
         autoFocus
         spellCheck={false}
@@ -361,7 +361,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           type="button"
           className={`search-menu-trigger ${menuOpen ? "is-open" : ""} ${pinned ? "is-pinned" : ""}`}
           onClick={onToggleMenu}
-          title={pinned ? "已钉在前台 · 更多入口" : "更多入口（钉在前台 / 软件设置 / 插件商店）"}
+          title={pinned ? "已钉在前台 · 更多" : "更多"}
           aria-label="更多入口"
           aria-expanded={menuOpen}
           aria-haspopup="menu"

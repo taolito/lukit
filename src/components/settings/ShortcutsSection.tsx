@@ -20,8 +20,7 @@ export interface ShortcutsSectionProps {
   config: LukitConfig;
   recordingHotkey: boolean;
   setRecordingHotkey: React.Dispatch<React.SetStateAction<boolean>>;
-  hotkeyFeedback: string | null;
-  setHotkeyFeedback: React.Dispatch<React.SetStateAction<string | null>>;
+  hotkeySaved?: boolean;
   installedPlugins: InstalledPluginSummary[];
   recordingPluginTarget: {
     pluginId: string;
@@ -37,8 +36,6 @@ export interface ShortcutsSectionProps {
       label: string;
     } | null>
   >;
-  pluginHotkeyFeedback: string | null;
-  setPluginHotkeyFeedback: React.Dispatch<React.SetStateAction<string | null>>;
   newShortcutPluginId: string;
   setNewShortcutPluginId: React.Dispatch<React.SetStateAction<string>>;
   newShortcutFeature: string;
@@ -62,13 +59,10 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
   config,
   recordingHotkey,
   setRecordingHotkey,
-  hotkeyFeedback,
-  setHotkeyFeedback,
+  hotkeySaved = false,
   installedPlugins,
   recordingPluginTarget,
   setRecordingPluginTarget,
-  pluginHotkeyFeedback,
-  setPluginHotkeyFeedback,
   newShortcutPluginId,
   setNewShortcutPluginId,
   newShortcutFeature,
@@ -90,7 +84,7 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
               <div className="win-pane-header-text">
                 <h2 className="win-pane-title">快捷键</h2>
                 <p className="win-pane-subtitle">
-                  全局唤起热键与纯键盘导航操作，点击唤起键帽可重新录制
+                  设置全局唤起热键与插件快捷键
                 </p>
               </div>
               {config.shortcut !== "Alt+Space" && (
@@ -110,8 +104,8 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
               title="唤起 / 隐藏主搜索框"
               description={
                 recordingHotkey
-                  ? "请按下新的组合键（如 Ctrl+Space），按 Esc 取消"
-                  : hotkeyFeedback || "点击右侧键帽可自定义全局唤起快捷键"
+                  ? "按下新组合键（Esc 取消）"
+                  : "点击右侧键帽自定义全局唤起快捷键"
               }
               action={
                 <button
@@ -119,18 +113,31 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
                   className={`win-kbd-trigger ${recordingHotkey ? "is-recording" : ""}`}
                   onClick={(e) => {
                     e.currentTarget.blur();
-                    setHotkeyFeedback(null);
                     setRecordingHotkey((v) => !v);
                   }}
                 >
                   {recordingHotkey ? (
                     <kbd className="win-kbd is-accent">等待按键...</kbd>
                   ) : (
-                    shortcutKeys.map((k) => (
-                      <kbd key={k} className="win-kbd">
-                        {k}
-                      </kbd>
-                    ))
+                    <>
+                      {shortcutKeys.map((k) => (
+                        <kbd key={k} className="win-kbd">
+                          {k}
+                        </kbd>
+                      ))}
+                      {hotkeySaved && (
+                        <span
+                          style={{
+                            marginLeft: 6,
+                            fontSize: 12,
+                            color: "var(--accent)",
+                            fontWeight: 600,
+                          }}
+                        >
+                          ✓
+                        </span>
+                      )}
+                    </>
                   )}
                 </button>
               }
@@ -145,7 +152,7 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
                       插件快捷键管理（{boundPluginShortcuts.length}）
                     </div>
                     <div className="win-plugin-shortcuts-desc">
-                      集中管理所有插件绑定的全局热键，支持点击键帽重新录制、新增或解绑（窗口打开方式由插件声明决定）
+                      管理插件全局热键，点击键帽可重新录制
                     </div>
                   </div>
                 </div>
@@ -156,7 +163,6 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
                   }
                   onClick={() => {
                     setShowAddPluginShortcut((v) => !v);
-                    setPluginHotkeyFeedback(null);
                   }}
                 >
                   <Plus size={13} />
@@ -166,7 +172,7 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
 
               {boundPluginShortcuts.length === 0 ? (
                 <div className="win-plugin-shortcuts-empty">
-                  暂未绑定任何插件快捷键，点击右上角「新增快捷键」绑定，或在插件设置页中通过 API 绑定
+                  暂无插件快捷键，点击右上角新增。
                 </div>
               ) : (
                 <div className="win-plugin-shortcuts-list">
@@ -242,7 +248,6 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
                                 onClick={() => {
                                   setRecordingHotkey(false);
                                   setConfirmUnbindTargetKey(null);
-                                  setPluginHotkeyFeedback(null);
                                   setRecordingPluginTarget((prev) =>
                                     prev &&
                                     prev.pluginId === item.pluginId &&
@@ -275,7 +280,6 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
                                 onClick={() => {
                                   setRecordingPluginTarget(null);
                                   setRecordingHotkey(false);
-                                  setPluginHotkeyFeedback(null);
                                   setConfirmUnbindTargetKey(item.targetKey);
                                 }}
                               >
@@ -367,7 +371,6 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
                               ? `${selectedAddPlugin.name} · ${activePage.title}`
                               : `${selectedAddPlugin.name}（${activePage.kind === "window" ? "独立窗口" : "主界面"}）`;
                           setRecordingHotkey(false);
-                          setPluginHotkeyFeedback("请按下要绑定的组合键（按 Esc 取消）");
                           setRecordingPluginTarget({
                             pluginId: selectedAddPlugin.id,
                             featureCode: activePage.id,
@@ -386,9 +389,6 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
                 })()
               )}
 
-              {pluginHotkeyFeedback && (
-                <div className="win-inline-notice">{pluginHotkeyFeedback}</div>
-              )}
             </div>
 
             <SettingsCard

@@ -881,6 +881,7 @@ impl SearchEngine {
             }
 
             // 4. 中文拼音首字母与全拼（如 wx / weixin -> 微信）
+            // 输入长度 >= 3 时仅做精确/前缀/连续子串匹配，避免长标题全拼产生跨词离散字母误命中（如 json 误命中“高级安全 Windows Defender 防火墙”）
             if opts.pinyin {
                 if !idx.title_meta.initials.is_empty() {
                     if idx.title_meta.initials == q_lower {
@@ -889,17 +890,19 @@ impl SearchEngine {
                         consider(&mut best_tier, &mut best_score, &mut best_indices, 4, 180, None);
                     } else if idx.title_meta.initials.contains(&q_lower) {
                         consider(&mut best_tier, &mut best_score, &mut best_indices, 3, 130, None);
-                    } else if let Some(s) =
-                        Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.initials)
-                    {
-                        consider(
-                            &mut best_tier,
-                            &mut best_score,
-                            &mut best_indices,
-                            2,
-                            (s as f32 * 0.88) as u32,
-                            None,
-                        );
+                    } else if q_chars <= 2 {
+                        if let Some(s) =
+                            Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.initials)
+                        {
+                            consider(
+                                &mut best_tier,
+                                &mut best_score,
+                                &mut best_indices,
+                                2,
+                                (s as f32 * 0.88) as u32,
+                                None,
+                            );
+                        }
                     }
                 }
 
@@ -910,17 +913,22 @@ impl SearchEngine {
                         consider(&mut best_tier, &mut best_score, &mut best_indices, 4, 165, None);
                     } else if idx.title_meta.full_pinyin.contains(&q_lower) {
                         consider(&mut best_tier, &mut best_score, &mut best_indices, 3, 120, None);
-                    } else if let Some(s) =
-                        Self::score_field(matcher, utf32_buf, &pattern, &idx.title_meta.full_pinyin)
-                    {
-                        consider(
-                            &mut best_tier,
-                            &mut best_score,
-                            &mut best_indices,
-                            2,
-                            (s as f32 * 0.82) as u32,
-                            None,
-                        );
+                    } else if q_chars <= 2 {
+                        if let Some(s) = Self::score_field(
+                            matcher,
+                            utf32_buf,
+                            &pattern,
+                            &idx.title_meta.full_pinyin,
+                        ) {
+                            consider(
+                                &mut best_tier,
+                                &mut best_score,
+                                &mut best_indices,
+                                2,
+                                (s as f32 * 0.82) as u32,
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -1025,7 +1033,7 @@ impl SearchEngine {
             }
         }
 
-        // 排序规则：正则精确命中 > 普通命中（非 over 兜底）> 插件优先/本地应用优先 > 匹配质量分层 (tier) > 综合分（含对数阻尼常用度）> 标题更短者优先
+        // 排序规则：正则精确命中 > 普通命中（非 over 兜底）> 插件优先（剪贴板附件场景）> 匹配质量分层 (tier) > 本地应用优先（同档内优先）> 综合分（含对数阻尼常用度）> 标题更短者优先
         ranked.sort_by(|a, b| {
             b.res
                 .matched_by_regex
@@ -1036,7 +1044,13 @@ impl SearchEngine {
                         let a_plugin = a.res.item.category == ItemCategory::Plugin;
                         let b_plugin = b.res.item.category == ItemCategory::Plugin;
                         b_plugin.cmp(&a_plugin)
-                    } else if opts.apps_first {
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| b.tier.cmp(&a.tier))
+                .then_with(|| {
+                    if !opts.plugins_first && opts.apps_first {
                         let a_app = a.res.item.category == ItemCategory::App;
                         let b_app = b.res.item.category == ItemCategory::App;
                         b_app.cmp(&a_app)
@@ -1044,7 +1058,6 @@ impl SearchEngine {
                         std::cmp::Ordering::Equal
                     }
                 })
-                .then_with(|| b.tier.cmp(&a.tier))
                 .then_with(|| b.res.score.cmp(&a.res.score))
                 .then_with(|| a.res.item.title.chars().count().cmp(&b.res.item.title.chars().count()))
                 .then_with(|| a.res.item.title.cmp(&b.res.item.title))

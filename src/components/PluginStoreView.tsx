@@ -68,13 +68,20 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [uninstallingId, setUninstallingId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [settingsSaved, setSettingsSaved] = useState(false);
+  const [shortcutSavedPageId, setShortcutSavedPageId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 3500);
+    if (!settingsSaved) return;
+    const timer = window.setTimeout(() => setSettingsSaved(false), 2000);
     return () => window.clearTimeout(timer);
-  }, [notice]);
+  }, [settingsSaved]);
+
+  useEffect(() => {
+    if (!shortcutSavedPageId) return;
+    const timer = window.setTimeout(() => setShortcutSavedPageId(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [shortcutSavedPageId]);
   const [pluginSettings, setPluginSettings] =
     useState<PluginSettingsPayload | null>(null);
   const [settingsDraft, setSettingsDraft] = useState<Record<string, unknown>>(
@@ -99,7 +106,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       setInstalled(instList);
       setCatalog(cat);
     } catch (err) {
-      setNotice(`加载插件商店失败：${String(err)}`);
     } finally {
       setLoading(false);
     }
@@ -145,10 +151,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           setInstalled(instList);
           const items = event.payload ?? [];
           if (items.length > 0) {
-            const summary = items
-              .map((u) => `${u.name} (v${u.fromVersion} → v${u.toVersion})`)
-              .join("、");
-            setNotice(`已自动更新插件：${summary}`);
           }
         } catch {
           // 静默忽略后台刷新失败
@@ -584,9 +586,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       );
       setPluginSettings(updated);
       setSettingsDraft(updated.values || {});
-      setNotice(`已保存「${selectedPlugin.name}」的插件配置`);
+      setSettingsSaved(true);
     } catch (err) {
-      setNotice(`保存插件配置失败：${String(err)}`);
     } finally {
       setSavingSettings(false);
     }
@@ -596,7 +597,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const handleBindPluginShortcut = useCallback(
     async (
       pluginId: string,
-      displayLabel: string,
+      _displayLabel: string,
       hotkey: string | null,
       featureCode?: string | null,
       openMode?: "main" | "window" | null
@@ -617,17 +618,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           "list_installed_plugins"
         );
         setInstalled(refreshed);
-        const baseKey = cleanFeature
-          ? `${pluginId}:${cleanFeature}`
-          : pluginId;
-        const storageKey = cleanMode ? `${baseKey}@${cleanMode}` : baseKey;
-        setNotice(
-          hotkey
-            ? `已为「${displayLabel}」绑定全局快捷键 ${updatedCfg.pluginShortcuts?.[storageKey] || hotkey}`
-            : `已清除「${displayLabel}」的全局快捷键`
-        );
+        setShortcutSavedPageId(cleanFeature || "main");
       } catch (err) {
-        setNotice(`设置插件快捷键失败：${String(err)}`);
       } finally {
         setSavingShortcut(false);
         setRecordingShortcutTarget(null);
@@ -679,13 +671,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   ) => {
     e?.stopPropagation();
     if (!plugin.remoteEntry || installingIds[plugin.id]) return;
-    const isUpdate = plugin.installed && plugin.hasUpdate;
     setInstallingIds((prev) => ({ ...prev, [plugin.id]: true }));
-    setNotice(
-      isUpdate
-        ? `正在下载并更新 ${plugin.name} 至 v${plugin.remoteEntry.version}...`
-        : `正在下载并校验 ${plugin.name} 的 SHA-256...`
-    );
     try {
       await invoke<InstalledPluginSummary>("install_store_plugin", {
         plugin: {
@@ -712,14 +698,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           homepage: plugin.remoteEntry.homepage ?? null,
         },
       });
-      setNotice(
-        isUpdate
-          ? `已更新 ${plugin.name} 至 v${plugin.remoteEntry.version}`
-          : `已通过 SHA-256 校验并安装 ${plugin.name}`
-      );
       await loadAll();
     } catch (err) {
-      setNotice(`${isUpdate ? "更新" : "安装"}失败：${String(err)}`);
     } finally {
       setInstallingIds((prev) => {
         if (!prev[plugin.id]) return prev;
@@ -766,13 +746,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       setSelectedPluginId(res.plugin.id);
       setConfirmUninstallId(null);
       setConfirmDisableId(null);
-      setNotice(
-        res.upgraded
-          ? `已覆盖升级本地插件「${res.plugin.name}」v${res.plugin.version}（已保留本地数据）`
-          : `已导入并启用本地插件「${res.plugin.name}」v${res.plugin.version}`
-      );
     } catch (err) {
-      setNotice(`导入本地插件包失败：${String(err)}`);
     } finally {
       setImportingLocal(false);
     }
@@ -790,9 +764,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       );
       setInstalled(updated);
       setConfirmDisableId(null);
-      setNotice(nextEnabled ? `已启用 ${plugin.name}` : `已禁用 ${plugin.name}`);
     } catch (err) {
-      setNotice(`切换状态失败：${String(err)}`);
     } finally {
       setTogglingId(null);
     }
@@ -808,13 +780,11 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       );
       setInstalled(updated);
       setConfirmUninstallId(null);
-      setNotice(`已卸载 ${plugin.name}`);
       if (activeNav === "installed") {
         setSelectedPluginId(null);
       }
       await loadAll();
     } catch (err) {
-      setNotice(`卸载失败：${String(err)}`);
     } finally {
       setUninstallingId(null);
     }
@@ -872,7 +842,6 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
 
       {/* 右侧主内容区 */}
       <section className="store-main">
-        {notice && <div className="store-notice">{notice}</div>}
 
         {/* 1. 插件详情页 */}
         {selectedPlugin ? (
@@ -894,6 +863,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             settingsDraft={settingsDraft}
             setSettingsDraft={setSettingsDraft}
             savingSettings={savingSettings}
+            settingsSaved={settingsSaved}
+            shortcutSavedPageId={shortcutSavedPageId}
             recordingShortcutTarget={recordingShortcutTarget}
             setRecordingShortcutTarget={setRecordingShortcutTarget}
             savingShortcut={savingShortcut}
