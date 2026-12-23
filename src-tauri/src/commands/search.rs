@@ -427,6 +427,22 @@ pub async fn plugin_invoke(
 }
 
 #[tauri::command]
+pub fn set_main_window_pinned(app: AppHandle, pinned: bool) -> bool {
+    crate::window::set_main_window_pinned(pinned);
+    if pinned {
+        if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
+            let _ = main_win.set_always_on_top(true);
+        }
+    }
+    crate::window::is_main_window_pinned()
+}
+
+#[tauri::command]
+pub fn get_main_window_pinned() -> bool {
+    crate::window::is_main_window_pinned()
+}
+
+#[tauri::command]
 pub fn unpin_main_window() -> bool {
     crate::window::take_main_window_pinned()
 }
@@ -434,7 +450,10 @@ pub fn unpin_main_window() -> bool {
 #[tauri::command]
 pub fn hide_window(app: AppHandle, from_blur: Option<bool>) -> LukitResult<()> {
     if from_blur.unwrap_or(false) {
-        if window::is_main_window_pinned() || window::is_within_show_grace_period() {
+        if window::is_main_window_pinned()
+            || window::is_modal_dialog_active()
+            || window::is_within_show_grace_period()
+        {
             return Ok(());
         }
         if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {

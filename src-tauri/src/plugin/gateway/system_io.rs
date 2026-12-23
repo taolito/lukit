@@ -535,12 +535,14 @@ pub(crate) fn pick_open_file(title: Option<&str>, filters: &[FileDialogFilter]) 
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
+    let _modal_guard = crate::window::enter_modal_dialog();
     let mut buffer = vec![0u16; 32768];
     let filter_w = build_win_filter(filters);
     let title_w = title.map(to_wide_null);
 
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = crate::window::active_dialog_owner_hwnd();
     ofn.lpstrFilter = filter_w.as_ptr();
     ofn.lpstrFile = buffer.as_mut_ptr();
     ofn.nMaxFile = buffer.len() as u32;
@@ -570,6 +572,7 @@ pub(super) fn pick_save_file(
         GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
+    let _modal_guard = crate::window::enter_modal_dialog();
     let mut buffer = vec![0u16; 32768];
     if let Some(name) = default_name {
         let name_w = to_wide_null(name);
@@ -585,6 +588,7 @@ pub(super) fn pick_save_file(
 
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = crate::window::active_dialog_owner_hwnd();
     ofn.lpstrFilter = filter_w.as_ptr();
     ofn.lpstrFile = buffer.as_mut_ptr();
     ofn.nMaxFile = buffer.len() as u32;
@@ -607,6 +611,7 @@ pub(super) fn pick_save_file(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn pick_open_file(title: Option<&str>, _filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
+    let _modal_guard = crate::window::enter_modal_dialog();
     let prompt = title.unwrap_or("选择文件").replace('"', "\\\"");
     let script = format!(r#"POSIX path of (choose file with prompt "{prompt}")"#);
     let out = Command::new("osascript").args(["-e", &script]).output()?;
@@ -623,6 +628,7 @@ pub(super) fn pick_save_file(
     default_name: Option<&str>,
     _filters: &[FileDialogFilter],
 ) -> LukitResult<Option<PathBuf>> {
+    let _modal_guard = crate::window::enter_modal_dialog();
     let prompt = title.unwrap_or("保存文件").replace('"', "\\\"");
     let def = default_name.unwrap_or("output").replace('"', "\\\"");
     let script = format!(
@@ -638,6 +644,7 @@ pub(super) fn pick_save_file(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn pick_open_file(title: Option<&str>, filters: &[FileDialogFilter]) -> LukitResult<Option<PathBuf>> {
+    let _modal_guard = crate::window::enter_modal_dialog();
     let mut cmd = Command::new("zenity");
     cmd.arg("--file-selection");
     if let Some(t) = title {
@@ -668,6 +675,7 @@ pub(super) fn pick_save_file(
     default_name: Option<&str>,
     filters: &[FileDialogFilter],
 ) -> LukitResult<Option<PathBuf>> {
+    let _modal_guard = crate::window::enter_modal_dialog();
     let mut cmd = Command::new("zenity");
     cmd.args(["--file-selection", "--save", "--confirm-overwrite"]);
     if let Some(t) = title {
@@ -706,4 +714,3 @@ pub(super) fn dir_total_bytes(dir: &Path) -> usize {
         .map(|m| m.len() as usize)
         .sum()
 }
-
