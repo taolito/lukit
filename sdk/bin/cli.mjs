@@ -306,10 +306,11 @@ function buildManifest(cfg) {
     icon: "icon.svg",
     entry: "index.html",
     settingsEntry: "settings.html",
+    placeholder: `输入内容给 ${cfg.name}`,
+    seedInputFromAttachment: "none",
     permissions: [
       "clipboard.read",
       "clipboard.write",
-      "ui.notify",
       "theme.get",
       "fs.read",
       "fs.write",
@@ -602,24 +603,35 @@ function buildSettingsHtml(cfg, useBrowserSdk) {
       <label for="greeting">欢迎语</label>
       <input id="greeting" type="text" placeholder="你好，Lukit！" />
       <button id="saveBtn" type="button">保存设置</button>
+      <p id="status" class="desc" style="margin-top: 10px;"></p>
     </div>
     ${sdkScript}
     <script>
       window.addEventListener("DOMContentLoaded", async () => {
         if (!window.LukitSDK) return;
         const lukit = window.LukitSDK.createClient();
+        lukit.onEnter((ev) => {
+          document.documentElement.dataset.theme = ev.theme.resolvedTheme;
+        });
         lukit.onThemeChange((t) => {
           document.documentElement.dataset.theme = t.resolvedTheme;
         });
         const input = document.getElementById("greeting");
         const saveBtn = document.getElementById("saveBtn");
+        const statusEl = document.getElementById("status");
         try {
-          const { value } = await lukit.storage.get("greeting");
-          if (typeof value === "string") input.value = value;
+          const data = await lukit.fs.read();
+          if (data && typeof data.greeting === "string") input.value = data.greeting;
         } catch {}
         saveBtn.addEventListener("click", async () => {
-          await lukit.storage.set("greeting", input.value.trim() || "你好，Lukit！");
-          await lukit.ui.notify("设置已保存");
+          try {
+            const next = input.value.trim() || "你好，Lukit！";
+            const prev = await lukit.fs.read().catch(() => ({}));
+            await lukit.fs.write({ ...(prev || {}), greeting: next });
+            statusEl.textContent = "设置已保存";
+          } catch (err) {
+            statusEl.textContent = "保存失败：" + String(err);
+          }
         });
       });
     </script>
@@ -753,11 +765,18 @@ const outputEl = document.getElementById("output");
 const readClipBtn = document.getElementById("readClipBtn");
 const notifyBtn = document.getElementById("notifyBtn");
 
+lukit.onEnter((ev) => {
+  document.documentElement.dataset.theme = ev.theme.resolvedTheme;
+  if (ev.input.value) {
+    queryEl.textContent = ev.input.value;
+  }
+});
+
 lukit.onThemeChange((theme) => {
   document.documentElement.dataset.theme = theme.resolvedTheme;
 });
 
-lukit.onInput((value) => {
+lukit.onInput((value, _meta) => {
   queryEl.textContent = value || "（等待输入...）";
 });
 
@@ -772,11 +791,11 @@ readClipBtn.addEventListener("click", async () => {
 
 notifyBtn.addEventListener("click", async () => {
   try {
-    const { value } = await lukit.storage.get("greeting");
-    const msg = typeof value === "string" && value ? value : "你好，Lukit！";
-    await lukit.ui.notify(msg);
+    const data = await lukit.fs.read();
+    const msg = data && typeof data.greeting === "string" && data.greeting ? data.greeting : "你好，Lukit！";
+    outputEl.textContent = \`问候语：\${msg}\`;
   } catch (err) {
-    outputEl.textContent = \`通知失败：\${String(err)}\`;
+    outputEl.textContent = \`读取设置失败：\${String(err)}\`;
   }
 });
 `;
@@ -899,11 +918,18 @@ root.innerHTML = \`
 const queryEl = document.getElementById("queryValue")!;
 const outputEl = document.getElementById("output")!;
 
+lukit.onEnter((ev) => {
+  document.documentElement.dataset.theme = ev.theme.resolvedTheme;
+  if (ev.input.value) {
+    queryEl.textContent = ev.input.value;
+  }
+});
+
 lukit.onThemeChange((theme) => {
   document.documentElement.dataset.theme = theme.resolvedTheme;
 });
 
-lukit.onInput((value) => {
+lukit.onInput((value, _meta) => {
   queryEl.textContent = value || "（等待输入...）";
 });
 
@@ -917,8 +943,13 @@ document.getElementById("readClipBtn")!.addEventListener("click", async () => {
 });
 
 document.getElementById("notifyBtn")!.addEventListener("click", async () => {
-  const { value } = await lukit.storage.get<string>("greeting");
-  await lukit.ui.notify(value || "你好，Lukit！");
+  try {
+    const data = await lukit.fs.read();
+    const msg = typeof data?.greeting === "string" && data.greeting ? data.greeting : "你好，Lukit！";
+    outputEl.textContent = \`问候语：\${msg}\`;
+  } catch (err) {
+    outputEl.textContent = \`读取设置失败：\${String(err)}\`;
+  }
 });
 `;
 
@@ -1105,13 +1136,18 @@ export const App: React.FC = () => {
   const [output, setOutput] = useState("点击上方按钮体验 @taolito/lukit-plugin-sdk 宿主能力。");
 
   useEffect(() => {
+    const offEnter = lukit.onEnter((ev) => {
+      document.documentElement.dataset.theme = ev.theme.resolvedTheme;
+      setQuery(ev.input.value);
+    });
     const offTheme = lukit.onThemeChange((theme) => {
       document.documentElement.dataset.theme = theme.resolvedTheme;
     });
-    const offInput = lukit.onInput((value) => {
+    const offInput = lukit.onInput((value, _meta) => {
       setQuery(value);
     });
     return () => {
+      offEnter();
       offTheme();
       offInput();
       lukit.dispose();
@@ -1129,10 +1165,11 @@ export const App: React.FC = () => {
 
   const handleNotify = async () => {
     try {
-      const { value } = await lukit.storage.get<string>("greeting");
-      await lukit.ui.notify(value || "你好，Lukit！");
+      const data = await lukit.fs.read();
+      const msg = typeof data?.greeting === "string" && data.greeting ? data.greeting : "你好，Lukit！";
+      setOutput(\`问候语：\${msg}\`);
     } catch (err) {
-      setOutput(\`通知失败：\${String(err)}\`);
+      setOutput(\`读取设置失败：\${String(err)}\`);
     }
   };
 
@@ -1142,7 +1179,7 @@ export const App: React.FC = () => {
         <img src="./icon.svg" alt="${cfg.name}" className="logo" />
         <div>
           <h1>${cfg.name}</h1>
-          <p className="subtitle">${cfg.desc}</p>
+          <p class="subtitle">${cfg.desc}</p>
         </div>
       </header>
       <section className="panel">
