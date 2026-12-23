@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { KeyRound, ShieldCheck, X } from "lucide-react";
@@ -10,11 +10,55 @@ export interface HostInputControlOptions {
   silent?: boolean;
 }
 
+export type HostForwardKey =
+  | "ArrowUp"
+  | "ArrowDown"
+  | "Tab"
+  | "PageUp"
+  | "PageDown";
+
+export const ALLOWED_HOST_FORWARD_KEYS: readonly HostForwardKey[] = [
+  "ArrowUp",
+  "ArrowDown",
+  "Tab",
+  "PageUp",
+  "PageDown",
+] as const;
+
+export interface HostInputModifiers {
+  ctrl: boolean;
+  meta: boolean;
+  shift: boolean;
+  alt: boolean;
+}
+
+export interface HostInputSubmitPayload {
+  value: string;
+  modifiers: HostInputModifiers;
+  seq: number;
+  flushInput?: boolean;
+}
+
+export interface HostInputKeyDownPayload {
+  key: HostForwardKey;
+  code: string;
+  value: string;
+  modifiers: HostInputModifiers;
+  repeat: boolean;
+}
+
+export interface PluginHostViewHandle {
+  dispatchInputSubmit: (payload: HostInputSubmitPayload) => void;
+  dispatchInputKeyDown: (payload: HostInputKeyDownPayload) => void;
+}
+
 export interface HostInputConfigPatch {
   /** 宿主推送输入前的防抖时长（毫秒，0 表示实时无防抖，null 恢复默认） */
   debounceMs?: number | null;
   /** 是否在输入法拼音组合过程中提前推送中间态（null 恢复默认 false） */
   emitDuringComposition?: boolean | null;
+  /** 额外向插件转发的顶部搜索框按键白名单（null 恢复默认 []） */
+  forwardKeys?: HostForwardKey[] | null;
 }
 
 interface PluginHostViewProps {
@@ -73,6 +117,7 @@ interface PluginInputControlMessage {
   silent?: boolean;
   debounceMs?: unknown;
   emitDuringComposition?: unknown;
+  forwardKeys?: unknown;
 }
 
 interface PluginResizeMessage {
@@ -96,22 +141,28 @@ interface PendingSecretPrompt {
   placeholder: string;
 }
 
-export const PluginHostView: React.FC<PluginHostViewProps> = ({
-  session,
-  pluginInput,
-  resolvedTheme,
-  material,
-  active = true,
-  mainWindowVisible = true,
-  onBack,
-  onNotify,
-  onSetInput,
-  onFocusInput,
-  onBlurInput,
-  onSetInputPlaceholder,
-  onConfigureInput,
-  onResizeHeight,
-}) => {
+export const PluginHostView = forwardRef<
+  PluginHostViewHandle,
+  PluginHostViewProps
+>(function PluginHostView(
+  {
+    session,
+    pluginInput,
+    resolvedTheme,
+    material,
+    active = true,
+    mainWindowVisible = true,
+    onBack,
+    onNotify,
+    onSetInput,
+    onFocusInput,
+    onBlurInput,
+    onSetInputPlaceholder,
+    onConfigureInput,
+    onResizeHeight,
+  },
+  ref
+) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const loadedRef = useRef(false);
   const sessionRef = useRef(session);
@@ -177,6 +228,51 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
   const postToSandbox = (payload: unknown) => {
     iframeRef.current?.contentWindow?.postMessage(payload, "*");
   };
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      dispatchInputSubmit: ({ value, modifiers, seq, flushInput }) => {
+        if (!loadedRef.current || !activeRef.current) return;
+        const cur = sessionRef.current;
+        if (flushInput) {
+          suppressedInputEchoRef.current = value;
+          postToSandbox({
+            type: "lukit:input",
+            value,
+            featureCode: cur.featureCode,
+            pluginId: cur.pluginId,
+          });
+        }
+        postToSandbox({
+          type: "lukit:input-submit",
+          value,
+          text: value,
+          seq,
+          modifiers,
+          featureCode: cur.featureCode,
+          pluginId: cur.pluginId,
+          timestamp: Date.now(),
+        });
+      },
+      dispatchInputKeyDown: ({ key, code, value, modifiers, repeat }) => {
+        if (!loadedRef.current || !activeRef.current) return;
+        const cur = sessionRef.current;
+        postToSandbox({
+          type: "lukit:input-keydown",
+          key,
+          code,
+          value,
+          modifiers,
+          repeat,
+          featureCode: cur.featureCode,
+          pluginId: cur.pluginId,
+          timestamp: Date.now(),
+        });
+      },
+    }),
+    []
+  );
 
   const handleCancelSecret = () => {
     if (!secretPrompt) return;
@@ -312,9 +408,26 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
           } else if (typeof data.emitDuringComposition === "boolean") {
             patch.emitDuringComposition = data.emitDuringComposition;
           }
+          if (data.forwardKeys === null) {
+            patch.forwardKeys = null;
+          } else if (Array.isArray(data.forwardKeys)) {
+            const allowed = new Set<string>(ALLOWED_HOST_FORWARD_KEYS);
+            const deduped: HostForwardKey[] = [];
+            for (const item of data.forwardKeys) {
+              if (
+                typeof item === "string" &&
+                allowed.has(item) &&
+                !deduped.includes(item as HostForwardKey)
+              ) {
+                deduped.push(item as HostForwardKey);
+              }
+            }
+            patch.forwardKeys = deduped;
+          }
           if (
             patch.debounceMs !== undefined ||
-            patch.emitDuringComposition !== undefined
+            patch.emitDuringComposition !== undefined ||
+            patch.forwardKeys !== undefined
           ) {
             onConfigureInput?.(patch);
           }
@@ -699,4 +812,4 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
       />
     </div>
   );
-};
+});

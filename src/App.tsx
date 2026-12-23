@@ -14,8 +14,10 @@ import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
 import { CompactTileGrid, seedIconCache, trimIconCache } from "./components/CompactTileGrid";
 import {
   PluginHostView,
+  type HostForwardKey,
   type HostInputConfigPatch,
   type HostInputControlOptions,
+  type PluginHostViewHandle,
 } from "./components/PluginHostView";
 
 const SettingsView = lazy(() =>
@@ -54,12 +56,22 @@ const MAX_VISIBLE_ROWS = 3;
 interface PluginInputConfig {
   debounceMs: number;
   emitDuringComposition: boolean;
+  forwardKeys: HostForwardKey[];
 }
 
 const DEFAULT_PLUGIN_INPUT_CONFIG: PluginInputConfig = {
   debounceMs: DEFAULT_PLUGIN_INPUT_DEBOUNCE_MS,
   emitDuringComposition: false,
+  forwardKeys: [],
 };
+
+function sameForwardKeys(a: readonly HostForwardKey[], b: readonly HostForwardKey[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 function getPluginSessionKey(session: PluginSession | null): string | null {
   return session ? `${session.pluginId}::${session.entryUrl}` : null;
@@ -191,6 +203,8 @@ export function App() {
   const pluginHeightsRef = useRef(pluginHeights);
   const pluginInputConfigsRef = useRef(pluginInputConfigs);
   const searchSeqRef = useRef<number>(0);
+  const pluginSubmitSeqRef = useRef<number>(0);
+  const pluginHostHandlesRef = useRef<Map<string, PluginHostViewHandle>>(new Map());
 
   queryRef.current = query;
   pluginInputRef.current = pluginInput;
@@ -1018,12 +1032,6 @@ export function App() {
         return;
       }
 
-      if (mode === "plugin" && e.key === "Enter" && pluginInputTimerRef.current !== null) {
-        clearPluginInputTimer();
-        setCommittedPluginInput(pluginInputRef.current);
-        return;
-      }
-
       if (mode !== "search" || displayedItems.length === 0) return;
 
       if (e.key === "ArrowRight") {
@@ -1065,6 +1073,60 @@ export function App() {
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
   }, [mode, menuOpen, displayedItems, selectedIndex, query, clipboardAttachment, executeItem, exitPluginMode, clearPluginInputTimer]);
 
+  const handleSearchInputKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (modeRef.current !== "plugin" || !activePluginRef.current) return;
+      if (document.body.dataset.recordingHotkey === "true") return;
+      if (menuOpen) return;
+      if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
+        return;
+      }
+
+      const activeKey = getPluginSessionKey(activePluginRef.current);
+      if (!activeKey) return;
+      const hostHandle = pluginHostHandlesRef.current.get(activeKey);
+      const modifiers = {
+        ctrl: e.ctrlKey,
+        meta: e.metaKey,
+        shift: e.shiftKey,
+        alt: e.altKey,
+      };
+
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (e.repeat) return;
+        const currentVal = pluginInputRef.current;
+        const hadPendingDebounce = pluginInputTimerRef.current !== null;
+        if (hadPendingDebounce) {
+          clearPluginInputTimer();
+          setCommittedPluginInput(currentVal);
+        }
+        const seq = ++pluginSubmitSeqRef.current;
+        hostHandle?.dispatchInputSubmit({
+          value: currentVal,
+          modifiers,
+          seq,
+          flushInput: hadPendingDebounce,
+        });
+        return;
+      }
+
+      const cfg =
+        pluginInputConfigsRef.current[activeKey] ?? DEFAULT_PLUGIN_INPUT_CONFIG;
+      if (cfg.forwardKeys.includes(e.key as HostForwardKey)) {
+        e.preventDefault();
+        hostHandle?.dispatchInputKeyDown({
+          key: e.key as HostForwardKey,
+          code: e.code,
+          value: pluginInputRef.current,
+          modifiers,
+          repeat: e.repeat,
+        });
+      }
+    },
+    [menuOpen, clearPluginInputTimer]
+  );
+
   const isSoloBar =
     isGlobalSearch && !hasQuery && recentItems.length === 0;
 
@@ -1082,6 +1144,7 @@ export function App() {
         menuOpen={menuOpen}
         pinned={mainPinned}
         inputRef={inputRef}
+        onInputKeyDown={handleSearchInputKeyDown}
         onChange={(val) => {
           if (isGlobalSearch) {
             setQuery(val);
@@ -1246,6 +1309,13 @@ export function App() {
             }}
           >
             <PluginHostView
+              ref={(handle) => {
+                if (handle) {
+                  pluginHostHandlesRef.current.set(sessionKey, handle);
+                } else {
+                  pluginHostHandlesRef.current.delete(sessionKey);
+                }
+              }}
               session={session}
               pluginInput={isCurrent ? committedPluginInput : ""}
               resolvedTheme={resolvedTheme}
@@ -1284,10 +1354,17 @@ export function App() {
                         : patch.emitDuringComposition === null
                         ? false
                         : patch.emitDuringComposition,
+                    forwardKeys:
+                      patch.forwardKeys === undefined
+                        ? cur.forwardKeys
+                        : patch.forwardKeys === null
+                        ? []
+                        : patch.forwardKeys,
                   };
                   if (
                     cur.debounceMs === nextCfg.debounceMs &&
                     cur.emitDuringComposition === nextCfg.emitDuringComposition &&
+                    sameForwardKeys(cur.forwardKeys, nextCfg.forwardKeys) &&
                     prev[sessionKey]
                   ) {
                     return prev;

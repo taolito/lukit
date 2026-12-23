@@ -20,6 +20,8 @@
     let seq = 1;
     const pending = new Map();
     const inputListeners = new Set();
+    const inputSubmitListeners = new Set();
+    const inputKeyDownListeners = new Set();
     const themeListeners = new Set();
     const routeListeners = new Set();
 
@@ -43,6 +45,66 @@
       if (msg.type === "lukit:input" && typeof msg.value === "string") {
         inputListeners.forEach(function (fn) {
           fn(msg.value);
+        });
+        return;
+      }
+
+      if (msg.type === "lukit:input-submit") {
+        var submitVal =
+          typeof msg.value === "string"
+            ? msg.value
+            : typeof msg.text === "string"
+            ? msg.text
+            : "";
+        var rawSubmitMods =
+          msg.modifiers && typeof msg.modifiers === "object"
+            ? msg.modifiers
+            : {};
+        var submitEvent = {
+          value: submitVal,
+          seq: typeof msg.seq === "number" ? msg.seq : 0,
+          modifiers: {
+            ctrl: Boolean(rawSubmitMods.ctrl),
+            meta: Boolean(rawSubmitMods.meta),
+            shift: Boolean(rawSubmitMods.shift),
+            alt: Boolean(rawSubmitMods.alt),
+          },
+          featureCode:
+            typeof msg.featureCode === "string" ? msg.featureCode : null,
+          pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+          timestamp:
+            typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
+        };
+        inputSubmitListeners.forEach(function (fn) {
+          fn(submitEvent);
+        });
+        return;
+      }
+
+      if (msg.type === "lukit:input-keydown" && typeof msg.key === "string") {
+        var rawKeyMods =
+          msg.modifiers && typeof msg.modifiers === "object"
+            ? msg.modifiers
+            : {};
+        var keyEvent = {
+          key: msg.key,
+          code: typeof msg.code === "string" ? msg.code : "",
+          value: typeof msg.value === "string" ? msg.value : "",
+          modifiers: {
+            ctrl: Boolean(rawKeyMods.ctrl),
+            meta: Boolean(rawKeyMods.meta),
+            shift: Boolean(rawKeyMods.shift),
+            alt: Boolean(rawKeyMods.alt),
+          },
+          repeat: Boolean(msg.repeat),
+          featureCode:
+            typeof msg.featureCode === "string" ? msg.featureCode : null,
+          pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+          timestamp:
+            typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
+        };
+        inputKeyDownListeners.forEach(function (fn) {
+          fn(keyEvent);
         });
         return;
       }
@@ -257,12 +319,27 @@
           if (opts.emitDuringComposition !== undefined) {
             payload.emitDuringComposition = opts.emitDuringComposition;
           }
+          if (opts.forwardKeys !== undefined) {
+            payload.forwardKeys = opts.forwardKeys;
+          }
           globalScope.parent.postMessage(payload, "*");
         },
         onChange: function (fn) {
           inputListeners.add(fn);
           return function () {
             inputListeners.delete(fn);
+          };
+        },
+        onSubmit: function (fn) {
+          inputSubmitListeners.add(fn);
+          return function () {
+            inputSubmitListeners.delete(fn);
+          };
+        },
+        onKeyDown: function (fn) {
+          inputKeyDownListeners.add(fn);
+          return function () {
+            inputKeyDownListeners.delete(fn);
           };
         },
       },
@@ -279,6 +356,8 @@
         });
         pending.clear();
         inputListeners.clear();
+        inputSubmitListeners.clear();
+        inputKeyDownListeners.clear();
         themeListeners.clear();
         routeListeners.clear();
       },
