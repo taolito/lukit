@@ -374,20 +374,6 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           <div className="win11-flyout-menu" role="menu">
             <button
               type="button"
-              role="menuitemcheckbox"
-              aria-checked={pinned}
-              className={`flyout-menu-item ${pinned ? "is-active" : ""}`}
-              onClick={() => {
-                onCloseMenu();
-                onTogglePin?.();
-              }}
-            >
-              {pinned ? <PinOff size={16} /> : <Pin size={16} />}
-              <span>{pinned ? "取消钉住" : "钉在前台"}</span>
-            </button>
-            <div className="flyout-menu-divider" role="separator" />
-            <button
-              type="button"
               role="menuitem"
               className="flyout-menu-item"
               onClick={() => {
@@ -409,6 +395,20 @@ export const SearchBar: React.FC<SearchBarProps> = ({
             >
               <FluentIcon kind="store" size={18} />
               <span>插件商店</span>
+            </button>
+            <div className="flyout-menu-divider" role="separator" />
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={pinned}
+              className={`flyout-menu-item ${pinned ? "is-active" : ""}`}
+              onClick={() => {
+                onCloseMenu();
+                onTogglePin?.();
+              }}
+            >
+              {pinned ? <PinOff size={16} /> : <Pin size={16} />}
+              <span>{pinned ? "取消钉住" : "钉在前台"}</span>
             </button>
           </div>
         )}
