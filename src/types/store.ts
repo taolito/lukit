@@ -38,6 +38,7 @@ export interface PluginWindowSpec {
   resizable?: boolean | null;
   skipTaskbar?: boolean | null;
   reusable?: boolean | null;
+  shadow?: boolean | null;
 }
 
 export interface PluginSettingOption {

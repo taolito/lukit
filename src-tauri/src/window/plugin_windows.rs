@@ -19,9 +19,10 @@ use super::focus::{
     pinned_plugin_set,
 };
 use super::layout::{
-    build_plugin_window_label, compute_plugin_window_rect_with_layout,
-    find_cursor_monitor_from_app, find_cursor_position_from_app, WindowLayoutSpec,
-    plugin_window_prefix, validate_window_mode, PluginWindowInfo, PluginWindowOptions,
+    apply_window_physical_bounds, build_plugin_window_label,
+    compute_plugin_window_rect_with_layout, find_cursor_monitor_from_app,
+    find_cursor_position_from_app, plugin_window_prefix, validate_window_mode, PluginWindowInfo,
+    PluginWindowOptions, WindowLayoutSpec,
 };
 use super::{
     now_ms, EVENT_CLIPBOARD_CHANGED, EVENT_PLUGIN_INVALIDATED, EVENT_THEME_CHANGED,
@@ -440,8 +441,7 @@ pub fn open_plugin_window(
                     &opts.layout,
                     cursor_pos,
                 );
-                let _ = existing.set_size(Size::Physical(PhysicalSize::new(width, height)));
-                let _ = existing.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                apply_window_physical_bounds(&existing, x, y, width, height);
             }
         }
         mark_plugin_window_shown(&label, PLUGIN_WARM_BLUR_GRACE_MS);
@@ -535,7 +535,9 @@ pub fn open_plugin_window(
     };
     let resizable = opts.resizable.unwrap_or(mode == "floating");
     let skip_taskbar = opts.skip_taskbar.unwrap_or(mode != "floating");
-    let shadow = mode != "fullscreen-overlay";
+    let shadow = opts
+        .shadow
+        .unwrap_or(!transparent && mode != "fullscreen-overlay");
     let hide_on_blur = opts.hide_on_blur.unwrap_or(false);
 
     let title = opts
@@ -557,8 +559,13 @@ pub fn open_plugin_window(
     );
 
     #[allow(unused_mut)]
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let logical_w = (width as f64 / safe_scale).max(1.0);
+    let logical_h = (height as f64 / safe_scale).max(1.0);
+
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
         .title(&title)
+        .inner_size(logical_w, logical_h)
         .decorations(decorations)
         .transparent(transparent)
         .always_on_top(always_on_top)
@@ -577,8 +584,7 @@ pub fn open_plugin_window(
     }
     crate::memory::configure_webview_low_memory(&win);
 
-    let _ = win.set_size(Size::Physical(PhysicalSize::new(width, height)));
-    let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    apply_window_physical_bounds(&win, x, y, width, height);
 
     let reuse_on_blur = opts
         .reusable
@@ -829,8 +835,7 @@ pub fn toggle_plugin_window_for_manifest(
                 &layout,
                 cursor_pos,
             );
-            let _ = existing.set_size(Size::Physical(PhysicalSize::new(width, height)));
-            let _ = existing.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+            apply_window_physical_bounds(&existing, x, y, width, height);
         }
         mark_plugin_window_shown(&target_label, PLUGIN_WARM_BLUR_GRACE_MS);
         force_activate_window(&existing);
@@ -877,6 +882,7 @@ pub fn toggle_plugin_window_for_manifest(
         resizable: spec.resizable,
         skip_taskbar: spec.skip_taskbar,
         reusable: spec.reusable,
+        shadow: spec.shadow,
     };
 
     open_plugin_window(app, &manifest.id, opts)?;

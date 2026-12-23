@@ -127,6 +127,7 @@ pub async fn dispatch_plugin_action_async(
                 resizable: payload.get("resizable").and_then(|v| v.as_bool()),
                 skip_taskbar: payload.get("skipTaskbar").and_then(|v| v.as_bool()),
                 reusable: payload.get("reusable").and_then(|v| v.as_bool()),
+                shadow: payload.get("shadow").and_then(|v| v.as_bool()),
             };
             // 若调用方未显式传入尺寸/锚点，自动合并该插件保存的运行时布局覆盖（window.setLayout）
             let mut opts = opts;
@@ -166,6 +167,9 @@ pub async fn dispatch_plugin_action_async(
                 }
                 if opts.reusable.is_none() {
                     opts.reusable = merged_spec.reusable;
+                }
+                if opts.shadow.is_none() {
+                    opts.shadow = merged_spec.shadow;
                 }
             }
             let info = window::open_plugin_window(app, plugin_id, opts)?;
@@ -382,6 +386,7 @@ pub async fn dispatch_plugin_action_async(
                 resizable: payload.get("resizable").and_then(|v| v.as_bool()),
                 skip_taskbar: payload.get("skipTaskbar").and_then(|v| v.as_bool()),
                 reusable: payload.get("reusable").and_then(|v| v.as_bool()),
+                shadow: payload.get("shadow").and_then(|v| v.as_bool()),
             };
             let key = crate::config::plugin_window_override_key(plugin_id, feature_code);
             let base_spec = feature_code
