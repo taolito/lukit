@@ -44,6 +44,8 @@ pub struct PluginSession {
     pub version: String,
     pub entry_url: String,
     pub icon_url: Option<String>,
+    pub placeholder: Option<String>,
+    pub seed_input_from_attachment: Option<String>,
     pub permissions: Vec<String>,
 }
 
@@ -113,6 +115,17 @@ pub(super) fn resolve_plugin_session(
     };
     let entry_url = build_plugin_entry_url(&manifest.id, entry_file);
     let icon_url = crate::plugin::manifest::resolve_plugin_icon_url(paths, &manifest);
+    let placeholder = manifest
+        .placeholder
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let seed_input_from_attachment =
+        crate::plugin::manifest::normalize_seed_input_policy(
+            manifest.seed_input_from_attachment.as_deref(),
+        )
+        .map(str::to_string);
 
     Ok(PluginSession {
         plugin_id: manifest.id,
@@ -121,6 +134,8 @@ pub(super) fn resolve_plugin_session(
         version: manifest.version,
         entry_url,
         icon_url,
+        placeholder,
+        seed_input_from_attachment,
         permissions: manifest.permissions,
     })
 }
