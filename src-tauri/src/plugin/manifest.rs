@@ -122,6 +122,10 @@ pub struct PluginFeature {
     /// 是否支持匹配剪贴板图片附件（如 OCR、图床、图片压缩等插件）
     #[serde(default, alias = "matchImage")]
     pub image_cmd: bool,
+    /// 是否将插件名（manifest.name）与插件 ID（manifest.id）注入为该入口的匹配别名。
+    /// 省略时：主入口（features[0]）默认 true，子入口（features[1..]）默认 false（独立匹配，不跟随主插件名）。
+    #[serde(default, alias = "inheritPluginName")]
+    pub match_plugin_name: Option<bool>,
     /// 功能级独立窗口配置（若设置，则优先于插件级 windowMode）
     #[serde(default)]
     pub window_mode: Option<PluginWindowSpec>,
@@ -402,18 +406,31 @@ pub fn normalize_seed_input_policy(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// 插件功能级摘要（供前端展示并单独绑定全局快捷键）
-#[derive(Debug, Clone, Serialize)]
+/// 插件功能级摘要（供前端详情页展示每个入口及匹配规则，并单独绑定全局快捷键）
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledPluginFeatureSummary {
     pub code: String,
     pub explain: String,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub match_plugin_name: bool,
+    #[serde(default)]
     pub cmds: Vec<String>,
+    #[serde(default)]
     pub regex_cmds: Vec<String>,
     #[serde(default)]
     pub over: Vec<PluginOverMatchRule>,
+    #[serde(default)]
+    pub file_cmds: Vec<PluginFileMatchRule>,
+    #[serde(default)]
+    pub image_cmd: bool,
+    #[serde(default)]
     pub window_mode: Option<PluginWindowSpec>,
+    #[serde(default)]
     pub suggested_shortcut: Option<String>,
+    #[serde(default)]
     pub bound_shortcut: Option<String>,
 }
 
@@ -722,20 +739,31 @@ pub fn build_installed_summary(
     let features: Vec<InstalledPluginFeatureSummary> = m
         .features
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(idx, f)| {
+            let is_main = idx == 0;
+            let match_plugin_name = f.match_plugin_name.unwrap_or(is_main);
             let key = format_shortcut_target(&m.id, Some(&f.code));
             let key_win = format_shortcut_target_with_mode(&m.id, Some(&f.code), Some("window"));
             let key_main = format_shortcut_target_with_mode(&m.id, Some(&f.code), Some("main"));
             InstalledPluginFeatureSummary {
                 code: f.code.clone(),
-                explain: if f.explain.is_empty() {
-                    f.code.clone()
+                explain: if f.explain.trim().is_empty() {
+                    if is_main {
+                        m.name.clone()
+                    } else {
+                        f.code.clone()
+                    }
                 } else {
-                    f.explain.clone()
+                    f.explain.trim().to_string()
                 },
+                is_main,
+                match_plugin_name,
                 cmds: f.cmds.clone(),
                 regex_cmds: f.regex_cmds.clone(),
                 over: f.over.clone(),
+                file_cmds: f.file_cmds.clone(),
+                image_cmd: f.image_cmd,
                 window_mode: f.window_mode.clone(),
                 suggested_shortcut: f.suggested_shortcut.clone(),
                 bound_shortcut: plugin_shortcuts
@@ -923,6 +951,90 @@ pub fn resolve_plugin_icon_url(paths: &LukitPaths, manifest: &PluginManifest) ->
     None
 }
 
+/// 将单个插件 manifest 转换为 SearchEngine 索引项：
+/// - 主入口（features[0]）默认匹配插件名/ID（matchPluginName 默认 true）
+/// - 子入口（features[1..]）默认仅使用自身 explain 与 cmds/regexCmds/over/fileCmds/imageCmd 独立匹配（matchPluginName 默认 false）
+pub fn build_indexed_items_for_manifest(
+    manifest: &PluginManifest,
+    resolved_icon: &str,
+) -> Vec<IndexedItem> {
+    if manifest.features.is_empty() {
+        let item = SearchItem {
+            id: format!("plugin:{}:default", manifest.id),
+            title: manifest.name.clone(),
+            subtitle: if manifest.description.is_empty() {
+                format!("插件 · v{}", manifest.version)
+            } else {
+                manifest.description.clone()
+            },
+            category: ItemCategory::Plugin,
+            icon: resolved_icon.to_string(),
+            aliases: vec![manifest.id.clone()],
+            regex_patterns: Vec::new(),
+            over_rules: Vec::new(),
+            file_rules: Vec::new(),
+            accept_image: false,
+            frecency: 40,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
+        };
+        return vec![IndexedItem::from_item(item)];
+    }
+
+    let mut indexed = Vec::with_capacity(manifest.features.len());
+    for (idx, feature) in manifest.features.iter().enumerate() {
+        let is_main = idx == 0;
+        let match_plugin_name = feature.match_plugin_name.unwrap_or(is_main);
+
+        let mut aliases: Vec<String> = Vec::new();
+        for raw_cmd in &feature.cmds {
+            let trimmed = raw_cmd.trim();
+            if !trimmed.is_empty() && !aliases.iter().any(|a| a == trimmed) {
+                aliases.push(trimmed.to_string());
+            }
+        }
+        if match_plugin_name {
+            if !manifest.id.trim().is_empty() && !aliases.iter().any(|a| a == &manifest.id) {
+                aliases.push(manifest.id.clone());
+            }
+            if !manifest.name.trim().is_empty() && !aliases.iter().any(|a| a == &manifest.name) {
+                aliases.push(manifest.name.clone());
+            }
+        }
+
+        let title = if feature.explain.trim().is_empty() {
+            if is_main {
+                manifest.name.clone()
+            } else {
+                feature.code.clone()
+            }
+        } else {
+            feature.explain.trim().to_string()
+        };
+
+        let item = SearchItem {
+            id: format!("plugin:{}:{}", manifest.id, feature.code),
+            title,
+            subtitle: format!("{} · v{}", manifest.name, manifest.version),
+            category: ItemCategory::Plugin,
+            icon: resolved_icon.to_string(),
+            aliases,
+            regex_patterns: feature.regex_cmds.clone(),
+            over_rules: feature.over.clone(),
+            file_rules: feature.file_cmds.clone(),
+            accept_image: feature.image_cmd,
+            frecency: 40,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
+        };
+        indexed.push(IndexedItem::from_item(item));
+    }
+
+    indexed
+}
+
 /// 将已启用插件的 manifest 声明转换为 SearchEngine 索引项
 pub fn build_indexed_plugins(
     paths: &LukitPaths,
@@ -938,59 +1050,7 @@ pub fn build_indexed_plugins(
 
         let resolved_icon = resolve_plugin_icon_url(paths, &manifest)
             .unwrap_or_else(|| "braces".to_string());
-
-        if manifest.features.is_empty() {
-            let item = SearchItem {
-                id: format!("plugin:{}:default", manifest.id),
-                title: manifest.name.clone(),
-                subtitle: if manifest.description.is_empty() {
-                    format!("插件 · v{}", manifest.version)
-                } else {
-                    manifest.description.clone()
-                },
-                category: ItemCategory::Plugin,
-                icon: resolved_icon,
-                aliases: vec![manifest.id.clone()],
-                regex_patterns: Vec::new(),
-                over_rules: Vec::new(),
-                file_rules: Vec::new(),
-                accept_image: false,
-                frecency: 40,
-                exec: None,
-                args: Vec::new(),
-                working_dir: None,
-            };
-            indexed.push(IndexedItem::from_item(item));
-            continue;
-        }
-
-        for feature in &manifest.features {
-            let mut aliases = feature.cmds.clone();
-            aliases.push(manifest.id.clone());
-            aliases.push(manifest.name.clone());
-
-            let item = SearchItem {
-                id: format!("plugin:{}:{}", manifest.id, feature.code),
-                title: if feature.explain.is_empty() {
-                    manifest.name.clone()
-                } else {
-                    feature.explain.clone()
-                },
-                subtitle: format!("{} · v{}", manifest.name, manifest.version),
-                category: ItemCategory::Plugin,
-                icon: resolved_icon.clone(),
-                aliases,
-                regex_patterns: feature.regex_cmds.clone(),
-                over_rules: feature.over.clone(),
-                file_rules: feature.file_cmds.clone(),
-                accept_image: feature.image_cmd,
-                frecency: 40,
-                exec: None,
-                args: Vec::new(),
-                working_dir: None,
-            };
-            indexed.push(IndexedItem::from_item(item));
-        }
+        indexed.extend(build_indexed_items_for_manifest(&manifest, &resolved_icon));
     }
 
     indexed
@@ -1055,5 +1115,93 @@ mod tests {
             "over": false
         }"#).unwrap();
         assert!(f_false.over.is_empty());
+    }
+
+    #[test]
+    fn test_sub_feature_independent_matching_rules() {
+        use crate::search::engine::{SearchEngine, SearchOptions};
+
+        let manifest: PluginManifest = serde_json::from_str(r#"{
+            "id": "calculator",
+            "name": "计算器",
+            "version": "1.0.0",
+            "features": [
+                {
+                    "code": "calc",
+                    "explain": "计算器",
+                    "cmds": ["calc", "="],
+                    "regexCmds": ["^\\s*\\d+\\s*[+\\-*/]\\s*\\d+\\s*$"]
+                },
+                {
+                    "code": "sum",
+                    "explain": "求和",
+                    "cmds": ["sum"],
+                    "regexCmds": ["^\\s*\\d+(?:\\s*,\\s*\\d+)+\\s*$"]
+                },
+                {
+                    "code": "history",
+                    "explain": "计算记录",
+                    "cmds": ["hist"],
+                    "matchPluginName": true
+                }
+            ]
+        }"#).unwrap();
+
+        let items = build_indexed_items_for_manifest(&manifest, "calculator");
+        let mut engine = SearchEngine::from_indexed(items);
+        let opts = SearchOptions::default();
+
+        // 输入「计算器」应命中主入口 calc 与显式开启 matchPluginName 的 history，但绝不能命中子入口 sum
+        let res_calc: Vec<String> = engine
+            .search_with_options("计算器", 10, &opts)
+            .into_iter()
+            .map(|r| r.item.id)
+            .collect();
+        assert!(res_calc.contains(&"plugin:calculator:calc".to_string()));
+        assert!(res_calc.contains(&"plugin:calculator:history".to_string()));
+        assert!(!res_calc.contains(&"plugin:calculator:sum".to_string()));
+
+        // 输入「calculator」同样不应命中子入口 sum
+        let res_id: Vec<String> = engine
+            .search_with_options("calculator", 10, &opts)
+            .into_iter()
+            .map(|r| r.item.id)
+            .collect();
+        assert!(res_id.contains(&"plugin:calculator:calc".to_string()));
+        assert!(!res_id.contains(&"plugin:calculator:sum".to_string()));
+
+        // 输入「求和」或「sum」仅命中子入口 sum
+        let res_sum: Vec<String> = engine
+            .search_with_options("求和", 10, &opts)
+            .into_iter()
+            .map(|r| r.item.id)
+            .collect();
+        assert_eq!(res_sum, vec!["plugin:calculator:sum".to_string()]);
+
+        // 逗号分隔数字序列仅命中子入口 sum 的正则，不命中主入口 calc
+        let res_sum_rx: Vec<String> = engine
+            .search_with_options("10, 20, 30", 10, &opts)
+            .into_iter()
+            .map(|r| r.item.id)
+            .collect();
+        assert_eq!(res_sum_rx, vec!["plugin:calculator:sum".to_string()]);
+
+        // 四则运算表达式仅命中主入口 calc 的正则，不命中子入口 sum
+        let res_calc_rx: Vec<String> = engine
+            .search_with_options("12 + 34", 10, &opts)
+            .into_iter()
+            .map(|r| r.item.id)
+            .collect();
+        assert_eq!(res_calc_rx, vec!["plugin:calculator:calc".to_string()]);
+
+        // 校验 InstalledPluginSummary 中的逐入口元数据
+        let summary = build_installed_summary(manifest, true, &HashMap::new());
+        assert_eq!(summary.features.len(), 3);
+        assert!(summary.features[0].is_main);
+        assert!(summary.features[0].match_plugin_name);
+        assert!(!summary.features[1].is_main);
+        assert!(!summary.features[1].match_plugin_name);
+        assert!(!summary.features[2].is_main);
+        assert!(summary.features[2].match_plugin_name);
     }
 }

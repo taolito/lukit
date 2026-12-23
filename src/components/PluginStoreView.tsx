@@ -12,6 +12,7 @@ import { resolveFluentIconKind } from "./FluentIcons";
 import type { LukitConfig } from "../types/config";
 import { startHotkeyRecordingSession } from "../utils/shortcuts";
 import type {
+  InstalledPluginFeatureSummary,
   InstalledPluginSummary,
   PluginInstallProgress,
   PluginSettingsPayload,
@@ -258,7 +259,19 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         suggestedShortcut: local?.suggestedShortcut ?? null,
         settingsEntry: local?.settingsEntry ?? null,
         boundShortcut: local?.boundShortcut ?? null,
-        features: local?.features ?? [],
+        features:
+          local?.features && local.features.length > 0
+            ? local.features
+            : (p.features ?? []).map((f, idx) => ({
+                ...f,
+                isMain: f.isMain ?? idx === 0,
+                matchPluginName: f.matchPluginName ?? idx === 0,
+                cmds: f.cmds ?? [],
+                regexCmds: f.regexCmds ?? [],
+                over: f.over ?? [],
+                fileCmds: f.fileCmds ?? [],
+                imageCmd: Boolean(f.imageCmd),
+              })),
         pages: local?.pages ?? [],
         remoteEntry: p,
       };
@@ -476,6 +489,26 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       return selectedDetail.highlights;
     }
     return selectedPlugin.highlights;
+  }, [selectedPlugin, selectedDetail]);
+
+  const effectiveFeatures = useMemo<InstalledPluginFeatureSummary[]>(() => {
+    if (!selectedPlugin) return [];
+    if (selectedPlugin.features.length > 0) {
+      return selectedPlugin.features;
+    }
+    if (selectedDetail?.features && selectedDetail.features.length > 0) {
+      return selectedDetail.features.map((f, idx) => ({
+        ...f,
+        isMain: f.isMain ?? idx === 0,
+        matchPluginName: f.matchPluginName ?? idx === 0,
+        cmds: f.cmds ?? [],
+        regexCmds: f.regexCmds ?? [],
+        over: f.over ?? [],
+        fileCmds: f.fileCmds ?? [],
+        imageCmd: Boolean(f.imageCmd),
+      }));
+    }
+    return [];
   }, [selectedPlugin, selectedDetail]);
 
   const validScreenshotPairs = useMemo(() => {
@@ -866,6 +899,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             savingShortcut={savingShortcut}
             effectiveDetailDescription={effectiveDetailDescription}
             effectiveHighlights={effectiveHighlights}
+            effectiveFeatures={effectiveFeatures}
             validScreenshotPairs={validScreenshotPairs}
             validScreenshots={validScreenshots}
             activeCarouselIndex={activeCarouselIndex}

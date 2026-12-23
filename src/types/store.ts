@@ -77,6 +77,7 @@ export interface StorePluginEntry {
   size?: string;
   cmds?: string[];
   regexCmds?: string[];
+  features?: InstalledPluginFeatureSummary[];
   detailDescription?: string;
   detailPath?: string | null;
   detailUrl?: string | null;
@@ -112,12 +113,24 @@ export interface PluginOverMatchRule {
   label?: string | null;
 }
 
+export interface PluginFileMatchRule {
+  fileType?: string | null;
+  extensions?: string[];
+  regex?: string | null;
+  minLength?: number | null;
+  maxLength?: number | null;
+}
+
 export interface InstalledPluginFeatureSummary {
-  over?: PluginOverMatchRule[];
   code: string;
   explain: string;
+  isMain?: boolean;
+  matchPluginName?: boolean;
   cmds: string[];
   regexCmds: string[];
+  over?: PluginOverMatchRule[];
+  fileCmds?: PluginFileMatchRule[];
+  imageCmd?: boolean;
   windowMode?: PluginWindowSpec | null;
   suggestedShortcut?: string | null;
   boundShortcut?: string | null;
@@ -168,6 +181,7 @@ export interface StorePluginDetail {
   highlights: string[];
   screenshots: string[];
   screenshotThumbs: string[];
+  features?: InstalledPluginFeatureSummary[];
 }
 
 export interface PluginInstallProgress {

@@ -991,8 +991,10 @@ impl SearchEngine {
                 }
             }
 
-            // 6. 副标题仅接受连续子串匹配（避免长描述产生大量离散字母误命中），固定落在最低 Tier 1
-            if !idx.runtime.subtitle_lower.is_empty() {
+            // 6. 副标题仅接受连续子串匹配（避免长描述产生大量离散字母误命中），固定落在最低 Tier 1；
+            // 插件条目的副标题仅用于展示归属插件名与版本号（如 "计算器 · v1.0.0"），不参与匹配，
+            // 确保子入口（如 "求和"）严格遵循自身匹配规则而不因副标题包含主插件名被误命中。
+            if idx.item.category != ItemCategory::Plugin && !idx.runtime.subtitle_lower.is_empty() {
                 if idx.runtime.subtitle_lower.contains(&q_lower) {
                     let s = Self::score_field(matcher, utf32_buf, &pattern, &idx.item.subtitle)
                         .unwrap_or(60);

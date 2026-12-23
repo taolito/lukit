@@ -59,6 +59,9 @@ pub struct StorePluginEntry {
     pub cmds: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub regex_cmds: Vec<String>,
+    /// 可选：按功能入口拆分后的独立匹配规则列表（用于未安装时也在详情页展示每个入口及规则）
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub features: Vec<crate::plugin::manifest::PluginFeature>,
     #[serde(default)]
     pub detail_description: Option<String>,
     /// 两级拆分详情相对路径（如 `details/clipboard.json`）
@@ -104,6 +107,8 @@ pub struct StorePluginDetail {
     pub screenshots: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub screenshot_thumbs: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub features: Vec<crate::plugin::manifest::PluginFeature>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -206,9 +206,34 @@ Lukit 强制要求插件通过 `pages` 数组显式声明全部可直达页面�
 | `entry` | `string` | 插件默认入口 HTML（推荐 `index.html`）。 |
 | `settingsEntry` | `string` | 可选独立设置页入口 HTML（如 `settings.html`）。 |
 | `permissions` | `string[]` | 声明所需宿主权限，未声明的 API 调用将被 Rust 网关拒绝。 |
-| `features` | `PluginFeature[]` | 搜索触发入口列表，支持关键词 `cmds` 与正则自动匹配 `regexCmds`。 |
+| `features` | `PluginFeature[]` | 搜索触发入口列表，每个入口支持独立配置 `cmds`、`regexCmds`、`over`、`fileCmds`、`imageCmd` 与 `matchPluginName`。 |
 | `settingsSchema` | `PluginSettingField[]` | 声明式快速配置项（`text` / `password` / `boolean` / `number` / `select`，可标记 `secret: true` 或 `sync: true`）。 |
 | `sidecar` | `{ entry, timeoutMs? }` | 可选原生扩展进程声明，二进制必须位于 `bin/` 目录内，通过 stdin/stdout JSON-RPC 通信。 |
+
+### 3.4 多入口与独立匹配规则（`features`）
+
+插件可以在 `features` 中声明多个搜索入口（如主入口与子入口），每个入口独立拥有自己的触发规则（`cmds`、`regexCmds`、`over`、`fileCmds`、`imageCmd`），**子入口默认不跟随主插件名匹配**：
+
+- **主入口（`features[0]`）**：`matchPluginName` 默认为 `true`，会自动将 `manifest.name` 与 `manifest.id` 加入匹配别名（如输入“计算器”可命中主入口）。
+- **子入口（`features[1..]`）**：`matchPluginName` 默认为 `false`，仅按自身 `explain` 与配置的规则匹配（如输入“计算器”不会误命中“求和”子入口；输入“求和”或匹配求和正则才会命中）。若希望某个子入口同时跟随插件名触发，可显式设置 `"matchPluginName": true`。
+- 插件详情页会按入口逐一展示主入口、子入口及其对应的匹配规则。
+
+```json
+"features": [
+  {
+    "code": "calc",
+    "explain": "计算器",
+    "cmds": ["calc", "="],
+    "regexCmds": ["^\s*[\d(].*[+\-*/^].*"]
+  },
+  {
+    "code": "sum",
+    "explain": "求和",
+    "cmds": ["sum"],
+    "regexCmds": ["^\s*-?\d+(?:\.\d+)?(?:\s*[,，\s]+\s*-?\d+(?:\.\d+)?)+\s*$"]
+  }
+]
+```
 
 ## 4. `@taolito/lukit-plugin-sdk` 接入与页面路由监听
 
