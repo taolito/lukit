@@ -245,6 +245,9 @@ pub struct PluginWindowSpec {
     /// 失焦或切换时是否隐藏复用而非销毁 WebView 实例（高频工具窗建议 true）
     #[serde(default)]
     pub reusable: Option<bool>,
+    /// 是否启用原生窗口阴影（默认：非全屏且非透明窗口为 true，透明无边框窗口为 false 以避免 Windows 11 四角白边）
+    #[serde(default)]
+    pub shadow: Option<bool>,
 }
 
 impl PluginWindowSpec {
@@ -273,6 +276,7 @@ impl PluginWindowSpec {
             resizable: None,
             skip_taskbar: None,
             reusable: None,
+            shadow: None,
         }
     }
 }
