@@ -791,11 +791,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   };
 
   const resolvePluginIcon = (p: UnifiedPluginModel) =>
-    resolveFluentIconKind(
-      `plugin:${p.id}`,
-      p.id.includes("calculator") ? "calculator" : "plugin",
-      "plugin"
-    );
+    resolveFluentIconKind(`plugin:${p.id}`, "plugin", "plugin");
 
   return (
     <div className="store-nav-layout">
