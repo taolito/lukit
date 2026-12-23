@@ -1022,3 +1022,51 @@ pub fn take_main_window_pinned() -> bool {
     }
     was
 }
+
+
+/// 轮询等待上一个外部目标窗口真正激活到前台（带超时上限），
+/// 避免依赖盲等 sleep 导致目标应用响应慢时丢粘贴、快时白等待。
+pub fn wait_for_external_foreground(timeout_ms: u64) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+        };
+
+        let target_raw = LAST_EXTERNAL_HWND.load(Ordering::Acquire);
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(40));
+
+        loop {
+            unsafe {
+                let fg = GetForegroundWindow();
+                let target_alive = target_raw != 0
+                    && IsWindow(target_raw as HWND) != 0
+                    && IsWindowVisible(target_raw as HWND) != 0;
+                if target_alive {
+                    if fg == target_raw as HWND {
+                        return true;
+                    }
+                } else if !fg.is_null() {
+                    let mut fg_pid = 0u32;
+                    GetWindowThreadProcessId(fg, &mut fg_pid);
+                    if fg_pid != 0 && fg_pid != own_pid {
+                        return true;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = timeout_ms;
+        true
+    }
+}

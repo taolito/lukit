@@ -384,6 +384,22 @@ pub struct PluginManifest {
     /// 插件声明式页面清单（主界面、子 Tab 页、独立窗口均需在此声明；未声明独立窗口不允许创建）
     #[serde(default)]
     pub pages: Vec<PluginPageDeclaration>,
+    /// 插件停靠态下宿主顶部搜索框默认占位提示（取代宿主硬编码）
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    /// 携带剪贴板附件进入插件时是否自动预填顶部搜索框："none"（默认）| "text" | "all"
+    #[serde(default)]
+    pub seed_input_from_attachment: Option<String>,
+}
+
+/// 规范化附件自动预填顶部搜索框策略
+pub fn normalize_seed_input_policy(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("none") => Some("none"),
+        Some("text") => Some("text"),
+        Some("all") => Some("all"),
+        _ => None,
+    }
 }
 
 /// 插件功能级摘要（供前端展示并单独绑定全局快捷键）
@@ -920,13 +936,8 @@ pub fn build_indexed_plugins(
             continue;
         }
 
-        let resolved_icon = resolve_plugin_icon_url(paths, &manifest).unwrap_or_else(|| {
-            if manifest.id == "calculator" {
-                "calculator".to_string()
-            } else {
-                "braces".to_string()
-            }
-        });
+        let resolved_icon = resolve_plugin_icon_url(paths, &manifest)
+            .unwrap_or_else(|| "braces".to_string());
 
         if manifest.features.is_empty() {
             let item = SearchItem {
