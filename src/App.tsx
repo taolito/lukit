@@ -47,7 +47,7 @@ type ActiveMode = "search" | "settings" | "store" | "plugin";
 const GRID_COLUMNS = 7;
 const BAR_HEIGHT = 64;
 const EXPANDED_PLUGIN_HEIGHT = 492;
-const MIN_PLUGIN_CONTENT_HEIGHT = 120;
+const MIN_PLUGIN_CONTENT_HEIGHT = 0;
 const MAX_WINDOW_HEIGHT = 640;
 const MAX_PLUGIN_CONTENT_HEIGHT = MAX_WINDOW_HEIGHT - BAR_HEIGHT;
 const DEFAULT_PLUGIN_INPUT_DEBOUNCE_MS = 180;
@@ -118,7 +118,7 @@ function computeWindowHeight(
   expandedHeight: number = EXPANDED_PLUGIN_HEIGHT
 ): number {
   if (mode !== "search") {
-    return expandedHeight;
+    return Math.max(expandedHeight, menuOpen ? 216 : 0);
   }
   if (!hasQuery && itemCount === 0) {
     return Math.max(BAR_HEIGHT, menuOpen ? 216 : 0);
@@ -1127,8 +1127,13 @@ export function App() {
     [menuOpen, clearPluginInputTimer]
   );
 
+  const isPluginZeroHeight =
+    mode === "plugin" &&
+    activePlugin !== null &&
+    expandedHeight <= BAR_HEIGHT;
   const isSoloBar =
-    isGlobalSearch && !hasQuery && recentItems.length === 0;
+    (isGlobalSearch && !hasQuery && recentItems.length === 0) ||
+    isPluginZeroHeight;
 
   return (
     <div
@@ -1387,7 +1392,12 @@ export function App() {
                     Math.min(MAX_PLUGIN_CONTENT_HEIGHT, Math.ceil(rawContent))
                   );
                   const prevVal = prev[sessionKey];
-                  if (prevVal !== undefined && Math.abs(prevVal - clamped) <= 1) {
+                  if (
+                    prevVal !== undefined &&
+                    !(clamped === 0 && prevVal !== 0) &&
+                    !(prevVal === 0 && clamped !== 0) &&
+                    Math.abs(prevVal - clamped) <= 1
+                  ) {
                     return prev;
                   }
                   return { ...prev, [sessionKey]: clamped };
