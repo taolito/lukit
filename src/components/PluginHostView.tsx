@@ -602,7 +602,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
             <div className="host-secret-head">
               <div className="host-secret-title">
                 <KeyRound size={15} />
-                <span>宿主安全凭证录入 · {secretPrompt.label}</span>
+                <span>安全凭证 · {secretPrompt.label}</span>
               </div>
               <button
                 type="button"
@@ -625,7 +625,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
             <div className="host-secret-footer">
               <span className="host-secret-badge">
                 <ShieldCheck size={12} />
-                <span>插件仅可使用 {"{{secret:" + secretPrompt.key + "}}"} 占位符</span>
+                <span>仅以 {"{{secret:" + secretPrompt.key + "}}"} 占位符提供给插件</span>
               </span>
               <div className="host-secret-actions">
                 <button
@@ -640,7 +640,7 @@ export const PluginHostView: React.FC<PluginHostViewProps> = ({
                   className="fluent-btn primary"
                   disabled={!secretDraft.trim() || savingSecret}
                 >
-                  {savingSecret ? "加密保存中..." : "加密托管"}
+                  {savingSecret ? "保存中..." : "加密保存"}
                 </button>
               </div>
             </div>

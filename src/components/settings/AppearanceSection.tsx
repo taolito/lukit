@@ -17,7 +17,6 @@ export interface AppearanceSectionProps {
   config: LukitConfig;
   autostartEnabled: boolean;
   togglingAutostart: boolean;
-  autostartNotice: string | null;
   handleThemeChange: (theme: ThemeMode) => void;
   handleMaterialChange: (material: MaterialMode) => void;
   handleHideOnBlurChange: (hideOnBlur: boolean) => void;
@@ -29,7 +28,6 @@ export const AppearanceSection: React.FC<AppearanceSectionProps> = ({
   config,
   autostartEnabled,
   togglingAutostart,
-  autostartNotice,
   handleThemeChange,
   handleMaterialChange,
   handleHideOnBlurChange,
@@ -42,7 +40,7 @@ export const AppearanceSection: React.FC<AppearanceSectionProps> = ({
               <div className="win-pane-header-text">
                 <h2 className="win-pane-title">常规与外观</h2>
                 <p className="win-pane-subtitle">
-                  管理开机自启动、色彩主题、窗口柔雾表面材质与失焦隐藏行为，变更实时生效
+                  调整启动方式、主题色彩与窗口材质
                 </p>
               </div>
             </header>
@@ -50,10 +48,7 @@ export const AppearanceSection: React.FC<AppearanceSectionProps> = ({
             <SettingsCard
               icon={<Power size={16} />}
               title="开机自动启动"
-              description={
-                autostartNotice ||
-                "默认开启，可随时自定义关闭；登录系统时自动在后台静默启动并驻留系统托盘"
-              }
+              description="登录系统后在后台静默启动"
               action={
                 <WinToggleSwitch
                   checked={autostartEnabled}
@@ -91,7 +86,7 @@ export const AppearanceSection: React.FC<AppearanceSectionProps> = ({
             <SettingsCard
               icon={<Layers size={16} />}
               title="窗口表面材质"
-              description="默认使用高不透明 Mica 柔雾，彻底避免底层窗口文字透出干扰"
+              description="云母柔雾通透，亚克力半透明磨砂"
               action={
                 <SegmentedControl<MaterialMode>
                   value={config.material || "mica"}
@@ -107,7 +102,7 @@ export const AppearanceSection: React.FC<AppearanceSectionProps> = ({
             <SettingsCard
               icon={<EyeOff size={16} />}
               title="失焦时自动隐藏窗口"
-              description="切换到其他桌面应用时自动收起 Lukit 悬浮主窗"
+              description="切换到其他窗口时自动隐藏"
               action={
                 <WinToggleSwitch
                   checked={config.window.hideOnBlur}
@@ -120,7 +115,7 @@ export const AppearanceSection: React.FC<AppearanceSectionProps> = ({
             <SettingsCard
               icon={<RefreshCw size={16} />}
               title="插件自动更新"
-              description="检测到已安装插件存在商店新版本时自动静默升级；关闭后需在插件商店手动更新"
+              description="有新版本时在后台自动更新已安装插件"
               action={
                 <WinToggleSwitch
                   checked={config.autoUpdatePlugins ?? true}
