@@ -25,7 +25,7 @@ export interface BehaviorSectionProps {
   config: LukitConfig;
   appCount: number;
   rescanning: boolean;
-  behaviorNotice: string | null;
+  rescanDone?: boolean;
   pickingAppFile: boolean;
   showAddRegexForm: boolean;
   setShowAddRegexForm: React.Dispatch<React.SetStateAction<boolean>>;
@@ -58,7 +58,7 @@ export const BehaviorSection: React.FC<BehaviorSectionProps> = ({
   config,
   appCount,
   rescanning,
-  behaviorNotice,
+  rescanDone = false,
   pickingAppFile,
   showAddRegexForm,
   setShowAddRegexForm,
@@ -87,7 +87,7 @@ export const BehaviorSection: React.FC<BehaviorSectionProps> = ({
               <div className="win-pane-header-text">
                 <h2 className="win-pane-title">检索与索引</h2>
                 <p className="win-pane-subtitle">
-                  控制中文拼音检索、插件正则直达与本地应用索引（最近打开数量随窗口宽度自适应）
+                  配置拼音搜索、正则匹配与本地应用索引
                 </p>
               </div>
             </header>
@@ -95,7 +95,7 @@ export const BehaviorSection: React.FC<BehaviorSectionProps> = ({
             <SettingsCard
               icon={<Languages size={16} />}
               title="中文全拼与首字母检索"
-              description="使用 nucleo-matcher 索引，应用始终优先于插件"
+              description="支持全拼与首字母搜索，如 wx → 微信"
               action={
                 <WinToggleSwitch
                   checked={config.search.pinyin}
@@ -108,7 +108,7 @@ export const BehaviorSection: React.FC<BehaviorSectionProps> = ({
             <SettingsCard
               icon={<Sparkles size={16} />}
               title="插件正则自动识别"
-              description="粘贴 JSON、色值或输入算式时自动置顶匹配插件"
+              description="识别 JSON、色值、算式等内容并推荐对应插件"
               action={
                 <WinToggleSwitch
                   checked={config.search.regexMatch ?? true}
@@ -121,7 +121,7 @@ export const BehaviorSection: React.FC<BehaviorSectionProps> = ({
             <SettingsCard
               icon={<HardDrive size={16} />}
               title="本地应用与 UWP 索引"
-              description={`当前已索引 ${appCount} 个应用（含系统工具、Store 应用与手动导入项）`}
+              description={`已索引 ${appCount} 个应用（含系统应用与手动导入项）`}
               action={
                 <button
                   type="button"
@@ -133,14 +133,10 @@ export const BehaviorSection: React.FC<BehaviorSectionProps> = ({
                     size={13}
                     className={rescanning ? "is-spinning" : ""}
                   />
-                  <span>{rescanning ? "扫描中..." : "重新扫描"}</span>
+                  <span>{rescanning ? "扫描中..." : rescanDone ? "已更新 ✓" : "重新扫描"}</span>
                 </button>
               }
             />
-
-            {behaviorNotice && (
-              <div className="win-inline-notice">{behaviorNotice}</div>
-            )}
 
             <div className="win-plugin-shortcuts-card">
               <div className="win-plugin-shortcuts-head">
@@ -151,7 +147,7 @@ export const BehaviorSection: React.FC<BehaviorSectionProps> = ({
                       导入本地快捷方式与应用
                     </div>
                     <div className="win-plugin-shortcuts-desc">
-                      选择任意目录的 .lnk / .exe / 脚本等快捷方式或便携应用，选择后即自动加入搜索索引
+                      导入 .lnk / .exe / 脚本，立即加入搜索索引
                     </div>
                   </div>
                 </div>
@@ -307,7 +303,7 @@ export const BehaviorSection: React.FC<BehaviorSectionProps> = ({
 
               {(config.customRegexRules ?? []).length === 0 ? (
                 <div className="win-plugin-shortcuts-empty">
-                  暂未配置自定义匹配正则，点击右上角「新增正则」即可为常用应用或插件绑定快速匹配规则。
+                  暂无自定义正则，点击右上角新增。
                 </div>
               ) : (
                 <div className="win-plugin-shortcuts-list">

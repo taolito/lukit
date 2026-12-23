@@ -52,7 +52,7 @@ export interface SyncSectionProps {
   s3SecretKey: string;
   setS3SecretKey: React.Dispatch<React.SetStateAction<string>>;
   syncBusy: "sync" | "push" | "pull" | null;
-  syncNotice: string | null;
+  syncDone?: boolean;
   showAdvancedSync: boolean;
   setShowAdvancedSync: React.Dispatch<React.SetStateAction<boolean>>;
   confirmPullSync: boolean;
@@ -64,7 +64,7 @@ export interface SyncSectionProps {
   encStatus: SyncEncryptionStatus | null;
   masterKeyInput: string;
   setMasterKeyInput: React.Dispatch<React.SetStateAction<string>>;
-  cryptoNotice: string | null;
+  keySaved?: boolean;
   handleToggleSyncEnabled: (enabled: boolean) => void;
   handleProtocolChange: (nextProtocol: SyncProtocol) => void;
   handleToggleAutoSync: (autoSyncEnabled: boolean) => void;
@@ -107,7 +107,7 @@ export const SyncSection: React.FC<SyncSectionProps> = ({
   s3SecretKey,
   setS3SecretKey,
   syncBusy,
-  syncNotice,
+  syncDone = false,
   showAdvancedSync,
   setShowAdvancedSync,
   confirmPullSync,
@@ -119,7 +119,7 @@ export const SyncSection: React.FC<SyncSectionProps> = ({
   encStatus,
   masterKeyInput,
   setMasterKeyInput,
-  cryptoNotice,
+  keySaved = false,
   handleToggleSyncEnabled,
   handleProtocolChange,
   handleToggleAutoSync,
@@ -136,7 +136,7 @@ export const SyncSection: React.FC<SyncSectionProps> = ({
               <div className="win-pane-header-text">
                 <h2 className="win-pane-title">云同步与加密</h2>
                 <p className="win-pane-subtitle">
-                  跨设备加密同步本地配置与插件清单，各协议配置独立保存、互不覆盖
+                  端到端加密同步配置与插件清单
                 </p>
               </div>
               <span className="win-security-badge">
@@ -203,11 +203,11 @@ export const SyncSection: React.FC<SyncSectionProps> = ({
                       className="win-btn-primary"
                       disabled={syncBusy !== null}
                       onClick={handleSyncOrSave}
-                      title="对比本地与云端配置，执行字段级合并并将变更推送到云端"
+                      title="合并本地与云端配置"
                     >
                       <RefreshCw size={13} />
                       <span>
-                        {syncBusy === "sync" ? "同步中..." : "立即同步"}
+                        {syncBusy === "sync" ? "同步中..." : syncDone ? "已同步 ✓" : "立即同步"}
                       </span>
                     </button>
                   </div>
@@ -242,7 +242,7 @@ export const SyncSection: React.FC<SyncSectionProps> = ({
                       onClick={handleSyncOrSave}
                     >
                       <Save size={13} />
-                      <span>保存配置</span>
+                      <span>{syncDone ? "已保存 ✓" : "保存配置"}</span>
                     </button>
                   </div>
                 </>
@@ -268,7 +268,7 @@ export const SyncSection: React.FC<SyncSectionProps> = ({
                       onClick={handleSyncOrSave}
                     >
                       <Save size={13} />
-                      <span>保存配置</span>
+                      <span>{syncDone ? "已保存 ✓" : "保存配置"}</span>
                     </button>
                   </div>
                   <div className="win-sync-two-col">
@@ -302,9 +302,9 @@ export const SyncSection: React.FC<SyncSectionProps> = ({
                     <div className="win-sync-schedule-desc">
                       {autoSyncEnabled
                         ? activeProtocol === "webdav"
-                          ? `已开启：启动时自动检查拉取，每 ${autoSyncIntervalText} 双向合并并补装缺失插件`
-                          : `已开启定时配置（每 ${autoSyncIntervalText}），当前协议原生直连接入后自动生效`
-                        : "启用 WebDAV 后启动时会自动检查合并，开启定时后按间隔后台双向同步"}
+                          ? `每 ${autoSyncIntervalText} 自动双向同步`
+                          : `已设每 ${autoSyncIntervalText}，协议直连后生效`
+                        : "按设定间隔在后台自动双向同步"}
                     </div>
                   </div>
                   <WinToggleSwitch
@@ -501,8 +501,8 @@ export const SyncSection: React.FC<SyncSectionProps> = ({
                       }}
                       placeholder={
                         encStatus?.configured
-                          ? "已配置本机主密钥（留空点击可清除，输入新密码可更新）"
-                          : "设置端到端加密主密钥（仅存本机）"
+                          ? "已配置主密钥（留空可清除，输入新值可更新）"
+                          : "设置加密主密钥（仅存本机）"
                       }
                     />
                     {confirmClearKey ? (
@@ -528,21 +528,17 @@ export const SyncSection: React.FC<SyncSectionProps> = ({
                         className="win-btn-secondary"
                         onClick={handleSaveMasterKey}
                       >
-                        {!masterKeyInput.trim() && encStatus?.configured
+                        {keySaved
+                          ? "已更新 ✓"
+                          : !masterKeyInput.trim() && encStatus?.configured
                           ? "清除密钥"
                           : "保存密钥"}
                       </button>
                     )}
                   </div>
-                  {cryptoNotice && (
-                    <div className="win-inline-notice">{cryptoNotice}</div>
-                  )}
                 </div>
               )}
 
-              {syncNotice && (
-                <div className="win-inline-notice">{syncNotice}</div>
-              )}
             </div>
           </>
   );
