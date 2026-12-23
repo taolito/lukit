@@ -1,7 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Ellipsis, File, Folder, Pin, PinOff, X } from "lucide-react";
 import { FluentIcon, type FluentIconKind } from "./FluentIcons";
 import type { ClipboardAttachment } from "../types/search";
+import {
+  applyDisplayEditToRaw,
+  hasLineBreak,
+  renderInlineWhitespace,
+  replaceRawRangeByDisplayOffsets,
+  sliceRawByDisplayOffsets,
+  toDisplayText,
+} from "../utils/whitespaceText";
 
 type ExtBadgeGroup = "pdf" | "doc" | "sheet" | "archive" | "media" | "code" | "default";
 
@@ -87,8 +95,30 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   onOpenStore,
 }) => {
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const mirrorRef = useRef<HTMLDivElement | null>(null);
+  const pendingCaretRef = useRef<number | null>(null);
   const [dockedIconBroken, setDockedIconBroken] = useState(false);
   const [fileThumbBroken, setFileThumbBroken] = useState(false);
+
+  const displayValue = useMemo(() => toDisplayText(value), [value]);
+  const showWhitespaceOverlay = useMemo(() => hasLineBreak(value), [value]);
+
+  const syncMirrorScroll = useCallback(() => {
+    if (mirrorRef.current && inputRef.current) {
+      mirrorRef.current.scrollLeft = inputRef.current.scrollLeft;
+    }
+  }, [inputRef]);
+
+  useLayoutEffect(() => {
+    if (pendingCaretRef.current !== null && inputRef.current) {
+      const pos = Math.min(pendingCaretRef.current, inputRef.current.value.length);
+      pendingCaretRef.current = null;
+      inputRef.current.setSelectionRange(pos, pos);
+    }
+    syncMirrorScroll();
+    const raf = window.requestAnimationFrame(syncMirrorScroll);
+    return () => window.cancelAnimationFrame(raf);
+  }, [displayValue, inputRef, syncMirrorScroll]);
 
   useEffect(() => {
     setDockedIconBroken(false);
@@ -115,8 +145,8 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   const clipboardPreview = useMemo(() => {
     if (!clipboardAttachment) return null;
     if (clipboardAttachment.kind === "text") {
-      const trimmed = clipboardAttachment.text.trim();
-      const singleLine = trimmed.replace(/\s+/g, " ");
+      const rawText = clipboardAttachment.text;
+      const trimmed = rawText.trim();
       const isJsonLike =
         (trimmed.startsWith("{") && (trimmed.endsWith("}") || trimmed.includes(":"))) ||
         (trimmed.startsWith("[") && (trimmed.endsWith("]") || trimmed.includes('"')));
@@ -132,7 +162,8 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         /^(?:https?:\/\/|file:\/\/|[A-Za-z]:\\|\/[\w.-]+\/)/.test(trimmed);
       return {
         kind: "text" as const,
-        text: singleLine || "(空白文本)",
+        rawText,
+        isEmpty: rawText.length === 0,
         isMono: isCodeLike,
         tooltip: "点击转为文本，Backspace 或 × 删除",
       };
@@ -188,17 +219,59 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   };
 
   const handleInputPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
-    if (dockedPlugin) return;
     const dt = e.clipboardData;
     if (!dt) return;
     const hasNonTextMedia =
       dt.files.length > 0 ||
       Array.from(dt.items || []).some((it) => it.kind === "file");
     const plainText = dt.getData("text/plain");
-    if (hasNonTextMedia || plainText.length === 0) {
+    if (!dockedPlugin && (hasNonTextMedia || plainText.length === 0)) {
       e.preventDefault();
       onPasteAttachment?.();
+      return;
     }
+    if (plainText.length > 0) {
+      e.preventDefault();
+      const el = e.currentTarget;
+      const start = el.selectionStart ?? displayValue.length;
+      const end = el.selectionEnd ?? start;
+      const { nextRaw, nextDisplayCaret } = replaceRawRangeByDisplayOffsets(
+        value,
+        start,
+        end,
+        plainText
+      );
+      pendingCaretRef.current = nextDisplayCaret;
+      onChange(nextRaw);
+    }
+  };
+
+  const handleInputCopy = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    if (!showWhitespaceOverlay) return;
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? start;
+    if (end <= start) return;
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", sliceRawByDisplayOffsets(value, start, end));
+  };
+
+  const handleInputCut = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    if (!showWhitespaceOverlay) return;
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? start;
+    if (end <= start) return;
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", sliceRawByDisplayOffsets(value, start, end));
+    const { nextRaw, nextDisplayCaret } = replaceRawRangeByDisplayOffsets(
+      value,
+      start,
+      end,
+      ""
+    );
+    pendingCaretRef.current = nextDisplayCaret;
+    onChange(nextRaw);
   };
 
   return (
@@ -247,7 +320,9 @@ export const SearchBar: React.FC<SearchBarProps> = ({
                   clipboardPreview.isMono ? " is-mono" : ""
                 }`}
               >
-                {clipboardPreview.text}
+                {clipboardPreview.isEmpty
+                  ? "(空白文本)"
+                  : renderInlineWhitespace(clipboardPreview.rawText)}
               </span>
             </button>
           ) : clipboardPreview.kind === "image" ? (
@@ -316,31 +391,50 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         </div>
       )}
 
-      <input
-        ref={inputRef}
-        type="text"
-        className="search-input"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        onCompositionStart={(e) =>
-          onCompositionChange?.(true, (e.target as HTMLInputElement).value)
-        }
-        onCompositionEnd={(e) =>
-          onCompositionChange?.(false, (e.target as HTMLInputElement).value)
-        }
-        onKeyDown={handleInputKeyDown}
-        onPaste={handleInputPaste}
-        placeholder={
-          dockedPlugin
-            ? dockedPlugin.placeholder
-            : clipboardAttachment !== null
-            ? "输入关键词筛选，或回车执行"
-            : "搜索应用、插件或命令"
-        }
-        autoFocus
-        spellCheck={false}
-        autoComplete="off"
-      />
+      <div className={`search-input-wrap${showWhitespaceOverlay ? " has-overlay" : ""}`}>
+        {showWhitespaceOverlay && (
+          <div ref={mirrorRef} className="search-input-mirror" aria-hidden="true">
+            {renderInlineWhitespace(value)}
+          </div>
+        )}
+        <input
+          ref={inputRef}
+          type="text"
+          className="search-input"
+          value={displayValue}
+          onChange={(e) => onChange(applyDisplayEditToRaw(value, e.target.value))}
+          onCompositionStart={(e) =>
+            onCompositionChange?.(
+              true,
+              applyDisplayEditToRaw(value, (e.target as HTMLInputElement).value)
+            )
+          }
+          onCompositionEnd={(e) =>
+            onCompositionChange?.(
+              false,
+              applyDisplayEditToRaw(value, (e.target as HTMLInputElement).value)
+            )
+          }
+          onKeyDown={handleInputKeyDown}
+          onKeyUp={syncMirrorScroll}
+          onMouseUp={syncMirrorScroll}
+          onSelect={syncMirrorScroll}
+          onScroll={syncMirrorScroll}
+          onPaste={handleInputPaste}
+          onCopy={handleInputCopy}
+          onCut={handleInputCut}
+          placeholder={
+            dockedPlugin
+              ? dockedPlugin.placeholder
+              : clipboardAttachment !== null
+              ? "输入关键词筛选，或回车执行"
+              : "搜索应用、插件或命令"
+          }
+          autoFocus
+          spellCheck={false}
+          autoComplete="off"
+        />
+      </div>
 
       {value.length > 0 && (
         <button

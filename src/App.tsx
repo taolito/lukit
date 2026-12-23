@@ -11,6 +11,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
+import { toDisplayText } from "./utils/whitespaceText";
 import { CompactTileGrid, seedIconCache, trimIconCache } from "./components/CompactTileGrid";
 import {
   PluginHostView,
@@ -443,19 +444,18 @@ export function App() {
       );
       if (!nextAttachment) return;
       if (nextAttachment.kind === "text") {
-        const flattened = nextAttachment.text.replace(/\r?\n/g, " ");
-        setQuery((prev) => {
-          const next = prev ? `${prev}${flattened}` : flattened;
-          setCommittedQuery(next);
-          return next;
-        });
+        const rawText = nextAttachment.text;
+        const next = queryRef.current ? `${queryRef.current}${rawText}` : rawText;
+        setQuery(next);
+        setCommittedQuery(next);
+        scheduleInputFocus({ caretPos: toDisplayText(next).length });
       } else {
         setClipboardAttachment(nextAttachment);
       }
     } catch (err) {
       console.error("[lukit] read_clipboard_attachment failed:", err);
     }
-  }, []);
+  }, [scheduleInputFocus]);
 
   const refreshStats = useCallback(async () => {
     try {
@@ -903,14 +903,14 @@ export function App() {
   const handleSplitClipboardAttachment = useCallback(() => {
     const attached = clipboardAttachmentRef.current;
     if (attached === null || attached.kind !== "text") return;
-    const flattened = attached.text.replace(/\r?\n/g, " ");
+    const rawText = attached.text;
     const current = queryRef.current;
-    const combined = current ? `${flattened} ${current}` : flattened;
+    const combined = current ? `${rawText} ${current}` : rawText;
     setClipboardAttachment(null);
     setQuery(combined);
     setCommittedQuery(combined);
-    scheduleInputFocus({ caretPos: combined.length });
-  }, []);
+    scheduleInputFocus({ caretPos: toDisplayText(combined).length });
+  }, [scheduleInputFocus]);
 
   const handleClearClipboardAttachment = useCallback(() => {
     setClipboardAttachment(null);
