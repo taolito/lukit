@@ -200,11 +200,55 @@ export interface SetHostInputOptions {
   silent?: boolean;
 }
 
+export type HostForwardKey =
+  | "ArrowUp"
+  | "ArrowDown"
+  | "Tab"
+  | "PageUp"
+  | "PageDown";
+
+export interface HostInputModifiers {
+  ctrl: boolean;
+  meta: boolean;
+  shift: boolean;
+  alt: boolean;
+}
+
+export interface HostInputSubmitEvent {
+  /** 提交时宿主顶部输入框的实时文本 */
+  value: string;
+  /** 单调递增提交序号 */
+  seq: number;
+  /** 提交时的修饰键状态 */
+  modifiers: HostInputModifiers;
+  featureCode: string | null;
+  pluginId: string | null;
+  timestamp: number;
+}
+
+export interface HostInputKeyEvent {
+  /** 命中的转发按键名 */
+  key: HostForwardKey | string;
+  /** 物理按键 code（如 ArrowDown、Tab） */
+  code: string;
+  /** 按键发生时宿主顶部输入框的实时文本 */
+  value: string;
+  /** 按键发生时的修饰键状态 */
+  modifiers: HostInputModifiers;
+  /** 是否为长按自动重复事件 */
+  repeat: boolean;
+  featureCode: string | null;
+  pluginId: string | null;
+  timestamp: number;
+}
+
 export interface ConfigureHostInputOptions {
   /** 宿主推送输入前的防抖时长（毫秒，0 表示实时无防抖，范围 0..2000，null 恢复宿主默认 180ms） */
   debounceMs?: number | null;
   /** 是否在输入法（IME）组合过程中提前推送中间态（默认 false，null 恢复默认） */
   emitDuringComposition?: boolean | null;
+  /** 额外向插件转发的顶部搜索框按键白名单（默认 []，null 恢复默认） */
+  forwardKeys?: HostForwardKey[] | null;
 }
 
 export interface SetHostHeightOptions {
@@ -526,6 +570,8 @@ export function createLukitClient(options: LukitClientOptions = {}) {
   let seq = 1;
   const pending = new Map<number, PendingCall>();
   const inputListeners = new Set<(value: string) => void>();
+  const inputSubmitListeners = new Set<(event: HostInputSubmitEvent) => void>();
+  const inputKeyDownListeners = new Set<(event: HostInputKeyEvent) => void>();
   const themeListeners = new Set<(theme: ThemeInfo) => void>();
   const routeListeners = new Set<(event: PluginRouteEvent) => void>();
 
@@ -548,6 +594,62 @@ export function createLukitClient(options: LukitClientOptions = {}) {
 
     if (msg.type === "lukit:input" && typeof msg.value === "string") {
       inputListeners.forEach((fn) => fn(msg.value));
+      return;
+    }
+
+    if (msg.type === "lukit:input-submit") {
+      const value =
+        typeof msg.value === "string"
+          ? msg.value
+          : typeof msg.text === "string"
+          ? msg.text
+          : "";
+      const rawMods =
+        msg.modifiers && typeof msg.modifiers === "object"
+          ? (msg.modifiers as Record<string, unknown>)
+          : {};
+      const submitEvent: HostInputSubmitEvent = {
+        value,
+        seq: typeof msg.seq === "number" ? msg.seq : 0,
+        modifiers: {
+          ctrl: Boolean(rawMods.ctrl),
+          meta: Boolean(rawMods.meta),
+          shift: Boolean(rawMods.shift),
+          alt: Boolean(rawMods.alt),
+        },
+        featureCode:
+          typeof msg.featureCode === "string" ? msg.featureCode : null,
+        pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+        timestamp:
+          typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
+      };
+      inputSubmitListeners.forEach((fn) => fn(submitEvent));
+      return;
+    }
+
+    if (msg.type === "lukit:input-keydown" && typeof msg.key === "string") {
+      const rawMods =
+        msg.modifiers && typeof msg.modifiers === "object"
+          ? (msg.modifiers as Record<string, unknown>)
+          : {};
+      const keyEvent: HostInputKeyEvent = {
+        key: msg.key,
+        code: typeof msg.code === "string" ? msg.code : "",
+        value: typeof msg.value === "string" ? msg.value : "",
+        modifiers: {
+          ctrl: Boolean(rawMods.ctrl),
+          meta: Boolean(rawMods.meta),
+          shift: Boolean(rawMods.shift),
+          alt: Boolean(rawMods.alt),
+        },
+        repeat: Boolean(msg.repeat),
+        featureCode:
+          typeof msg.featureCode === "string" ? msg.featureCode : null,
+        pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+        timestamp:
+          typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
+      };
+      inputKeyDownListeners.forEach((fn) => fn(keyEvent));
       return;
     }
 
@@ -788,12 +890,25 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         if (options.emitDuringComposition !== undefined) {
           payload.emitDuringComposition = options.emitDuringComposition;
         }
+        if (options.forwardKeys !== undefined) {
+          payload.forwardKeys = options.forwardKeys;
+        }
         window.parent.postMessage(payload, "*");
       },
       /** 订阅宿主顶部输入框实时输入（onInput 的语义化别名） */
       onChange(listener: (value: string) => void): () => void {
         inputListeners.add(listener);
         return () => inputListeners.delete(listener);
+      },
+      /** 订阅宿主顶部输入框按下 Enter（含修饰键）的提交事件 */
+      onSubmit(listener: (event: HostInputSubmitEvent) => void): () => void {
+        inputSubmitListeners.add(listener);
+        return () => inputSubmitListeners.delete(listener);
+      },
+      /** 订阅宿主顶部输入框按需转发的按键事件（需通过 configure({ forwardKeys }) 声明） */
+      onKeyDown(listener: (event: HostInputKeyEvent) => void): () => void {
+        inputKeyDownListeners.add(listener);
+        return () => inputKeyDownListeners.delete(listener);
       },
     },
 
@@ -811,6 +926,8 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       });
       pending.clear();
       inputListeners.clear();
+      inputSubmitListeners.clear();
+      inputKeyDownListeners.clear();
       themeListeners.clear();
       routeListeners.clear();
     },
