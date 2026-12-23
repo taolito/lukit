@@ -199,6 +199,8 @@ pub fn open_plugin_settings_page(
         version: manifest.version.clone(),
         entry_url: build_plugin_entry_url(&manifest.id, settings_entry),
         icon_url,
+        placeholder: Some(format!("搜索 {} 设置", manifest.name)),
+        seed_input_from_attachment: Some("none".to_string()),
         permissions: manifest.permissions.clone(),
     })
 }

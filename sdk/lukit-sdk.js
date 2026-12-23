@@ -1,624 +1,629 @@
 /**
- * @taolito/lukit-plugin-sdk — Lukit 沙箱插件客户端 SDK（零构建浏览器版 JS）
+ * @taolito/lukit-plugin-sdk — Lukit 沙箱插件客户端 SDK（零构建浏览器版 JS，Protocol v2）
+ * Auto-generated from sdk/lukit-sdk.ts by scripts/build-browser.mjs. Do not edit manually.
  *
  * 用法（无需打包器，直接在插件 index.html 中引入）：
  *   <script src="lukit-sdk.js"></script>
  *   <script>
  *     const lukit = window.LukitSDK.createClient();
- *     lukit.onThemeChange((t) => console.log(t));
- *     lukit.clipboard.read().then(({ text }) => console.log(text));
+ *     lukit.onEnter((ev) => console.log(ev));
  *   </script>
  */
 (function (globalScope) {
-  function createClient(options) {
-    const opts = options || {};
-    const defaultTimeoutMs =
-      typeof opts.defaultTimeoutMs === "number" ? opts.defaultTimeoutMs : 30000;
-    const bindEscapeKey =
-      typeof opts.bindEscapeKey === "boolean" ? opts.bindEscapeKey : true;
-
+"use strict";
+/**
+ * @taolito/lukit-plugin-sdk — Lukit 沙箱插件客户端 SDK（TypeScript）
+ *
+ * 零外部依赖，封装与 Lukit 宿主（PluginHostView + Rust 权限网关）之间的
+ * postMessage 通信协议，完整覆盖 P0 / P1 / P2-P3 全部宿主能力。
+ */
+const LUKIT_PROTOCOL_VERSION = 2;
+/**
+ * 创建强类型的 Lukit 插件客户端实例。
+ */
+function createLukitClient(options = {}) {
+    const defaultTimeoutMs = options.defaultTimeoutMs ?? 30000;
+    const bindEscapeKey = options.bindEscapeKey ?? true;
     let seq = 1;
+    let clientOpSeq = 1;
+    let lastAppliedInputRev = 0;
+    let lastEnterEvent = null;
     const pending = new Map();
+    const enterListeners = new Set();
     const inputListeners = new Set();
     const inputSubmitListeners = new Set();
     const inputKeyDownListeners = new Set();
     const themeListeners = new Set();
     const routeListeners = new Set();
-
-    function onMessage(event) {
-      const msg = event.data;
-      if (!msg || typeof msg !== "object") return;
-
-      if (msg.type === "lukit:response" && typeof msg.reqId === "number") {
-        const entry = pending.get(msg.reqId);
-        if (!entry) return;
-        pending.delete(msg.reqId);
-        if (entry.timer) clearTimeout(entry.timer);
-        if (msg.ok) {
-          entry.resolve(msg.data);
-        } else {
-          entry.reject(new Error(String(msg.error || "Lukit host call failed")));
-        }
-        return;
-      }
-
-      if (msg.type === "lukit:input" && typeof msg.value === "string") {
-        inputListeners.forEach(function (fn) {
-          fn(msg.value);
-        });
-        return;
-      }
-
-      if (msg.type === "lukit:input-submit") {
-        var submitVal =
-          typeof msg.value === "string"
-            ? msg.value
-            : typeof msg.text === "string"
-            ? msg.text
-            : "";
-        var rawSubmitMods =
-          msg.modifiers && typeof msg.modifiers === "object"
-            ? msg.modifiers
-            : {};
-        var submitEvent = {
-          value: submitVal,
-          seq: typeof msg.seq === "number" ? msg.seq : 0,
-          modifiers: {
-            ctrl: Boolean(rawSubmitMods.ctrl),
-            meta: Boolean(rawSubmitMods.meta),
-            shift: Boolean(rawSubmitMods.shift),
-            alt: Boolean(rawSubmitMods.alt),
-          },
-          featureCode:
-            typeof msg.featureCode === "string" ? msg.featureCode : null,
-          pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
-          timestamp:
-            typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
-        };
-        inputSubmitListeners.forEach(function (fn) {
-          fn(submitEvent);
-        });
-        return;
-      }
-
-      if (msg.type === "lukit:input-keydown" && typeof msg.key === "string") {
-        var rawKeyMods =
-          msg.modifiers && typeof msg.modifiers === "object"
-            ? msg.modifiers
-            : {};
-        var keyEvent = {
-          key: msg.key,
-          code: typeof msg.code === "string" ? msg.code : "",
-          value: typeof msg.value === "string" ? msg.value : "",
-          modifiers: {
-            ctrl: Boolean(rawKeyMods.ctrl),
-            meta: Boolean(rawKeyMods.meta),
-            shift: Boolean(rawKeyMods.shift),
-            alt: Boolean(rawKeyMods.alt),
-          },
-          repeat: Boolean(msg.repeat),
-          featureCode:
-            typeof msg.featureCode === "string" ? msg.featureCode : null,
-          pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
-          timestamp:
-            typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
-        };
-        inputKeyDownListeners.forEach(function (fn) {
-          fn(keyEvent);
-        });
-        return;
-      }
-
-      if (msg.type === "lukit:theme") {
-        const theme = {
-          theme: msg.theme === "light" ? "light" : "dark",
-          resolvedTheme: msg.resolvedTheme === "light" ? "light" : "dark",
-          material: msg.material === "acrylic" ? "acrylic" : "mica",
-          accent: typeof msg.accent === "string" ? msg.accent : "#68c6f8",
-        };
-        themeListeners.forEach(function (fn) {
-          fn(theme);
-        });
-        return;
-      }
-
-      if (msg.type === "lukit:route") {
-        const params =
-          msg.params && typeof msg.params === "object" ? msg.params : {};
-        const routeEvent = {
-          route: typeof msg.route === "string" ? msg.route : "",
-          params: params,
-          pageId: typeof params.pageId === "string" ? params.pageId : undefined,
-        };
-        routeListeners.forEach(function (fn) {
-          fn(routeEvent);
-        });
-      }
-    }
-
-    function isStandalone() {
-      return typeof globalScope.__lukitNativeInvoke === "function";
-    }
-
-    function onKeyDown(event) {
-      if (event.key === "Escape") {
-        if (isStandalone()) {
-          var ctx = globalScope.__LUKIT_STANDALONE__ || {};
-          globalScope
-            .__lukitNativeInvoke("window.close", { label: ctx.label })
-            .catch(function () {});
-        } else {
-          globalScope.parent.postMessage({ type: "lukit:escape" }, "*");
-        }
-      }
-    }
-
-    if (typeof globalScope.addEventListener === "function") {
-      globalScope.addEventListener("message", onMessage);
-      if (bindEscapeKey) {
-        globalScope.addEventListener("keydown", onKeyDown);
-      }
-    }
-
-    function invoke(action, payload, timeoutMs) {
-      if (isStandalone()) {
-        return globalScope.__lukitNativeInvoke(action, payload || {});
-      }
-      return new Promise(function (resolve, reject) {
-        const reqId = seq++;
-        const isInteractive =
-          action === "dialog.openFile" ||
-          action === "dialog.saveFile" ||
-          action === "secrets.requestInput" ||
-          action === "screen.capture";
-        const effectiveTimeout =
-          typeof timeoutMs === "number"
-            ? timeoutMs
-            : isInteractive
-              ? 0
-              : defaultTimeoutMs;
-
-        const entry = { resolve: resolve, reject: reject, timer: null };
-        if (effectiveTimeout > 0) {
-          entry.timer = setTimeout(function () {
-            pending.delete(reqId);
-            reject(
-              new Error(
-                "Lukit invoke timeout (" + effectiveTimeout + "ms): " + action
-              )
-            );
-          }, effectiveTimeout);
-        }
-        pending.set(reqId, entry);
-
-        globalScope.parent.postMessage(
-          {
-            type: "lukit:invoke",
-            reqId: reqId,
-            action: action,
-            payload: payload || {},
-          },
-          "*"
-        );
-      });
-    }
-
-    return {
-      invoke: invoke,
-      getWindowContext: function () {
-        if (isStandalone() && globalScope.__LUKIT_STANDALONE__) {
-          return {
-            standalone: true,
-            pluginId: globalScope.__LUKIT_STANDALONE__.pluginId,
-            featureCode: globalScope.__LUKIT_STANDALONE__.featureCode,
-            label: globalScope.__LUKIT_STANDALONE__.label,
-            mode: globalScope.__LUKIT_STANDALONE__.mode,
-          };
-        }
-        return { standalone: false };
-      },
-      escape: function () {
-        if (isStandalone()) {
-          var ctx = globalScope.__LUKIT_STANDALONE__ || {};
-          globalScope
-            .__lukitNativeInvoke("window.close", { label: ctx.label })
-            .catch(function () {});
-          return;
-        }
-        globalScope.parent.postMessage({ type: "lukit:escape" }, "*");
-      },
-      onInput: function (fn) {
-        inputListeners.add(fn);
-        return function () {
-          inputListeners.delete(fn);
-        };
-      },
-      onThemeChange: function (fn) {
-        themeListeners.add(fn);
-        return function () {
-          themeListeners.delete(fn);
-        };
-      },
-      onRouteChange: function (fn) {
-        routeListeners.add(fn);
-        return function () {
-          routeListeners.delete(fn);
-        };
-      },
-      input: {
-        set: function (value, options) {
-          if (isStandalone() || !globalScope.parent) return;
-          var opts = options || {};
-          globalScope.parent.postMessage(
-            {
-              type: "lukit:set-input",
-              value: value == null ? "" : String(value),
-              focus: Boolean(opts.focus),
-              select: Boolean(opts.select),
-              silent: Boolean(opts.silent),
-            },
-            "*"
-          );
-        },
-        clear: function (options) {
-          if (isStandalone() || !globalScope.parent) return;
-          var opts = options || {};
-          globalScope.parent.postMessage(
-            {
-              type: "lukit:set-input",
-              value: "",
-              focus: Boolean(opts.focus),
-              silent: Boolean(opts.silent),
-            },
-            "*"
-          );
-        },
-        focus: function (options) {
-          if (isStandalone() || !globalScope.parent) return;
-          var opts = options || {};
-          globalScope.parent.postMessage(
-            {
-              type: "lukit:input-control",
-              action: "focus",
-              select: Boolean(opts.select),
-            },
-            "*"
-          );
-        },
-        blur: function () {
-          if (isStandalone() || !globalScope.parent) return;
-          globalScope.parent.postMessage(
-            {
-              type: "lukit:input-control",
-              action: "blur",
-            },
-            "*"
-          );
-        },
-        setPlaceholder: function (placeholder) {
-          if (isStandalone() || !globalScope.parent) return;
-          globalScope.parent.postMessage(
-            {
-              type: "lukit:input-control",
-              action: "set-placeholder",
-              placeholder: placeholder == null ? null : String(placeholder),
-            },
-            "*"
-          );
-        },
-        configure: function (options) {
-          if (isStandalone() || !globalScope.parent) return;
-          var opts = options || {};
-          var payload = {
-            type: "lukit:input-control",
-            action: "configure",
-          };
-          if (opts.debounceMs !== undefined) {
-            payload.debounceMs = opts.debounceMs;
-          }
-          if (opts.emitDuringComposition !== undefined) {
-            payload.emitDuringComposition = opts.emitDuringComposition;
-          }
-          if (opts.forwardKeys !== undefined) {
-            payload.forwardKeys = opts.forwardKeys;
-          }
-          globalScope.parent.postMessage(payload, "*");
-        },
-        onChange: function (fn) {
-          inputListeners.add(fn);
-          return function () {
-            inputListeners.delete(fn);
-          };
-        },
-        onSubmit: function (fn) {
-          inputSubmitListeners.add(fn);
-          return function () {
-            inputSubmitListeners.delete(fn);
-          };
-        },
-        onKeyDown: function (fn) {
-          inputKeyDownListeners.add(fn);
-          return function () {
-            inputKeyDownListeners.delete(fn);
-          };
-        },
-      },
-      dispose: function () {
-        if (typeof globalScope.removeEventListener === "function") {
-          globalScope.removeEventListener("message", onMessage);
-          if (bindEscapeKey) {
-            globalScope.removeEventListener("keydown", onKeyDown);
-          }
-        }
-        pending.forEach(function (entry) {
-          if (entry.timer) clearTimeout(entry.timer);
-          entry.reject(new Error("Lukit client disposed"));
-        });
-        pending.clear();
-        inputListeners.clear();
-        inputSubmitListeners.clear();
-        inputKeyDownListeners.clear();
-        themeListeners.clear();
-        routeListeners.clear();
-      },
-      clipboard: {
-        read: function () {
-          return invoke("clipboard.read");
-        },
-        write: function (text) {
-          return invoke("clipboard.write", { text: text });
-        },
-        readImage: function () {
-          return invoke("clipboard.readImage");
-        },
-        writeImage: function (payload) {
-          return invoke("clipboard.writeImage", payload);
-        },
-        readFiles: function () {
-          return invoke("clipboard.readFiles");
-        },
-        writeFiles: function (paths) {
-          return invoke("clipboard.writeFiles", { paths: paths });
-        },
-      },
-      clipboardHistory: {
-        list: function (opts) {
-          return invoke("clipboardHistory.list", opts);
-        },
-        search: function (query, limit) {
-          return invoke("clipboardHistory.search", { query: query, limit: limit });
-        },
-        getImage: function (id, opts) {
-          var payload = { id: id };
-          if (opts && typeof opts === "object") {
-            if (typeof opts.full === "boolean") payload.full = opts.full;
-            if (typeof opts.fileIndex === "number") payload.fileIndex = opts.fileIndex;
-          }
-          return invoke("clipboardHistory.getImage", payload);
-        },
-        copy: function (id) {
-          return invoke("clipboardHistory.copy", { id: id });
-        },
-        pin: function (id, pinned) {
-          return invoke("clipboardHistory.pin", { id: id, pinned: pinned });
-        },
-        delete: function (id) {
-          return invoke("clipboardHistory.delete", { id: id });
-        },
-        clear: function (includePinned) {
-          return invoke("clipboardHistory.clear", { includePinned: includePinned });
-        },
-        paste: function (id) {
-          return invoke("clipboardHistory.paste", { id: id });
-        },
-      },
-      dialog: {
-        openFile: function (opts) {
-          return invoke("dialog.openFile", opts);
-        },
-        saveFile: function (opts) {
-          return invoke("dialog.saveFile", opts);
-        },
-      },
-      shell: {
-        openExternal: function (url) {
-          return invoke("shell.openExternal", { url: url });
-        },
-        revealInExplorer: function (path) {
-          return invoke("shell.revealInExplorer", { path: path });
-        },
-        exec: function (command, args) {
-          return invoke("shell.exec", { command: command, args: args });
-        },
-      },
-      http: {
-        fetch: function (opts) {
-          return invoke("http.fetch", opts);
-        },
-      },
-      ui: {
-        notify: function (message, durationMs) {
-          return invoke("ui.notify", { message: message, durationMs: durationMs });
-        },
-      },
-      theme: {
-        get: function () {
-          return invoke("theme.get");
-        },
-      },
-      window: {
-        open: function (opts) {
-          return invoke("window.open", opts);
-        },
-        close: function (label) {
-          return invoke("window.close", label ? { label: label } : {});
-        },
-        setBounds: function (bounds) {
-          return invoke("window.setBounds", bounds);
-        },
-        list: function () {
-          return invoke("window.list");
-        },
-        hide: function () {
-          return invoke("window.hide");
-        },
-        hideAndPaste: function (payload) {
-          return invoke("window.hideAndPaste", payload);
-        },
-        setHeight: function (height, options) {
-          if (isStandalone() || !globalScope.parent) return;
-          if (typeof height !== "number" || !isFinite(height)) return;
-          var opts = options || {};
-          globalScope.parent.postMessage(
-            {
-              type: "lukit:resize",
-              height: Math.ceil(height),
-              mode: opts.mode === "window" ? "window" : "content",
-            },
-            "*"
-          );
-        },
-        resetHeight: function () {
-          if (isStandalone() || !globalScope.parent) return;
-          globalScope.parent.postMessage(
-            { type: "lukit:resize", reset: true },
-            "*"
-          );
-        },
-        observeAutoHeight: function (target, options) {
-          if (
-            isStandalone() ||
-            !globalScope.parent ||
-            typeof document === "undefined"
-          ) {
-            return function () {};
-          }
-          var el = target || document.body || document.documentElement;
-          if (!el) return function () {};
-          var opts = options || {};
-          var padding =
-            typeof opts.padding === "number" && isFinite(opts.padding)
-              ? opts.padding
-              : 0;
-          var lastSent = null;
-          var measureAndSend = function () {
-            var rectH = el.getBoundingClientRect().height;
-            var scrollH = el.scrollHeight;
-            var h = Math.max(0, Math.ceil(Math.max(rectH, scrollH) + padding));
-            if (typeof opts.minHeight === "number" && isFinite(opts.minHeight)) {
-              h = Math.max(Math.ceil(opts.minHeight), h);
-            }
-            if (typeof opts.maxHeight === "number" && isFinite(opts.maxHeight)) {
-              h = Math.min(Math.ceil(opts.maxHeight), h);
-            }
-            if (
-              lastSent !== null &&
-              !(h === 0 && lastSent !== 0) &&
-              !(lastSent === 0 && h !== 0) &&
-              Math.abs(h - lastSent) <= 1
-            ) {
-              return;
-            }
-            lastSent = h;
-            globalScope.parent.postMessage(
-              { type: "lukit:resize", height: h, mode: "content" },
-              "*"
-            );
-          };
-          measureAndSend();
-          if (typeof ResizeObserver === "undefined") {
-            return function () {};
-          }
-          var ro = new ResizeObserver(function () {
-            measureAndSend();
-          });
-          ro.observe(el);
-          return function () {
-            ro.disconnect();
-          };
-        },
-      },
-      storage: {
-        writeBlob: function (payload) {
-          return invoke("storage.writeBlob", payload);
-        },
-        readBlob: function (key) {
-          return invoke("storage.readBlob", { key: key });
-        },
-        deleteBlob: function (key) {
-          return invoke("storage.deleteBlob", { key: key });
-        },
-        listBlobs: function () {
-          return invoke("storage.listBlobs");
-        },
-      },
-      screen: {
-        capture: function (opts) {
-          return invoke("screen.capture", opts);
-        },
-      },
-      secrets: {
-        requestInput: function (opts) {
-          return invoke("secrets.requestInput", opts);
-        },
-        list: function () {
-          return invoke("secrets.list");
-        },
-        delete: function (key) {
-          return invoke("secrets.delete", { key: key });
-        },
-        get: function (key) {
-          return invoke("secrets.get", { key: key });
-        },
-      },
-      sidecar: {
-        invoke: function (method, params) {
-          return invoke("sidecar.invoke", { method: method, params: params });
-        },
-      },
-      fs: {
-        read: function () {
-          return invoke("fs.read");
-        },
-        write: function (data) {
-          return invoke("fs.write", { data: data });
-        },
-      },
-      sync: {
-        read: function () {
-          return invoke("sync.read");
-        },
-        write: function (data, secretFields) {
-          return invoke("sync.write", { data: data, secretFields: secretFields });
-        },
-        delete: function () {
-          return invoke("sync.delete");
-        },
-        quota: function () {
-          return invoke("sync.quota");
-        },
-      },
-      shortcuts: {
-        list: function () {
-          return invoke("shortcuts.list");
-        },
-        bind: function (opts) {
-          return invoke("shortcuts.bind", opts || {});
-        },
-        unbind: function (opts) {
-          return invoke("shortcuts.unbind", opts || {});
-        },
-      },
-      crypto: {
-        encrypt: function (plaintext) {
-          return invoke("crypto.encrypt", { plaintext: plaintext });
-        },
-        decrypt: function (ciphertext) {
-          return invoke("crypto.decrypt", { ciphertext: ciphertext });
-        },
-      },
+    const lifecycleListeners = new Set();
+    const pinnedListeners = new Set();
+    const clipboardChangedListeners = new Set();
+    const postToHost = (payload) => {
+        window.parent.postMessage({ protocolVersion: LUKIT_PROTOCOL_VERSION, ...payload }, "*");
     };
-  }
+    const onMessage = (event) => {
+        if (typeof window !== "undefined" &&
+            window.parent !== window &&
+            event.source !== window.parent) {
+            return;
+        }
+        const msg = event.data;
+        if (!msg || typeof msg !== "object")
+            return;
+        if (msg.type === "lukit:response" && typeof msg.reqId === "number") {
+            const entry = pending.get(msg.reqId);
+            if (!entry)
+                return;
+            pending.delete(msg.reqId);
+            if (entry.timer)
+                clearTimeout(entry.timer);
+            if (msg.ok) {
+                entry.resolve(msg.data);
+            }
+            else {
+                entry.reject(new Error(String(msg.error ?? "Lukit host call failed")));
+            }
+            return;
+        }
+        if (msg.type === "lukit:enter") {
+            const inputObj = msg.input && typeof msg.input === "object"
+                ? msg.input
+                : {};
+            const inputRev = typeof inputObj.rev === "number" ? inputObj.rev : 0;
+            if (inputRev > lastAppliedInputRev) {
+                lastAppliedInputRev = inputRev;
+            }
+            const themeObj = msg.theme && typeof msg.theme === "object"
+                ? msg.theme
+                : {};
+            const enterEvent = {
+                protocolVersion: typeof msg.protocolVersion === "number"
+                    ? msg.protocolVersion
+                    : LUKIT_PROTOCOL_VERSION,
+                enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : "",
+                featureCode: typeof msg.featureCode === "string" ? msg.featureCode : "",
+                name: typeof msg.name === "string" ? msg.name : "",
+                version: typeof msg.version === "string" ? msg.version : "",
+                route: typeof msg.route === "string" ? msg.route : null,
+                params: msg.params ?? null,
+                attachment: msg.attachment ?? null,
+                attachmentSeq: typeof msg.attachmentSeq === "number" ? msg.attachmentSeq : null,
+                input: {
+                    value: typeof inputObj.value === "string" ? inputObj.value : "",
+                    rev: inputRev,
+                    source: typeof inputObj.source === "string"
+                        ? inputObj.source
+                        : "enter",
+                },
+                theme: {
+                    theme: themeObj.theme === "light" ? "light" : "dark",
+                    resolvedTheme: themeObj.resolvedTheme === "light" ? "light" : "dark",
+                    material: themeObj.material === "acrylic" ? "acrylic" : "mica",
+                    accent: typeof themeObj.accent === "string" ? themeObj.accent : "#68c6f8",
+                },
+                visible: Boolean(msg.visible),
+                pinned: Boolean(msg.pinned),
+                standalone: Boolean(msg.standalone),
+            };
+            lastEnterEvent = enterEvent;
+            enterListeners.forEach((fn) => fn(enterEvent));
+            return;
+        }
+        if (msg.type === "lukit:input" && typeof msg.value === "string") {
+            const rev = typeof msg.rev === "number" ? msg.rev : 0;
+            if (rev > 0 && rev <= lastAppliedInputRev) {
+                return;
+            }
+            if (rev > lastAppliedInputRev) {
+                lastAppliedInputRev = rev;
+            }
+            const meta = {
+                rev,
+                source: typeof msg.source === "string"
+                    ? msg.source
+                    : "user",
+                enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+                featureCode: typeof msg.featureCode === "string" ? msg.featureCode : null,
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+            };
+            inputListeners.forEach((fn) => fn(msg.value, meta));
+            return;
+        }
+        if (msg.type === "lukit:input-submit") {
+            const value = typeof msg.value === "string" ? msg.value : "";
+            const rawMods = msg.modifiers && typeof msg.modifiers === "object"
+                ? msg.modifiers
+                : {};
+            const submitEvent = {
+                value,
+                seq: typeof msg.seq === "number" ? msg.seq : 0,
+                inputRev: typeof msg.inputRev === "number" ? msg.inputRev : 0,
+                enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+                modifiers: {
+                    ctrl: Boolean(rawMods.ctrl),
+                    meta: Boolean(rawMods.meta),
+                    shift: Boolean(rawMods.shift),
+                    alt: Boolean(rawMods.alt),
+                },
+                featureCode: typeof msg.featureCode === "string" ? msg.featureCode : null,
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+                timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
+            };
+            inputSubmitListeners.forEach((fn) => fn(submitEvent));
+            return;
+        }
+        if (msg.type === "lukit:input-keydown" && typeof msg.key === "string") {
+            const rawMods = msg.modifiers && typeof msg.modifiers === "object"
+                ? msg.modifiers
+                : {};
+            const keyEvent = {
+                key: msg.key,
+                code: typeof msg.code === "string" ? msg.code : "",
+                value: typeof msg.value === "string" ? msg.value : "",
+                inputRev: typeof msg.inputRev === "number" ? msg.inputRev : 0,
+                enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+                modifiers: {
+                    ctrl: Boolean(rawMods.ctrl),
+                    meta: Boolean(rawMods.meta),
+                    shift: Boolean(rawMods.shift),
+                    alt: Boolean(rawMods.alt),
+                },
+                repeat: Boolean(msg.repeat),
+                featureCode: typeof msg.featureCode === "string" ? msg.featureCode : null,
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+                timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
+            };
+            inputKeyDownListeners.forEach((fn) => fn(keyEvent));
+            return;
+        }
+        if (msg.type === "lukit:theme") {
+            const theme = {
+                theme: msg.theme === "light" ? "light" : "dark",
+                resolvedTheme: msg.resolvedTheme === "light" ? "light" : "dark",
+                material: msg.material === "acrylic" ? "acrylic" : "mica",
+                accent: typeof msg.accent === "string" ? msg.accent : "#68c6f8",
+            };
+            themeListeners.forEach((fn) => fn(theme));
+            return;
+        }
+        if (msg.type === "lukit:route") {
+            const params = msg.params && typeof msg.params === "object"
+                ? msg.params
+                : {};
+            const routeEvent = {
+                route: typeof msg.route === "string" ? msg.route : "",
+                params,
+                pageId: typeof params.pageId === "string" ? params.pageId : undefined,
+                enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+            };
+            routeListeners.forEach((fn) => fn(routeEvent));
+            return;
+        }
+        if (msg.type === "lukit:lifecycle") {
+            const evt = {
+                state: msg.state === "shown" ? "shown" : "hidden",
+                reason: typeof msg.reason === "string" ? msg.reason : "",
+                pinned: Boolean(msg.pinned),
+                enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+                featureCode: typeof msg.featureCode === "string" ? msg.featureCode : null,
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+            };
+            lifecycleListeners.forEach((fn) => fn(evt));
+            return;
+        }
+        if (msg.type === "lukit:pinned-changed") {
+            const evt = {
+                pinned: Boolean(msg.pinned),
+                enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+            };
+            pinnedListeners.forEach((fn) => fn(evt));
+            return;
+        }
+        if (msg.type === "lukit:clipboard-changed") {
+            const evt = {
+                id: typeof msg.id === "string" ? msg.id : null,
+                kind: typeof msg.kind === "string" ? msg.kind : null,
+                updatedAt: typeof msg.updatedAt === "number" ? msg.updatedAt : Date.now(),
+            };
+            clipboardChangedListeners.forEach((fn) => fn(evt));
+        }
+    };
+    const getStandaloneBridge = () => {
+        if (typeof window === "undefined")
+            return null;
+        const w = window;
+        return typeof w.__lukitNativeInvoke === "function" ? w : null;
+    };
+    const onKeyDown = (event) => {
+        if (event.key === "Escape") {
+            const bridge = getStandaloneBridge();
+            if (bridge?.__lukitNativeInvoke) {
+                bridge
+                    .__lukitNativeInvoke("window.close", {
+                    label: bridge.__LUKIT_STANDALONE__?.label,
+                })
+                    .catch(() => { });
+            }
+            else {
+                postToHost({ type: "lukit:escape" });
+            }
+        }
+    };
+    if (typeof window !== "undefined") {
+        window.addEventListener("message", onMessage);
+        if (bindEscapeKey) {
+            window.addEventListener("keydown", onKeyDown);
+        }
+    }
+    function invoke(action, payload, timeoutMs) {
+        const bridge = getStandaloneBridge();
+        if (bridge?.__lukitNativeInvoke) {
+            return bridge.__lukitNativeInvoke(action, payload ?? {});
+        }
+        return new Promise((resolve, reject) => {
+            const reqId = seq++;
+            // 交互式弹窗（文件选择、凭证录入、交互截图）默认不强制超时
+            const isInteractive = action === "dialog.openFile" ||
+                action === "dialog.saveFile" ||
+                action === "secrets.requestInput" ||
+                action === "screen.capture";
+            const effectiveTimeout = timeoutMs ?? (isInteractive ? 0 : defaultTimeoutMs);
+            const entry = {
+                resolve: resolve,
+                reject,
+            };
+            if (effectiveTimeout > 0) {
+                entry.timer = setTimeout(() => {
+                    pending.delete(reqId);
+                    reject(new Error(`Lukit invoke timeout (${effectiveTimeout}ms): ${action}`));
+                }, effectiveTimeout);
+            }
+            pending.set(reqId, entry);
+            postToHost({
+                type: "lukit:invoke",
+                reqId,
+                action,
+                payload: payload ?? {},
+            });
+        });
+    }
+    return {
+        invoke,
+        /** 获取当前运行上下文（停靠 iframe 还是独立窗口） */
+        getWindowContext() {
+            const bridge = getStandaloneBridge();
+            if (bridge?.__LUKIT_STANDALONE__) {
+                return {
+                    standalone: true,
+                    pluginId: bridge.__LUKIT_STANDALONE__.pluginId,
+                    featureCode: bridge.__LUKIT_STANDALONE__.featureCode,
+                    label: bridge.__LUKIT_STANDALONE__.label,
+                    mode: bridge.__LUKIT_STANDALONE__.mode,
+                };
+            }
+            return { standalone: false };
+        },
+        /** 通知宿主退出当前插件并返回主搜索框（在独立窗口内则关闭当前独立窗口） */
+        escape() {
+            const bridge = getStandaloneBridge();
+            if (bridge?.__lukitNativeInvoke) {
+                bridge
+                    .__lukitNativeInvoke("window.close", {
+                    label: bridge.__LUKIT_STANDALONE__?.label,
+                })
+                    .catch(() => { });
+                return;
+            }
+            postToHost({ type: "lukit:escape" });
+        },
+        /** 订阅宿主原子进入/重入事件（lukit:enter），默认回放最近一次已缓存的进入快照 */
+        onEnter(listener, opts) {
+            enterListeners.add(listener);
+            if (opts?.replayLatest !== false && lastEnterEvent !== null) {
+                listener(lastEnterEvent);
+            }
+            return () => enterListeners.delete(listener);
+        },
+        /** 订阅主搜索框透传给插件的实时输入 */
+        onInput(listener) {
+            inputListeners.add(listener);
+            return () => inputListeners.delete(listener);
+        },
+        /** 订阅宿主生命周期可见性变化（lukit:lifecycle） */
+        onLifecycle(listener) {
+            lifecycleListeners.add(listener);
+            return () => lifecycleListeners.delete(listener);
+        },
+        /** 订阅宿主钉住状态变化（lukit:pinned-changed） */
+        onPinnedChange(listener) {
+            pinnedListeners.add(listener);
+            return () => pinnedListeners.delete(listener);
+        },
+        /** 订阅系统剪贴板变更推送（需 clipboardHistory.read 权限） */
+        onClipboardChange(listener) {
+            clipboardChangedListeners.add(listener);
+            return () => clipboardChangedListeners.delete(listener);
+        },
+        /** 订阅宿主主题（dark/light、mica/acrylic、accent）变化 */
+        onThemeChange(listener) {
+            themeListeners.add(listener);
+            return () => themeListeners.delete(listener);
+        },
+        /** 订阅宿主通过快捷键或深链下发的页面路由切换事件（lukit:route） */
+        onRouteChange(listener) {
+            routeListeners.add(listener);
+            return () => routeListeners.delete(listener);
+        },
+        /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
+        input: {
+            /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
+            set(value, options) {
+                if (typeof window === "undefined" || getStandaloneBridge())
+                    return;
+                postToHost({
+                    type: "lukit:input-control",
+                    action: "set",
+                    value: String(value ?? ""),
+                    baseRev: lastAppliedInputRev,
+                    clientOpId: clientOpSeq++,
+                    focus: Boolean(options?.focus),
+                    select: Boolean(options?.select),
+                    silent: Boolean(options?.silent),
+                });
+            },
+            /** 清空宿主顶部输入框内容 */
+            clear(options) {
+                if (typeof window === "undefined" || getStandaloneBridge())
+                    return;
+                postToHost({
+                    type: "lukit:input-control",
+                    action: "clear",
+                    value: "",
+                    baseRev: lastAppliedInputRev,
+                    clientOpId: clientOpSeq++,
+                    focus: Boolean(options?.focus),
+                    silent: Boolean(options?.silent),
+                });
+            },
+            /** 聚焦宿主顶部输入框（可选全选） */
+            focus(options) {
+                if (typeof window === "undefined" || getStandaloneBridge())
+                    return;
+                postToHost({
+                    type: "lukit:input-control",
+                    action: "focus",
+                    select: Boolean(options?.select),
+                });
+            },
+            /** 使宿主顶部输入框失焦 */
+            blur() {
+                if (typeof window === "undefined" || getStandaloneBridge())
+                    return;
+                postToHost({
+                    type: "lukit:input-control",
+                    action: "blur",
+                });
+            },
+            /** 自定义当前插件停靠态下宿主输入框的占位提示（传 null 恢复默认） */
+            setPlaceholder(placeholder) {
+                if (typeof window === "undefined" || getStandaloneBridge())
+                    return;
+                postToHost({
+                    type: "lukit:input-control",
+                    action: "set-placeholder",
+                    placeholder,
+                });
+            },
+            /** 配置当前停靠插件的宿主输入派发策略（防抖时长、IME 组合态过滤） */
+            configure(options) {
+                if (typeof window === "undefined" || getStandaloneBridge())
+                    return;
+                const payload = {
+                    type: "lukit:input-control",
+                    action: "configure",
+                };
+                if (options.debounceMs !== undefined) {
+                    payload.debounceMs = options.debounceMs;
+                }
+                if (options.emitDuringComposition !== undefined) {
+                    payload.emitDuringComposition = options.emitDuringComposition;
+                }
+                if (options.forwardKeys !== undefined) {
+                    payload.forwardKeys = options.forwardKeys;
+                }
+                postToHost(payload);
+            },
+            /** 订阅宿主顶部输入框实时输入（onInput 的语义化别名） */
+            onChange(listener) {
+                inputListeners.add(listener);
+                return () => inputListeners.delete(listener);
+            },
+            /** 订阅宿主顶部输入框按下 Enter（含修饰键）的提交事件 */
+            onSubmit(listener) {
+                inputSubmitListeners.add(listener);
+                return () => inputSubmitListeners.delete(listener);
+            },
+            /** 订阅宿主顶部输入框按需转发的按键事件（需通过 configure({ forwardKeys }) 声明） */
+            onKeyDown(listener) {
+                inputKeyDownListeners.add(listener);
+                return () => inputKeyDownListeners.delete(listener);
+            },
+        },
+        /** 释放监听器（单页插件卸载时调用） */
+        dispose() {
+            if (typeof window !== "undefined") {
+                window.removeEventListener("message", onMessage);
+                if (bindEscapeKey) {
+                    window.removeEventListener("keydown", onKeyDown);
+                }
+            }
+            pending.forEach((entry) => {
+                if (entry.timer)
+                    clearTimeout(entry.timer);
+                entry.reject(new Error("Lukit client disposed"));
+            });
+            pending.clear();
+            lastEnterEvent = null;
+            enterListeners.clear();
+            inputListeners.clear();
+            inputSubmitListeners.clear();
+            inputKeyDownListeners.clear();
+            themeListeners.clear();
+            routeListeners.clear();
+            lifecycleListeners.clear();
+            pinnedListeners.clear();
+            clipboardChangedListeners.clear();
+        },
+        clipboard: {
+            read: () => invoke("clipboard.read"),
+            write: (text) => invoke("clipboard.write", { text }),
+            readImage: () => invoke("clipboard.readImage"),
+            writeImage: (payload) => invoke("clipboard.writeImage", payload),
+            readFiles: () => invoke("clipboard.readFiles"),
+            writeFiles: (paths) => invoke("clipboard.writeFiles", { paths }),
+        },
+        clipboardHistory: {
+            list: (opts) => invoke("clipboardHistory.list", opts),
+            search: (query, limit) => invoke("clipboardHistory.search", { query, limit }),
+            getImage: (id, opts) => invoke("clipboardHistory.getImage", { id, ...opts }),
+            pin: (id, pinned) => invoke("clipboardHistory.pin", { id, pinned }),
+            delete: (id) => invoke("clipboardHistory.delete", { id }),
+            clear: (includePinned) => invoke("clipboardHistory.clear", { includePinned }),
+            copy: (id) => invoke("clipboardHistory.copy", { id }),
+            paste: (id) => invoke("clipboardHistory.paste", { id }),
+        },
+        dialog: {
+            openFile: (opts) => invoke("dialog.openFile", opts),
+            saveFile: (opts) => invoke("dialog.saveFile", opts),
+        },
+        shell: {
+            openExternal: (url) => invoke("shell.openExternal", { url }),
+            revealInExplorer: (path) => invoke("shell.revealInExplorer", { path }),
+            exec: (command, args) => invoke("shell.exec", { command, args }),
+        },
+        http: {
+            fetch: (opts) => invoke("http.fetch", opts),
+        },
+        ui: {
+            notify: (message, durationMs) => invoke("ui.notify", { message, durationMs }),
+        },
+        theme: {
+            get: () => invoke("theme.get"),
+        },
+        window: {
+            open: (opts) => invoke("window.open", opts),
+            close: (label) => invoke("window.close", label ? { label } : {}),
+            setBounds: (bounds) => invoke("window.setBounds", bounds),
+            list: () => invoke("window.list"),
+            hide: () => invoke("window.hide"),
+            hideAndPaste: (payload) => invoke("window.hideAndPaste", payload),
+            /** 动态调整当前停靠插件的宿主窗口高度（独立窗口模式下自动安全静默跳过） */
+            setHeight(height, options) {
+                if (typeof window === "undefined" || getStandaloneBridge())
+                    return;
+                if (!Number.isFinite(height))
+                    return;
+                postToHost({
+                    type: "lukit:resize",
+                    height: Math.ceil(height),
+                    mode: options?.mode === "window" ? "window" : "content",
+                });
+            },
+            /** 恢复当前停靠插件为宿主默认高度 */
+            resetHeight() {
+                if (typeof window === "undefined" || getStandaloneBridge())
+                    return;
+                postToHost({ type: "lukit:resize", reset: true });
+            },
+            /** 自动监听指定容器（默认 document.body）的高度变化并实时同步给宿主窗口 */
+            observeAutoHeight(target, options) {
+                if (typeof window === "undefined" ||
+                    typeof document === "undefined" ||
+                    getStandaloneBridge()) {
+                    return () => { };
+                }
+                const el = target ?? document.body ?? document.documentElement;
+                if (!el)
+                    return () => { };
+                const padding = typeof options?.padding === "number" && Number.isFinite(options.padding)
+                    ? options.padding
+                    : 0;
+                let lastSent = null;
+                const measureAndSend = () => {
+                    const rectH = el.getBoundingClientRect().height;
+                    const scrollH = el.scrollHeight;
+                    let h = Math.max(0, Math.ceil(Math.max(rectH, scrollH) + padding));
+                    if (typeof options?.minHeight === "number" &&
+                        Number.isFinite(options.minHeight)) {
+                        h = Math.max(Math.ceil(options.minHeight), h);
+                    }
+                    if (typeof options?.maxHeight === "number" &&
+                        Number.isFinite(options.maxHeight)) {
+                        h = Math.min(Math.ceil(options.maxHeight), h);
+                    }
+                    if (lastSent !== null &&
+                        !(h === 0 && lastSent !== 0) &&
+                        !(lastSent === 0 && h !== 0) &&
+                        Math.abs(h - lastSent) <= 1) {
+                        return;
+                    }
+                    lastSent = h;
+                    postToHost({ type: "lukit:resize", height: h, mode: "content" });
+                };
+                measureAndSend();
+                if (typeof ResizeObserver === "undefined") {
+                    return () => { };
+                }
+                const ro = new ResizeObserver(() => measureAndSend());
+                ro.observe(el);
+                return () => ro.disconnect();
+            },
+        },
+        storage: {
+            writeBlob: (payload) => invoke("storage.writeBlob", payload),
+            readBlob: (key) => invoke("storage.readBlob", { key }),
+            deleteBlob: (key) => invoke("storage.deleteBlob", { key }),
+            listBlobs: () => invoke("storage.listBlobs"),
+        },
+        screen: {
+            capture: (opts) => invoke("screen.capture", opts),
+        },
+        secrets: {
+            requestInput: (opts) => invoke("secrets.requestInput", opts),
+            list: () => invoke("secrets.list"),
+            delete: (key) => invoke("secrets.delete", { key }),
+            get: (key) => invoke("secrets.get", { key }),
+        },
+        sidecar: {
+            invoke: (method, params) => invoke("sidecar.invoke", { method, params }),
+        },
+        fs: {
+            read: () => invoke("fs.read"),
+            write: (data) => invoke("fs.write", { data }),
+        },
+        sync: {
+            read: () => invoke("sync.read"),
+            write: (data, secretFields) => invoke("sync.write", { data, secretFields }),
+            delete: () => invoke("sync.delete"),
+            quota: () => invoke("sync.quota"),
+        },
+        shortcuts: {
+            list: () => invoke("shortcuts.list"),
+            bind: (opts) => invoke("shortcuts.bind", opts),
+            unbind: (opts) => invoke("shortcuts.unbind", opts ?? {}),
+        },
+        crypto: {
+            encrypt: (plaintext) => invoke("crypto.encrypt", { plaintext }),
+            decrypt: (ciphertext) => invoke("crypto.decrypt", { ciphertext }),
+        },
+    };
+}
 
-  globalScope.LukitSDK = { createClient: createClient };
+globalScope.LukitSDK = {
+  LUKIT_PROTOCOL_VERSION: LUKIT_PROTOCOL_VERSION,
+  createClient: createLukitClient,
+  createLukitClient: createLukitClient,
+};
 })(typeof window !== "undefined" ? window : globalThis);

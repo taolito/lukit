@@ -102,7 +102,7 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
     }
 }
 
-const IFRAME_ESCAPE_FORWARDER_SCRIPT: &str = r#"<script>(function(){if(window.__lukitEscBridge)return;window.__lukitEscBridge=1;if(window.parent&&window.parent!==window){window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing){window.parent.postMessage({type:'lukit:escape'},'*');}},false);}})();</script>"#;
+const IFRAME_ESCAPE_FORWARDER_SCRIPT: &str = r#"<script>(function(){if(window.__lukitEscBridge)return;window.__lukitEscBridge=1;if(window.parent&&window.parent!==window){window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing){window.parent.postMessage({protocolVersion:2,type:'lukit:escape'},'*');}},false);}})();</script>"#;
 
 fn inject_iframe_escape_forwarder(bytes: Vec<u8>) -> Vec<u8> {
     let Ok(html) = String::from_utf8(bytes) else {

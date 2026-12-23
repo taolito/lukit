@@ -189,6 +189,7 @@ export interface PluginRouteEvent {
   route: string;
   params: Record<string, unknown>;
   pageId?: string;
+  enterSeq: number;
 }
 
 export interface SetHostInputOptions {
@@ -207,6 +208,66 @@ export type HostForwardKey =
   | "PageUp"
   | "PageDown";
 
+export const LUKIT_PROTOCOL_VERSION = 2 as const;
+
+export type HostInputSource =
+  | "enter"
+  | "user"
+  | "attachment-seed"
+  | "submit-flush"
+  | "host-reset";
+
+export interface HostInputMeta {
+  rev: number;
+  source: HostInputSource;
+  enterSeq: number;
+  featureCode: string | null;
+  pluginId: string | null;
+}
+
+export interface HostEnterEvent {
+  protocolVersion: number;
+  enterSeq: number;
+  pluginId: string;
+  featureCode: string;
+  name: string;
+  version: string;
+  route: string | null;
+  params: unknown;
+  attachment: unknown;
+  attachmentSeq: number | null;
+  input: {
+    value: string;
+    rev: number;
+    source: HostInputSource;
+  };
+  theme: ThemeInfo;
+  visible: boolean;
+  pinned: boolean;
+  standalone: boolean;
+}
+
+export interface HostLifecycleEvent {
+  state: "shown" | "hidden";
+  reason: string;
+  pinned: boolean;
+  enterSeq: number;
+  featureCode: string | null;
+  pluginId: string | null;
+}
+
+export interface HostPinnedChangedEvent {
+  pinned: boolean;
+  enterSeq: number;
+  pluginId: string | null;
+}
+
+export interface HostClipboardChangedEvent {
+  id: string | null;
+  kind: string | null;
+  updatedAt: number;
+}
+
 export interface HostInputModifiers {
   ctrl: boolean;
   meta: boolean;
@@ -219,6 +280,10 @@ export interface HostInputSubmitEvent {
   value: string;
   /** 单调递增提交序号 */
   seq: number;
+  /** 宿主当前输入框版本号 */
+  inputRev: number;
+  /** 当前会话进入序号 */
+  enterSeq: number;
   /** 提交时的修饰键状态 */
   modifiers: HostInputModifiers;
   featureCode: string | null;
@@ -233,6 +298,10 @@ export interface HostInputKeyEvent {
   code: string;
   /** 按键发生时宿主顶部输入框的实时文本 */
   value: string;
+  /** 宿主当前输入框版本号 */
+  inputRev: number;
+  /** 当前会话进入序号 */
+  enterSeq: number;
   /** 按键发生时的修饰键状态 */
   modifiers: HostInputModifiers;
   /** 是否为长按自动重复事件 */
@@ -568,14 +637,35 @@ export function createLukitClient(options: LukitClientOptions = {}) {
   const bindEscapeKey = options.bindEscapeKey ?? true;
 
   let seq = 1;
+  let clientOpSeq = 1;
+  let lastAppliedInputRev = 0;
+  let lastEnterEvent: HostEnterEvent | null = null;
   const pending = new Map<number, PendingCall>();
-  const inputListeners = new Set<(value: string) => void>();
+  const enterListeners = new Set<(event: HostEnterEvent) => void>();
+  const inputListeners = new Set<(value: string, meta: HostInputMeta) => void>();
   const inputSubmitListeners = new Set<(event: HostInputSubmitEvent) => void>();
   const inputKeyDownListeners = new Set<(event: HostInputKeyEvent) => void>();
   const themeListeners = new Set<(theme: ThemeInfo) => void>();
   const routeListeners = new Set<(event: PluginRouteEvent) => void>();
+  const lifecycleListeners = new Set<(event: HostLifecycleEvent) => void>();
+  const pinnedListeners = new Set<(event: HostPinnedChangedEvent) => void>();
+  const clipboardChangedListeners = new Set<(event: HostClipboardChangedEvent) => void>();
+
+  const postToHost = (payload: Record<string, unknown>) => {
+    window.parent.postMessage(
+      { protocolVersion: LUKIT_PROTOCOL_VERSION, ...payload },
+      "*"
+    );
+  };
 
   const onMessage = (event: MessageEvent) => {
+    if (
+      typeof window !== "undefined" &&
+      window.parent !== window &&
+      event.source !== window.parent
+    ) {
+      return;
+    }
     const msg = event.data;
     if (!msg || typeof msg !== "object") return;
 
@@ -592,18 +682,83 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       return;
     }
 
+    if (msg.type === "lukit:enter") {
+      const inputObj =
+        msg.input && typeof msg.input === "object"
+          ? (msg.input as Record<string, unknown>)
+          : {};
+      const inputRev = typeof inputObj.rev === "number" ? inputObj.rev : 0;
+      if (inputRev > lastAppliedInputRev) {
+        lastAppliedInputRev = inputRev;
+      }
+      const themeObj =
+        msg.theme && typeof msg.theme === "object"
+          ? (msg.theme as Record<string, unknown>)
+          : {};
+      const enterEvent: HostEnterEvent = {
+        protocolVersion:
+          typeof msg.protocolVersion === "number"
+            ? msg.protocolVersion
+            : LUKIT_PROTOCOL_VERSION,
+        enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+        pluginId: typeof msg.pluginId === "string" ? msg.pluginId : "",
+        featureCode: typeof msg.featureCode === "string" ? msg.featureCode : "",
+        name: typeof msg.name === "string" ? msg.name : "",
+        version: typeof msg.version === "string" ? msg.version : "",
+        route: typeof msg.route === "string" ? msg.route : null,
+        params: msg.params ?? null,
+        attachment: msg.attachment ?? null,
+        attachmentSeq:
+          typeof msg.attachmentSeq === "number" ? msg.attachmentSeq : null,
+        input: {
+          value: typeof inputObj.value === "string" ? inputObj.value : "",
+          rev: inputRev,
+          source:
+            typeof inputObj.source === "string"
+              ? (inputObj.source as HostInputSource)
+              : "enter",
+        },
+        theme: {
+          theme: themeObj.theme === "light" ? "light" : "dark",
+          resolvedTheme: themeObj.resolvedTheme === "light" ? "light" : "dark",
+          material: themeObj.material === "acrylic" ? "acrylic" : "mica",
+          accent:
+            typeof themeObj.accent === "string" ? themeObj.accent : "#68c6f8",
+        },
+        visible: Boolean(msg.visible),
+        pinned: Boolean(msg.pinned),
+        standalone: Boolean(msg.standalone),
+      };
+      lastEnterEvent = enterEvent;
+      enterListeners.forEach((fn) => fn(enterEvent));
+      return;
+    }
+
     if (msg.type === "lukit:input" && typeof msg.value === "string") {
-      inputListeners.forEach((fn) => fn(msg.value));
+      const rev = typeof msg.rev === "number" ? msg.rev : 0;
+      if (rev > 0 && rev <= lastAppliedInputRev) {
+        return;
+      }
+      if (rev > lastAppliedInputRev) {
+        lastAppliedInputRev = rev;
+      }
+      const meta: HostInputMeta = {
+        rev,
+        source:
+          typeof msg.source === "string"
+            ? (msg.source as HostInputSource)
+            : "user",
+        enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+        featureCode:
+          typeof msg.featureCode === "string" ? msg.featureCode : null,
+        pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+      };
+      inputListeners.forEach((fn) => fn(msg.value, meta));
       return;
     }
 
     if (msg.type === "lukit:input-submit") {
-      const value =
-        typeof msg.value === "string"
-          ? msg.value
-          : typeof msg.text === "string"
-          ? msg.text
-          : "";
+      const value = typeof msg.value === "string" ? msg.value : "";
       const rawMods =
         msg.modifiers && typeof msg.modifiers === "object"
           ? (msg.modifiers as Record<string, unknown>)
@@ -611,6 +766,8 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       const submitEvent: HostInputSubmitEvent = {
         value,
         seq: typeof msg.seq === "number" ? msg.seq : 0,
+        inputRev: typeof msg.inputRev === "number" ? msg.inputRev : 0,
+        enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
         modifiers: {
           ctrl: Boolean(rawMods.ctrl),
           meta: Boolean(rawMods.meta),
@@ -636,6 +793,8 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         key: msg.key,
         code: typeof msg.code === "string" ? msg.code : "",
         value: typeof msg.value === "string" ? msg.value : "",
+        inputRev: typeof msg.inputRev === "number" ? msg.inputRev : 0,
+        enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
         modifiers: {
           ctrl: Boolean(rawMods.ctrl),
           meta: Boolean(rawMods.meta),
@@ -673,8 +832,43 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         route: typeof msg.route === "string" ? msg.route : "",
         params,
         pageId: typeof params.pageId === "string" ? params.pageId : undefined,
+        enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
       };
       routeListeners.forEach((fn) => fn(routeEvent));
+      return;
+    }
+
+    if (msg.type === "lukit:lifecycle") {
+      const evt: HostLifecycleEvent = {
+        state: msg.state === "shown" ? "shown" : "hidden",
+        reason: typeof msg.reason === "string" ? msg.reason : "",
+        pinned: Boolean(msg.pinned),
+        enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+        featureCode:
+          typeof msg.featureCode === "string" ? msg.featureCode : null,
+        pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+      };
+      lifecycleListeners.forEach((fn) => fn(evt));
+      return;
+    }
+
+    if (msg.type === "lukit:pinned-changed") {
+      const evt: HostPinnedChangedEvent = {
+        pinned: Boolean(msg.pinned),
+        enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
+        pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+      };
+      pinnedListeners.forEach((fn) => fn(evt));
+      return;
+    }
+
+    if (msg.type === "lukit:clipboard-changed") {
+      const evt: HostClipboardChangedEvent = {
+        id: typeof msg.id === "string" ? msg.id : null,
+        kind: typeof msg.kind === "string" ? msg.kind : null,
+        updatedAt: typeof msg.updatedAt === "number" ? msg.updatedAt : Date.now(),
+      };
+      clipboardChangedListeners.forEach((fn) => fn(evt));
     }
   };
 
@@ -704,7 +898,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
           })
           .catch(() => {});
       } else {
-        window.parent.postMessage({ type: "lukit:escape" }, "*");
+        postToHost({ type: "lukit:escape" });
       }
     }
   };
@@ -751,15 +945,12 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       }
       pending.set(reqId, entry);
 
-      window.parent.postMessage(
-        {
-          type: "lukit:invoke",
-          reqId,
-          action,
-          payload: payload ?? {},
-        },
-        "*"
-      );
+      postToHost({
+        type: "lukit:invoke",
+        reqId,
+        action,
+        payload: payload ?? {},
+      });
     });
   }
 
@@ -792,13 +983,43 @@ export function createLukitClient(options: LukitClientOptions = {}) {
           .catch(() => {});
         return;
       }
-      window.parent.postMessage({ type: "lukit:escape" }, "*");
+      postToHost({ type: "lukit:escape" });
+    },
+
+    /** 订阅宿主原子进入/重入事件（lukit:enter），默认回放最近一次已缓存的进入快照 */
+    onEnter(
+      listener: (event: HostEnterEvent) => void,
+      opts?: { replayLatest?: boolean }
+    ): () => void {
+      enterListeners.add(listener);
+      if (opts?.replayLatest !== false && lastEnterEvent !== null) {
+        listener(lastEnterEvent);
+      }
+      return () => enterListeners.delete(listener);
     },
 
     /** 订阅主搜索框透传给插件的实时输入 */
-    onInput(listener: (value: string) => void): () => void {
+    onInput(listener: (value: string, meta: HostInputMeta) => void): () => void {
       inputListeners.add(listener);
       return () => inputListeners.delete(listener);
+    },
+
+    /** 订阅宿主生命周期可见性变化（lukit:lifecycle） */
+    onLifecycle(listener: (event: HostLifecycleEvent) => void): () => void {
+      lifecycleListeners.add(listener);
+      return () => lifecycleListeners.delete(listener);
+    },
+
+    /** 订阅宿主钉住状态变化（lukit:pinned-changed） */
+    onPinnedChange(listener: (event: HostPinnedChangedEvent) => void): () => void {
+      pinnedListeners.add(listener);
+      return () => pinnedListeners.delete(listener);
+    },
+
+    /** 订阅系统剪贴板变更推送（需 clipboardHistory.read 权限） */
+    onClipboardChange(listener: (event: HostClipboardChangedEvent) => void): () => void {
+      clipboardChangedListeners.add(listener);
+      return () => clipboardChangedListeners.delete(listener);
     },
 
     /** 订阅宿主主题（dark/light、mica/acrylic、accent）变化 */
@@ -818,64 +1039,55 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
       set(value: string, options?: SetHostInputOptions): void {
         if (typeof window === "undefined" || getStandaloneBridge()) return;
-        window.parent.postMessage(
-          {
-            type: "lukit:set-input",
-            value: String(value ?? ""),
-            focus: Boolean(options?.focus),
-            select: Boolean(options?.select),
-            silent: Boolean(options?.silent),
-          },
-          "*"
-        );
+        postToHost({
+          type: "lukit:input-control",
+          action: "set",
+          value: String(value ?? ""),
+          baseRev: lastAppliedInputRev,
+          clientOpId: clientOpSeq++,
+          focus: Boolean(options?.focus),
+          select: Boolean(options?.select),
+          silent: Boolean(options?.silent),
+        });
       },
       /** 清空宿主顶部输入框内容 */
       clear(options?: Omit<SetHostInputOptions, "select">): void {
         if (typeof window === "undefined" || getStandaloneBridge()) return;
-        window.parent.postMessage(
-          {
-            type: "lukit:set-input",
-            value: "",
-            focus: Boolean(options?.focus),
-            silent: Boolean(options?.silent),
-          },
-          "*"
-        );
+        postToHost({
+          type: "lukit:input-control",
+          action: "clear",
+          value: "",
+          baseRev: lastAppliedInputRev,
+          clientOpId: clientOpSeq++,
+          focus: Boolean(options?.focus),
+          silent: Boolean(options?.silent),
+        });
       },
       /** 聚焦宿主顶部输入框（可选全选） */
       focus(options?: { select?: boolean }): void {
         if (typeof window === "undefined" || getStandaloneBridge()) return;
-        window.parent.postMessage(
-          {
-            type: "lukit:input-control",
-            action: "focus",
-            select: Boolean(options?.select),
-          },
-          "*"
-        );
+        postToHost({
+          type: "lukit:input-control",
+          action: "focus",
+          select: Boolean(options?.select),
+        });
       },
       /** 使宿主顶部输入框失焦 */
       blur(): void {
         if (typeof window === "undefined" || getStandaloneBridge()) return;
-        window.parent.postMessage(
-          {
-            type: "lukit:input-control",
-            action: "blur",
-          },
-          "*"
-        );
+        postToHost({
+          type: "lukit:input-control",
+          action: "blur",
+        });
       },
       /** 自定义当前插件停靠态下宿主输入框的占位提示（传 null 恢复默认） */
       setPlaceholder(placeholder: string | null): void {
         if (typeof window === "undefined" || getStandaloneBridge()) return;
-        window.parent.postMessage(
-          {
-            type: "lukit:input-control",
-            action: "set-placeholder",
-            placeholder,
-          },
-          "*"
-        );
+        postToHost({
+          type: "lukit:input-control",
+          action: "set-placeholder",
+          placeholder,
+        });
       },
       /** 配置当前停靠插件的宿主输入派发策略（防抖时长、IME 组合态过滤） */
       configure(options: ConfigureHostInputOptions): void {
@@ -893,10 +1105,10 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         if (options.forwardKeys !== undefined) {
           payload.forwardKeys = options.forwardKeys;
         }
-        window.parent.postMessage(payload, "*");
+        postToHost(payload);
       },
       /** 订阅宿主顶部输入框实时输入（onInput 的语义化别名） */
-      onChange(listener: (value: string) => void): () => void {
+      onChange(listener: (value: string, meta: HostInputMeta) => void): () => void {
         inputListeners.add(listener);
         return () => inputListeners.delete(listener);
       },
@@ -925,11 +1137,16 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         entry.reject(new Error("Lukit client disposed"));
       });
       pending.clear();
+      lastEnterEvent = null;
+      enterListeners.clear();
       inputListeners.clear();
       inputSubmitListeners.clear();
       inputKeyDownListeners.clear();
       themeListeners.clear();
       routeListeners.clear();
+      lifecycleListeners.clear();
+      pinnedListeners.clear();
+      clipboardChangedListeners.clear();
     },
 
     clipboard: {
@@ -1009,19 +1226,16 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       setHeight(height: number, options?: SetHostHeightOptions): void {
         if (typeof window === "undefined" || getStandaloneBridge()) return;
         if (!Number.isFinite(height)) return;
-        window.parent.postMessage(
-          {
-            type: "lukit:resize",
-            height: Math.ceil(height),
-            mode: options?.mode === "window" ? "window" : "content",
-          },
-          "*"
-        );
+        postToHost({
+          type: "lukit:resize",
+          height: Math.ceil(height),
+          mode: options?.mode === "window" ? "window" : "content",
+        });
       },
       /** 恢复当前停靠插件为宿主默认高度 */
       resetHeight(): void {
         if (typeof window === "undefined" || getStandaloneBridge()) return;
-        window.parent.postMessage({ type: "lukit:resize", reset: true }, "*");
+        postToHost({ type: "lukit:resize", reset: true });
       },
       /** 自动监听指定容器（默认 document.body）的高度变化并实时同步给宿主窗口 */
       observeAutoHeight(
@@ -1067,10 +1281,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
             return;
           }
           lastSent = h;
-          window.parent.postMessage(
-            { type: "lukit:resize", height: h, mode: "content" },
-            "*"
-          );
+          postToHost({ type: "lukit:resize", height: h, mode: "content" });
         };
         measureAndSend();
         if (typeof ResizeObserver === "undefined") {

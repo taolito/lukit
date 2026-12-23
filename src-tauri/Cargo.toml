@@ -1,6 +1,6 @@
 [package]
 name = "lukit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lukit - Local-First Cross-Platform Launcher & Toolbox"
 edition = "2021"
 

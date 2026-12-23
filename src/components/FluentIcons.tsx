@@ -273,7 +273,6 @@ export function resolveFluentIconKind(
   if (itemId === "cmd:settings" || iconKey === "settings") return "settings";
   if (itemId === "cmd:plugin-store" || iconKey === "store") return "store";
   if (itemId === "cmd:rescan-apps" || iconKey === "refresh") return "refresh";
-  if (itemId.includes("json-formatter")) return "json";
   if (itemId.includes("calculator") || iconKey === "calculator") return "calculator";
   if (category === "plugin") return "plugin";
   return "app";

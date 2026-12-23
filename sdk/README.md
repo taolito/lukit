@@ -67,8 +67,11 @@ lukit.onRouteChange(({ route, params, pageId }) => {
 lukit.input.setPlaceholder("粘贴 JSON 或输入筛选词...");
 lukit.input.clear({ silent: true });
 
+lukit.onEnter((ev) => {
+  console.log("进入插件：", ev.featureCode, ev.input.value, ev.attachment);
+});
 const { text } = await lukit.clipboard.read();
-await lukit.ui.notify(`已读取：${text}`);
+console.log("已读取剪贴板：", text);
 ```
 
 ## 插件页面声明规范（`manifest.json` `pages`）
@@ -88,3 +91,11 @@ await lukit.ui.notify(`已读取：${text}`);
   }
 ]
 ```
+
+
+## Protocol v2 (`v0.2.0+`)
+
+- 统一原子进入事件：`lukit.onEnter((ev) => ...)`（默认自动回放最近一次进入快照，兼容 React/Vue 异步订阅）。
+- 带版本与来源元数据的输入事件：`lukit.onInput((value, meta) => ...)`（自动过滤过期/重复 `rev`）。
+- 完整一等生命周期与状态事件：`lukit.onLifecycle`、`lukit.onPinnedChange`、`lukit.onClipboardChange`、`lukit.onRouteChange`。
+- `manifest.json` 新增 `placeholder` 与 `seedInputFromAttachment`（`"none" | "text" | "all"`），默认不再将剪贴板附件复制到顶部搜索框。

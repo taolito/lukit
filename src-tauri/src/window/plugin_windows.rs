@@ -112,7 +112,12 @@ fn clear_plugin_window_tracking(label: &str) {
 
 /// 向独立插件窗口直接派发与内嵌 iframe 100% 同构的宿主消息（window.postMessage）
 pub fn dispatch_plugin_window_message(win: &WebviewWindow, payload: &serde_json::Value) {
-    if let Ok(serialized) = serde_json::to_string(payload) {
+    let mut normalized = payload.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.entry("protocolVersion".to_string())
+            .or_insert_with(|| serde_json::Value::from(2));
+    }
+    if let Ok(serialized) = serde_json::to_string(&normalized) {
         let script = format!(
             "if (typeof window.__lukitDispatchHostMessage === 'function') {{ window.__lukitDispatchHostMessage({serialized}); }} else {{ try {{ window.postMessage({serialized}, '*'); }} catch (_) {{}} }}"
         );
@@ -129,6 +134,7 @@ fn emit_plugin_window_lifecycle(win: &WebviewWindow, label: &str, state: &str, r
     dispatch_plugin_window_message(
         win,
         &json!({
+            "protocolVersion": 2,
             "type": "lukit:lifecycle",
             "state": state,
             "reason": reason,
@@ -140,6 +146,7 @@ fn emit_plugin_window_lifecycle(win: &WebviewWindow, label: &str, state: &str, r
 /// 剪贴板新增记录后主动推送给已授权 clipboardHistory.read 的活跃插件（主界面 + 可见独立窗口）
 pub fn broadcast_clipboard_changed(app: &AppHandle, item_id: &str, kind: &str, updated_at: u64) {
     let payload = json!({
+        "protocolVersion": 2,
         "type": "lukit:clipboard-changed",
         "id": item_id,
         "kind": kind,
@@ -227,6 +234,7 @@ pub fn set_plugin_window_pinned(
         dispatch_plugin_window_message(
             &win,
             &json!({
+                "protocolVersion": 2,
                 "type": "lukit:pinned-changed",
                 "pinned": pinned,
             }),
@@ -294,7 +302,7 @@ fn build_standalone_init_script(
     };
 
     format!(
-        r#"(function() {{
+        r##"(function() {{
   var ctx = {ctx};
   var themeState = {initial_theme};
   function resolveTheme(mode) {{
@@ -303,12 +311,17 @@ fn build_standalone_init_script(
   }}
   function buildThemeMsg() {{
     var resolved = resolveTheme(themeState.theme);
+    var accent = typeof themeState.accent === "string" && themeState.accent
+      ? themeState.accent
+      : (resolved === "light" ? "#0b66c3" : "#68c6f8");
     return {{
+      protocolVersion: 2,
       type: "lukit:theme",
       theme: resolved,
       resolvedTheme: resolved,
       rawTheme: themeState.theme || "dark",
-      material: themeState.material || "mica"
+      material: themeState.material || "mica",
+      accent: accent
     }};
   }}
   function publishTheme() {{
@@ -338,13 +351,36 @@ fn build_standalone_init_script(
       }});
     }} catch (_) {{}}
   }}
+  var standaloneEnterSeq = 0;
   function publishFeature() {{
     if (!ctx.featureCode) return;
     try {{
+      var resolved = themeState.theme === "system"
+        ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+        : themeState.theme;
       window.postMessage({{
-        type: "lukit:feature",
+        protocolVersion: 2,
+        type: "lukit:enter",
+        enterSeq: ++standaloneEnterSeq,
         pluginId: ctx.pluginId,
         featureCode: ctx.featureCode,
+        name: "",
+        version: "",
+        route: null,
+        params: null,
+        attachment: null,
+        attachmentSeq: null,
+        input: {{ value: "", rev: 0, source: "enter" }},
+        theme: {{
+          theme: resolved,
+          resolvedTheme: resolved,
+          material: themeState.material || "mica",
+          accent: (typeof themeState.accent === "string" && themeState.accent)
+            ? themeState.accent
+            : (resolved === "light" ? "#0b66c3" : "#68c6f8")
+        }},
+        visible: true,
+        pinned: false,
         standalone: true
       }}, "*");
     }} catch (_) {{}}
@@ -380,7 +416,7 @@ fn build_standalone_init_script(
       payload: payload || {{}}
     }});
   }};{esc_guard}
-}})();"#,
+}})();"##,
     )
 }
 

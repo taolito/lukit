@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { KeyRound, ShieldCheck, X } from "lucide-react";
 import type { PluginSession } from "../types/search";
+import { LUKIT_PROTOCOL_VERSION, type HostInputSource } from "../types/plugin-protocol";
 
 export interface HostInputControlOptions {
   focus?: boolean;
@@ -69,7 +70,7 @@ interface PluginHostViewProps {
   active?: boolean;
   mainWindowVisible?: boolean;
   onBack: () => void;
-  onNotify: (message: string, ms?: number) => void;
+  onNotify: (message: string, ms?: number) => boolean | void;
   onSetInput?: (value: string, options?: HostInputControlOptions) => void;
   onFocusInput?: (select?: boolean) => void;
   onBlurInput?: () => void;
@@ -92,15 +93,8 @@ interface PluginEscapeMessage {
   type: "lukit:escape";
 }
 
-interface PluginSetInputMessage {
-  type: "lukit:set-input";
-  value?: unknown;
-  focus?: boolean;
-  select?: boolean;
-  silent?: boolean;
-}
-
 interface PluginInputControlMessage {
+  protocolVersion?: number;
   type: "lukit:input-control";
   action?:
     | "set"
@@ -112,6 +106,8 @@ interface PluginInputControlMessage {
     | string;
   value?: unknown;
   placeholder?: unknown;
+  baseRev?: number;
+  clientOpId?: number;
   focus?: boolean;
   select?: boolean;
   silent?: boolean;
@@ -168,9 +164,14 @@ export const PluginHostView = forwardRef<
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const lastEmittedFeatureKeyRef = useRef<string | null>(null);
-  const suppressedInputEchoRef = useRef<string | null>(null);
+  const lastEmittedRouteSeqRef = useRef<number>(0);
+  const inputRevRef = useRef<number>(0);
+  const lastHostInputRevRef = useRef<number>(0);
+  const lastEmittedInputRef = useRef<{ value: string; rev: number } | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
+  const pluginInputRef = useRef(pluginInput);
+  pluginInputRef.current = pluginInput;
   const effectiveVisible = active && mainWindowVisible;
   const effectiveVisibleRef = useRef(effectiveVisible);
   effectiveVisibleRef.current = effectiveVisible;
@@ -210,23 +211,62 @@ export const PluginHostView = forwardRef<
     };
   };
 
-  const buildFeatureMessage = () => {
+  const postToSandbox = (payload: Record<string, unknown>) => {
+    iframeRef.current?.contentWindow?.postMessage(
+      { protocolVersion: LUKIT_PROTOCOL_VERSION, ...payload },
+      "*"
+    );
+  };
+
+  const emitInput = (value: string, source: HostInputSource) => {
     const cur = sessionRef.current;
-    return {
-      type: "lukit:feature" as const,
+    const rev = ++inputRevRef.current;
+    lastHostInputRevRef.current = rev;
+    lastEmittedInputRef.current = { value, rev };
+    postToSandbox({
+      type: "lukit:input",
+      value,
+      rev,
+      source,
+      enterSeq: cur.enterSeq ?? 0,
+      featureCode: cur.featureCode,
+      pluginId: cur.pluginId,
+    });
+  };
+
+  const emitEnterSnapshot = (initialInput: string) => {
+    const cur = sessionRef.current;
+    const enterSeq = cur.enterSeq ?? 0;
+    const featureKey = `${cur.featureCode}::${enterSeq}`;
+    lastEmittedFeatureKeyRef.current = featureKey;
+    lastEmittedRouteSeqRef.current = cur.routeSeq ?? 0;
+    const rev = ++inputRevRef.current;
+    lastHostInputRevRef.current = rev;
+    const source: HostInputSource = cur.attachment && initialInput ? "attachment-seed" : "enter";
+    lastEmittedInputRef.current = { value: initialInput, rev };
+    const vis = effectiveVisibleRef.current;
+    lastEmittedVisibleRef.current = vis;
+    postToSandbox({
+      type: "lukit:enter",
+      enterSeq,
       pluginId: cur.pluginId,
       featureCode: cur.featureCode,
       name: cur.name,
       version: cur.version,
       route: cur.route ?? null,
       params: cur.routeParams ?? null,
+      attachment: cur.attachment ?? null,
+      attachmentSeq: cur.attachmentSeq ?? null,
+      input: {
+        value: initialInput,
+        rev,
+        source,
+      },
+      theme: getThemeInfo(),
+      visible: vis,
+      pinned: pinnedRef.current,
       standalone: false as const,
-      enterSeq: cur.enterSeq ?? 0,
-    };
-  };
-
-  const postToSandbox = (payload: unknown) => {
-    iframeRef.current?.contentWindow?.postMessage(payload, "*");
+    });
   };
 
   useImperativeHandle(
@@ -236,19 +276,14 @@ export const PluginHostView = forwardRef<
         if (!loadedRef.current || !activeRef.current) return;
         const cur = sessionRef.current;
         if (flushInput) {
-          suppressedInputEchoRef.current = value;
-          postToSandbox({
-            type: "lukit:input",
-            value,
-            featureCode: cur.featureCode,
-            pluginId: cur.pluginId,
-          });
+          emitInput(value, "submit-flush");
         }
         postToSandbox({
           type: "lukit:input-submit",
           value,
-          text: value,
           seq,
+          inputRev: inputRevRef.current,
+          enterSeq: cur.enterSeq ?? 0,
           modifiers,
           featureCode: cur.featureCode,
           pluginId: cur.pluginId,
@@ -263,6 +298,8 @@ export const PluginHostView = forwardRef<
           key,
           code,
           value,
+          inputRev: inputRevRef.current,
+          enterSeq: cur.enterSeq ?? 0,
           modifiers,
           repeat,
           featureCode: cur.featureCode,
@@ -322,7 +359,6 @@ export const PluginHostView = forwardRef<
       const data = event.data as
         | PluginInvokeMessage
         | PluginEscapeMessage
-        | PluginSetInputMessage
         | PluginInputControlMessage
         | PluginResizeMessage
         | null;
@@ -330,25 +366,6 @@ export const PluginHostView = forwardRef<
 
       if (data.type === "lukit:escape") {
         if (activeRef.current) onBack();
-        return;
-      }
-
-      if (data.type === "lukit:set-input") {
-        if (!activeRef.current || !onSetInput) return;
-        const nextVal =
-          typeof data.value === "string"
-            ? data.value.slice(0, 100_000)
-            : data.value == null
-            ? ""
-            : String(data.value).slice(0, 100_000);
-        if (data.silent) {
-          suppressedInputEchoRef.current = nextVal;
-        }
-        onSetInput(nextVal, {
-          focus: Boolean(data.focus),
-          select: Boolean(data.select),
-          silent: Boolean(data.silent),
-        });
         return;
       }
 
@@ -365,7 +382,15 @@ export const PluginHostView = forwardRef<
               ? ""
               : String(data.value).slice(0, 100_000);
           if (data.silent) {
-            suppressedInputEchoRef.current = nextVal;
+            if (
+              typeof data.baseRev === "number" &&
+              data.baseRev > 0 &&
+              data.baseRev < lastHostInputRevRef.current
+            ) {
+              return;
+            }
+            const nextRev = ++inputRevRef.current;
+            lastEmittedInputRef.current = { value: nextVal, rev: nextRev };
           }
           onSetInput(nextVal, {
             focus: Boolean(data.focus),
@@ -464,15 +489,22 @@ export const PluginHostView = forwardRef<
             typeof data.payload?.durationMs === "number"
               ? Math.max(800, Math.min(8000, data.payload.durationMs))
               : 2800;
-          if (msg) {
-            onNotify(msg, durationMs);
+          const delivered = msg ? onNotify(msg, durationMs) : false;
+          if (delivered === false) {
+            postToSandbox({
+              type: "lukit:response",
+              reqId: data.reqId,
+              ok: false,
+              error: "Host notification bar is disabled",
+            });
+          } else {
+            postToSandbox({
+              type: "lukit:response",
+              reqId: data.reqId,
+              ok: true,
+              data: { ok: true },
+            });
           }
-          postToSandbox({
-            type: "lukit:response",
-            reqId: data.reqId,
-            ok: true,
-            data: { ok: true },
-          });
           return;
         }
 
@@ -588,52 +620,40 @@ export const PluginHostView = forwardRef<
     material,
   ]);
 
-  // 功能入口切换/重入推送（必须先于 route / attachment / input / lifecycle 派发，避免复用 iframe 时上下文错乱）
+  // 缓存复用重入：走与 onLoad 完全相同的原子 lukit:enter 快照路径
   useEffect(() => {
     if (!loadedRef.current || !active) return;
     const featureKey = `${session.featureCode}::${session.enterSeq ?? 0}`;
     if (lastEmittedFeatureKeyRef.current === featureKey) return;
-    lastEmittedFeatureKeyRef.current = featureKey;
-    postToSandbox(buildFeatureMessage());
+    emitEnterSnapshot(pluginInputRef.current);
   }, [session.featureCode, session.enterSeq, active]);
 
   useEffect(() => {
-    if (!loadedRef.current || !session.routeSeq) return;
+    if (
+      !loadedRef.current ||
+      !session.routeSeq ||
+      lastEmittedRouteSeqRef.current === session.routeSeq
+    ) {
+      return;
+    }
+    lastEmittedRouteSeqRef.current = session.routeSeq;
     postToSandbox({
       type: "lukit:route",
       route: session.route ?? null,
       params: session.routeParams ?? null,
+      enterSeq: sessionRef.current.enterSeq ?? 0,
       featureCode: sessionRef.current.featureCode,
       pluginId: sessionRef.current.pluginId,
     });
   }, [session.routeSeq, session.route, session.routeParams]);
 
   useEffect(() => {
-    if (!loadedRef.current || !session.attachmentSeq || !session.attachment) return;
-    postToSandbox({
-      type: "lukit:attachment",
-      attachment: session.attachment,
-      featureCode: sessionRef.current.featureCode,
-      pluginId: sessionRef.current.pluginId,
-    });
-  }, [session.attachmentSeq, session.attachment]);
-
-  useEffect(() => {
     if (!loadedRef.current || !active) return;
-    if (
-      suppressedInputEchoRef.current !== null &&
-      suppressedInputEchoRef.current === pluginInput
-    ) {
-      suppressedInputEchoRef.current = null;
+    const last = lastEmittedInputRef.current;
+    if (last && last.value === pluginInput) {
       return;
     }
-    suppressedInputEchoRef.current = null;
-    postToSandbox({
-      type: "lukit:input",
-      value: pluginInput,
-      featureCode: sessionRef.current.featureCode,
-      pluginId: sessionRef.current.pluginId,
-    });
+    emitInput(pluginInput, "user");
   }, [pluginInput, active]);
 
   // 统一生命周期推送（shown/hidden）及退出插件时同步重置钉住状态
@@ -645,7 +665,12 @@ export const PluginHostView = forwardRef<
 
     if (wasActive && !active) {
       pinnedRef.current = false;
-      postToSandbox({ type: "lukit:pinned-changed", pinned: false });
+      postToSandbox({
+        type: "lukit:pinned-changed",
+        pinned: false,
+        enterSeq: sessionRef.current.enterSeq ?? 0,
+        pluginId: sessionRef.current.pluginId,
+      });
     }
 
     const vis = active && mainWindowVisible;
@@ -665,6 +690,7 @@ export const PluginHostView = forwardRef<
       state: vis ? "shown" : "hidden",
       reason,
       pinned: pinnedRef.current,
+      enterSeq: sessionRef.current.enterSeq ?? 0,
       featureCode: sessionRef.current.featureCode,
       pluginId: sessionRef.current.pluginId,
     });
@@ -769,45 +795,7 @@ export const PluginHostView = forwardRef<
         sandbox="allow-scripts allow-forms allow-same-origin allow-downloads"
         onLoad={() => {
           loadedRef.current = true;
-          const cur = sessionRef.current;
-          lastEmittedFeatureKeyRef.current = `${cur.featureCode}::${cur.enterSeq ?? 0}`;
-          postToSandbox({ type: "lukit:theme", ...getThemeInfo() });
-          postToSandbox(buildFeatureMessage());
-          if (cur.route || cur.routeParams !== undefined) {
-            postToSandbox({
-              type: "lukit:route",
-              route: cur.route ?? null,
-              params: cur.routeParams ?? null,
-              featureCode: cur.featureCode,
-              pluginId: cur.pluginId,
-            });
-          }
-          if (cur.attachment) {
-            postToSandbox({
-              type: "lukit:attachment",
-              attachment: cur.attachment,
-              featureCode: cur.featureCode,
-              pluginId: cur.pluginId,
-            });
-          }
-          if (pluginInput) {
-            postToSandbox({
-              type: "lukit:input",
-              value: pluginInput,
-              featureCode: cur.featureCode,
-              pluginId: cur.pluginId,
-            });
-          }
-          const vis = effectiveVisibleRef.current;
-          lastEmittedVisibleRef.current = vis;
-          postToSandbox({
-            type: "lukit:lifecycle",
-            state: vis ? "shown" : "hidden",
-            reason: vis ? "mount" : "background-mount",
-            pinned: pinnedRef.current,
-            featureCode: cur.featureCode,
-            pluginId: cur.pluginId,
-          });
+          emitEnterSnapshot(pluginInputRef.current);
         }}
       />
     </div>

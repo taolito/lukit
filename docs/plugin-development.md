@@ -103,7 +103,7 @@ lukit-plugin unlink --keep-data
     "fs.write",
     "sync.read",
     "sync.write",
-    "ui.notify"
+    "theme.get"
   ],
   "pages": [
     {
@@ -257,7 +257,7 @@ const offRoute = lukit.onRouteChange(({ pageId, route, params }) => {
 });
 
 // 5. 双向控制宿主顶部输入框（导入/消费内容后自动清空、设置文本、聚焦或动态修改占位符）
-lukit.input.clear({ silent: true }); // 等价于 postMessage({ type: "lukit:set-input", value: "", silent: true })
+lukit.input.clear({ silent: true }); // Protocol v2：发送 lukit:input-control (action: "clear")，详见 docs/plugin-protocol-v2.md
 lukit.input.set("预设内容", { focus: true, select: true });
 lukit.input.setPlaceholder("输入或粘贴内容，回车立即处理...");
 lukit.input.focus();
@@ -347,7 +347,7 @@ await lukit.window.open({
 | `secrets.use` / `secrets.manage` / `secrets.read` | `lukit.secrets.requestInput / list / get / delete` | 使用宿主隔离加密凭证库保存 API Key 等敏感信息 |
 | `crypto.encrypt` / `crypto.decrypt` | `lukit.crypto.encrypt / decrypt` | 使用用户主密钥执行 AES-256-GCM 加解密 |
 | `sidecar.exec` | `lukit.sidecar.invoke` | 调用 `bin/` 下声明的原生 Sidecar 扩展 |
-| `ui.notify` / `theme.get` | `lukit.ui.notify / lukit.theme.get` | 发送宿主 Toast 提示、获取当前主题与材质信息 |
+| `theme.get` / `ui.notify` | `lukit.theme.get` / `lukit.ui.notify` | 获取当前主题与材质信息；注：v0.2.0 宿主已禁用底部通知条，`ui.notify` 会诚实返回不可用错误，建议在插件页面内自行渲染提示 |
 
 ## 8. 数据持久化与 WebDAV 云同步配额
 
