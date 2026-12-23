@@ -199,6 +199,8 @@ pub fn run() {
             commands::get_recent_items,
             commands::execute_item,
             commands::plugin_invoke,
+            commands::set_main_window_pinned,
+            commands::get_main_window_pinned,
             commands::unpin_main_window,
             commands::hide_window,
             commands::get_app_icon,
