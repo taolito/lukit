@@ -500,18 +500,25 @@
             typeof opts.padding === "number" && isFinite(opts.padding)
               ? opts.padding
               : 0;
-          var lastSent = -1;
+          var lastSent = null;
           var measureAndSend = function () {
             var rectH = el.getBoundingClientRect().height;
             var scrollH = el.scrollHeight;
-            var h = Math.ceil(Math.max(rectH, scrollH) + padding);
+            var h = Math.max(0, Math.ceil(Math.max(rectH, scrollH) + padding));
             if (typeof opts.minHeight === "number" && isFinite(opts.minHeight)) {
               h = Math.max(Math.ceil(opts.minHeight), h);
             }
             if (typeof opts.maxHeight === "number" && isFinite(opts.maxHeight)) {
               h = Math.min(Math.ceil(opts.maxHeight), h);
             }
-            if (Math.abs(h - lastSent) <= 1) return;
+            if (
+              lastSent !== null &&
+              !(h === 0 && lastSent !== 0) &&
+              !(lastSent === 0 && h !== 0) &&
+              Math.abs(h - lastSent) <= 1
+            ) {
+              return;
+            }
             lastSent = h;
             globalScope.parent.postMessage(
               { type: "lukit:resize", height: h, mode: "content" },
@@ -555,7 +562,7 @@
           return invoke("secrets.requestInput", opts);
         },
         list: function () {
-          return invoke("secrets.list");
+          return invoke("secrets.list"),
         },
         delete: function (key) {
           return invoke("secrets.delete", { key: key });
