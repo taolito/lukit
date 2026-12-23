@@ -498,22 +498,22 @@ pub async fn dispatch_plugin_action_async(
             let mut pasted = false;
             if !keep_open {
                 hide_windows_on_main_thread_sync(app, Some(plugin_id));
-                let delay_ms = payload
+                let timeout_ms = payload
                     .get("delayMs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(120)
-                    .clamp(40, 500);
-                std::thread::sleep(Duration::from_millis(delay_ms));
+                    .unwrap_or(400)
+                    .clamp(40, 1500);
+                let _ = window::wait_for_external_foreground(timeout_ms);
                 simulate_paste()?;
                 pasted = true;
             } else if paste_while_open {
                 if restore_external_foreground_on_main_thread_sync(app) {
-                    let delay_ms = payload
+                    let timeout_ms = payload
                         .get("delayMs")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(90)
-                        .clamp(40, 500);
-                    std::thread::sleep(Duration::from_millis(delay_ms));
+                        .unwrap_or(300)
+                        .clamp(40, 1500);
+                    let _ = window::wait_for_external_foreground(timeout_ms);
                     simulate_paste()?;
                     pasted = true;
                 }
@@ -619,22 +619,22 @@ pub async fn dispatch_plugin_action_async(
             let mut pasted = false;
             if !keep_open {
                 hide_windows_on_main_thread_sync(app, Some(plugin_id));
-                let delay_ms = payload
+                let timeout_ms = payload
                     .get("delayMs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(120)
-                    .clamp(40, 500);
-                std::thread::sleep(Duration::from_millis(delay_ms));
+                    .unwrap_or(400)
+                    .clamp(40, 1500);
+                let _ = window::wait_for_external_foreground(timeout_ms);
                 simulate_paste()?;
                 pasted = true;
             } else if paste_while_open {
                 if restore_external_foreground_on_main_thread_sync(app) {
-                    let delay_ms = payload
+                    let timeout_ms = payload
                         .get("delayMs")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(90)
-                        .clamp(40, 500);
-                    std::thread::sleep(Duration::from_millis(delay_ms));
+                        .unwrap_or(300)
+                        .clamp(40, 1500);
+                    let _ = window::wait_for_external_foreground(timeout_ms);
                     simulate_paste()?;
                     pasted = true;
                 }
