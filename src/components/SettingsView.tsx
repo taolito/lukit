@@ -55,7 +55,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [rescanning, setRescanning] = useState(false);
 
   // 本地导入快捷方式/应用 & 自定义匹配正则状态
-  const [behaviorNotice, setBehaviorNotice] = useState<string | null>(null);
+  const [rescanDone, setRescanDone] = useState(false);
   const [pickingAppFile, setPickingAppFile] = useState(false);
 
   const [searchableTargets, setSearchableTargets] = useState<SearchableTarget[]>([]);
@@ -68,11 +68,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [copied, setCopied] = useState(false);
   const [autostartEnabled, setAutostartEnabled] = useState<boolean>(Boolean(config.launchAtLogin));
   const [togglingAutostart, setTogglingAutostart] = useState(false);
-  const [autostartNotice, setAutostartNotice] = useState<string | null>(null);
 
   // 快捷键录制
   const [recordingHotkey, setRecordingHotkey] = useState(false);
-  const [hotkeyFeedback, setHotkeyFeedback] = useState<string | null>(null);
+  const [hotkeySaved, setHotkeySaved] = useState(false);
   const [installedPlugins, setInstalledPlugins] = useState<InstalledPluginSummary[]>([]);
   const [recordingPluginTarget, setRecordingPluginTarget] = useState<{
     pluginId: string;
@@ -80,7 +79,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     openMode: "window" | "main" | null;
     label: string;
   } | null>(null);
-  const [pluginHotkeyFeedback, setPluginHotkeyFeedback] = useState<string | null>(null);
   const [newShortcutPluginId, setNewShortcutPluginId] = useState("");
   const [newShortcutFeature, setNewShortcutFeature] = useState("");
 
@@ -123,7 +121,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
 
   const [syncBusy, setSyncBusy] = useState<"sync" | "push" | "pull" | null>(null);
-  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [syncDone, setSyncDone] = useState(false);
   const [showAdvancedSync, setShowAdvancedSync] = useState(false);
 
   // 关键操作二次确认状态
@@ -134,12 +132,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [encStatus, setEncStatus] = useState<SyncEncryptionStatus | null>(null);
   const [masterKeyInput, setMasterKeyInput] = useState("");
-  const [cryptoNotice, setCryptoNotice] = useState<string | null>(null);
+  const [keySaved, setKeySaved] = useState(false);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
-  const [aboutNotice, setAboutNotice] = useState<string | null>(null);
+  const [envCopied, setEnvCopied] = useState(false);
 
   useEffect(() => {
     setDavUrl(config.webdav?.url ?? "");
@@ -173,40 +171,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   // 临时操作提示在显示数秒后自动消失（录制中或同步进行中保持显示）
   useEffect(() => {
-    if (!pluginHotkeyFeedback || recordingPluginTarget) return;
-    const timer = window.setTimeout(() => setPluginHotkeyFeedback(null), 3500);
+    if (!rescanDone) return;
+    const timer = window.setTimeout(() => setRescanDone(false), 2000);
     return () => window.clearTimeout(timer);
-  }, [pluginHotkeyFeedback, recordingPluginTarget]);
+  }, [rescanDone]);
 
   useEffect(() => {
-    if (!hotkeyFeedback || recordingHotkey) return;
-    const timer = window.setTimeout(() => setHotkeyFeedback(null), 3500);
+    if (!hotkeySaved) return;
+    const timer = window.setTimeout(() => setHotkeySaved(false), 2000);
     return () => window.clearTimeout(timer);
-  }, [hotkeyFeedback, recordingHotkey]);
+  }, [hotkeySaved]);
 
   useEffect(() => {
-    if (!syncNotice || syncBusy) return;
-    const timer = window.setTimeout(() => setSyncNotice(null), 4500);
+    if (!syncDone) return;
+    const timer = window.setTimeout(() => setSyncDone(false), 2000);
     return () => window.clearTimeout(timer);
-  }, [syncNotice, syncBusy]);
+  }, [syncDone]);
 
   useEffect(() => {
-    if (!cryptoNotice) return;
-    const timer = window.setTimeout(() => setCryptoNotice(null), 4000);
+    if (!keySaved) return;
+    const timer = window.setTimeout(() => setKeySaved(false), 2000);
     return () => window.clearTimeout(timer);
-  }, [cryptoNotice]);
+  }, [keySaved]);
 
   useEffect(() => {
-    if (!autostartNotice) return;
-    const timer = window.setTimeout(() => setAutostartNotice(null), 4000);
+    if (!envCopied) return;
+    const timer = window.setTimeout(() => setEnvCopied(false), 2000);
     return () => window.clearTimeout(timer);
-  }, [autostartNotice]);
-
-  useEffect(() => {
-    if (!aboutNotice) return;
-    const timer = window.setTimeout(() => setAboutNotice(null), 4000);
-    return () => window.clearTimeout(timer);
-  }, [aboutNotice]);
+  }, [envCopied]);
 
   // 顶部搜索框关键词自动跳转对应设置分区
   useEffect(() => {
@@ -231,9 +223,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           return firstEnabled ? firstEnabled.id : "";
         });
       })
-      .catch((err) => {
-        setPluginHotkeyFeedback(`加载已安装插件失败：${String(err)}`);
-      });
+      .catch(() => {});
   }, [section, config.pluginShortcuts]);
 
   // 插件快捷键录制捕获
@@ -245,7 +235,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const stop = startHotkeyRecordingSession({
       onCancel: () => {
         setRecordingPluginTarget(null);
-        setPluginHotkeyFeedback("已取消插件快捷键录制");
       },
       onCapture: async (combo) => {
         setRecordingPluginTarget(null);
@@ -257,10 +246,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             hotkey: combo,
           });
           onApplyRemoteConfig(updated);
-          setPluginHotkeyFeedback(`已绑定「${target.label}」为 ${combo}`);
-        } catch (err) {
-          setPluginHotkeyFeedback(String(err));
-        }
+        } catch {
+      }
       },
     });
 
@@ -285,10 +272,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const stop = startHotkeyRecordingSession({
       onCancel: () => {
         setRecordingHotkey(false);
-        setHotkeyFeedback("已取消快捷键录制");
       },
       onInvalid: () => {
-        setHotkeyFeedback("请按下修饰键（Ctrl/Alt/Shift/Win）+ 主键，或按 Esc 取消");
       },
       onCapture: async (combo) => {
         setRecordingHotkey(false);
@@ -297,10 +282,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             hotkey: combo,
           });
           onApplyRemoteConfig(updated);
-          setHotkeyFeedback(`已生效：${updated.shortcut}`);
-        } catch (err) {
-          setHotkeyFeedback(String(err));
-        }
+          setHotkeySaved(true);
+        } catch {
+      }
       },
     });
 
@@ -391,16 +375,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const count = await invoke<number>("rescan_apps");
       onRescanned(count);
+      setRescanDone(true);
     } finally {
       setRescanning(false);
     }
   };
 
-  useEffect(() => {
-    if (!behaviorNotice) return;
-    const timer = window.setTimeout(() => setBehaviorNotice(null), 3800);
-    return () => window.clearTimeout(timer);
-  }, [behaviorNotice]);
 
   useEffect(() => {
     if (section !== "behavior") return;
@@ -460,7 +440,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         (a) => a.exec.trim().toLowerCase() === normalizedPath
       );
       if (existing) {
-        setBehaviorNotice(`「${existing.name}」已在导入列表中`);
         return;
       }
       const entry: CustomAppEntry = {
@@ -474,10 +453,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       };
       const nextApps = [...(config.customApps ?? []), entry];
       await onUpdateConfig({ ...config, customApps: nextApps });
-      setBehaviorNotice(`已导入「${entry.name}」，现在可在主搜索框直接检索打开`);
-    } catch (err) {
-      setBehaviorNotice(`选择文件失败：${String(err)}`);
-    } finally {
+    } catch {
+      } finally {
       setPickingAppFile(false);
     }
   };
@@ -485,18 +462,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleDeleteCustomApp = async (entry: CustomAppEntry) => {
     const nextApps = (config.customApps ?? []).filter((a) => a.id !== entry.id);
     await onUpdateConfig({ ...config, customApps: nextApps });
-    setBehaviorNotice(`已移除导入项「${entry.name}」`);
   };
 
   const handleSaveRegexRule = async () => {
     const target = searchableTargets.find((t) => t.id === regexTargetId);
     const pattern = regexPattern.trim();
     if (!target) {
-      setBehaviorNotice("请选择要绑定的目标应用或插件");
       return;
     }
     if (!pattern) {
-      setBehaviorNotice("请输入正则表达式");
       return;
     }
     const check = await invoke<RegexValidationResult>("validate_regex_pattern", {
@@ -505,7 +479,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     });
     if (!check.valid) {
       setRegexValidation(check);
-      setBehaviorNotice(check.error ?? "正则表达式语法无效");
       return;
     }
     const rule: CustomRegexRule = {
@@ -525,7 +498,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setRegexSample("");
     setRegexValidation(null);
     setShowAddRegexForm(false);
-    setBehaviorNotice(`已为「${target.title}」添加自定义匹配正则`);
   };
 
   const handleToggleRegexRule = async (ruleId: string, enabled: boolean) => {
@@ -538,7 +510,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleDeleteRegexRule = async (rule: CustomRegexRule) => {
     const nextRules = (config.customRegexRules ?? []).filter((r) => r.id !== rule.id);
     await onUpdateConfig({ ...config, customRegexRules: nextRules });
-    setBehaviorNotice(`已删除「${rule.targetLabel || rule.targetId}」的正则规则`);
   };
 
   const handleToggleSyncEnabled = (enabled: boolean) => {
@@ -553,7 +524,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleProtocolChange = (nextProtocol: SyncProtocol) => {
-    setSyncNotice(null);
     setConfirmPullSync(false);
     onUpdateConfig({
       ...config,
@@ -580,63 +550,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     await onUpdateConfig({ ...config, webdav: nextWebdav });
 
     if (activeProtocol === "git") {
-      setSyncNotice(
-        nextWebdav.gitRepoUrl
-          ? `已保存 Git 仓库配置（${nextWebdav.gitBranch} 分支）；当前版本原生直连仅支持 WebDAV。`
-          : "请先填写 Git 仓库地址"
-      );
       return;
     }
 
     if (activeProtocol === "s3") {
-      setSyncNotice(
-        nextWebdav.s3Endpoint && nextWebdav.s3Bucket
-          ? `已保存 S3 对象存储配置（Bucket: ${nextWebdav.s3Bucket}）；当前版本原生直连仅支持 WebDAV。`
-          : "请先填写 S3 Endpoint 与 Bucket 名称"
-      );
       return;
     }
 
     if (!nextWebdav.url) {
-      setSyncNotice("请先输入有效的 WebDAV 服务器地址");
       return;
     }
 
     setSyncBusy("sync");
-    setSyncNotice(null);
     try {
       const resp = await invoke<PullSyncResponse>("webdav_sync_merge");
       onApplyRemoteConfig(resp.config);
       const r = resp.report;
       const installed = r.autoInstalledPlugins ?? [];
-      const missing = r.missingPlugins ?? [];
-      const installedTip =
-        installed.length > 0 ? `，已自动补装插件：${installed.join("、")}` : "";
-      const missingTip =
-        missing.length > 0
-          ? `（官方商店未找到：${missing.join("、")}）`
-          : "";
 
       if (r.skipped && installed.length === 0) {
-        setSyncNotice(`本地与云端配置已是最新，无需变更${missingTip}`);
       } else if (r.localUpdated && r.remotePushed) {
-        setSyncNotice(
-          `同步完成：已字段级合并 ${r.mergedFields ?? 0} 项变更并推送至云端${installedTip}${missingTip}`
-        );
       } else if (r.localUpdated) {
-        setSyncNotice(
-          `同步完成：已将云端最新变更合并至本地${installedTip}${missingTip}`
-        );
       } else if (r.remotePushed) {
-        setSyncNotice(
-          `同步完成：已将本地变更推送至云端（${(r.totalBytes / 1024).toFixed(1)} KB）${installedTip}${missingTip}`
-        );
       } else {
-        setSyncNotice(`同步完成${installedTip}${missingTip}`);
       }
-    } catch (err) {
-      setSyncNotice(String(err));
-    } finally {
+    } catch {
+      } finally {
       setSyncBusy(null);
     }
   };
@@ -644,25 +583,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleConfirmPushSync = async () => {
     setConfirmPushSync(false);
     if (activeProtocol !== "webdav" || !davUrl.trim()) {
-      setSyncNotice("强制推送需要已配置的 WebDAV 服务器地址");
       return;
     }
     setSyncBusy("push");
-    setSyncNotice(null);
     try {
       await onUpdateConfig({
         ...config,
         webdav: buildMergedWebDav({ enabled: true }),
       });
-      const report = await invoke<SyncReport>("webdav_sync_push");
+      await invoke<SyncReport>("webdav_sync_push");
       const refreshed = await invoke<LukitConfig>("get_config");
       onApplyRemoteConfig(refreshed);
-      setSyncNotice(
-        `强制推送成功：已将本地配置与 ${report.pluginCount} 个插件数据覆盖到云端（${(report.totalBytes / 1024).toFixed(1)} KB）`
-      );
-    } catch (err) {
-      setSyncNotice(String(err));
-    } finally {
+    } catch {
+      } finally {
       setSyncBusy(null);
     }
   };
@@ -670,11 +603,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleConfirmPullSync = async () => {
     setConfirmPullSync(false);
     if (activeProtocol !== "webdav" || !davUrl.trim()) {
-      setSyncNotice("拉取恢复需要已配置的 WebDAV 服务器地址");
       return;
     }
     setSyncBusy("pull");
-    setSyncNotice(null);
     try {
       await onUpdateConfig({
         ...config,
@@ -682,20 +613,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       const resp = await invoke<PullSyncResponse>("webdav_sync_pull");
       onApplyRemoteConfig(resp.config);
-      const installed = resp.report.autoInstalledPlugins ?? [];
-      const missing = resp.report.missingPlugins ?? [];
-      const installedTip =
-        installed.length > 0 ? `，已自动补装插件：${installed.join("、")}` : "";
-      const missingTip =
-        missing.length > 0
-          ? `（官方商店未找到：${missing.join("、")}）`
-          : "";
-      setSyncNotice(
-        `拉取成功：已备份本地快照并恢复配置及 ${resp.report.pluginCount} 个插件同步数据${installedTip}${missingTip}`
-      );
-    } catch (err) {
-      setSyncNotice(String(err));
-    } finally {
+    } catch {
+      } finally {
       setSyncBusy(null);
     }
   };
@@ -705,9 +624,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setConfirmClearKey(true);
       return;
     }
-    setCryptoNotice(null);
     try {
-      const configured = await invoke<boolean>("set_sync_encryption_key", {
+      await invoke<boolean>("set_sync_encryption_key", {
         passphrase: masterKeyInput,
       });
       setMasterKeyInput("");
@@ -715,27 +633,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         "get_sync_encryption_status"
       );
       setEncStatus(status);
-      setCryptoNotice(
-        configured ? "端到端加密主密钥已更新（仅存本机）" : "未设置主密钥"
-      );
-    } catch (err) {
-      setCryptoNotice(String(err));
+      setKeySaved(true);
+    } catch {
     }
   };
 
   const handleConfirmClearKey = async () => {
     setConfirmClearKey(false);
-    setCryptoNotice(null);
     try {
       await invoke<boolean>("set_sync_encryption_key", { passphrase: "" });
       const status = await invoke<SyncEncryptionStatus>(
         "get_sync_encryption_status"
       );
       setEncStatus(status);
-      setCryptoNotice("已清除本机加密主密钥");
-    } catch (err) {
-      setCryptoNotice(String(err));
-    }
+      setKeySaved(true);
+    } catch {
+      }
   };
 
   useEffect(() => {
@@ -747,7 +660,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleToggleAutostart = async (next: boolean) => {
     if (togglingAutostart) return;
     setTogglingAutostart(true);
-    setAutostartNotice(null);
     setAutostartEnabled(next);
     try {
       const updated = await invoke<LukitConfig>("set_autostart", {
@@ -757,7 +669,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onApplyRemoteConfig(updated);
     } catch (err) {
       setAutostartEnabled(!next);
-      setAutostartNotice(`设置开机自启动失败：${String(err)}`);
     } finally {
       setTogglingAutostart(false);
     }
@@ -774,23 +685,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleOpenExternalUrl = async (url: string) => {
     try {
       await invoke("open_external_url", { url });
-    } catch (err) {
-      setAboutNotice(`打开链接失败：${String(err)}`);
-    }
+    } catch {
+      }
   };
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
-    setAboutNotice(null);
     try {
       const res = await invoke<UpdateCheckResult>("check_app_update");
       setUpdateResult(res);
-      if (!res.hasUpdate) {
-        setAboutNotice(res.message);
-      }
-    } catch (err) {
-      setAboutNotice(String(err));
-    } finally {
+    } catch {
+      } finally {
       setCheckingUpdate(false);
     }
   };
@@ -802,9 +707,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const text = `Lukit v${ver} (${os}/${arch})\n数据目录: ${appInfo?.dataDir || dataRoot}`;
     try {
       await navigator.clipboard.writeText(text);
-      setAboutNotice("已复制版本与环境信息到剪贴板");
+      setEnvCopied(true);
     } catch {
-      setAboutNotice("复制失败，请手动查看版本信息");
     }
   };
 
@@ -818,7 +722,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleUnbindPluginShortcut = async (item: ParsedPluginShortcutTarget, label: string) => {
+  const handleUnbindPluginShortcut = async (item: ParsedPluginShortcutTarget, _label: string) => {
     setRecordingPluginTarget(null);
     setRecordingHotkey(false);
     setConfirmUnbindTargetKey(null);
@@ -830,10 +734,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         hotkey: null,
       });
       onApplyRemoteConfig(updated);
-      setPluginHotkeyFeedback(`已解绑「${label}」的快捷键`);
-    } catch (err) {
-      setPluginHotkeyFeedback(String(err));
-    }
+    } catch {
+      }
   };
 
   const boundPluginShortcuts = useMemo(() => {
@@ -859,10 +761,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         hotkey: "Alt+Space",
       });
       onApplyRemoteConfig(updated);
-      setHotkeyFeedback("已恢复默认快捷键 Alt+Space");
-    } catch (err) {
-      setHotkeyFeedback(String(err));
-    }
+      setHotkeySaved(true);
+    } catch {
+      }
   };
 
   const syncEnabled = Boolean(config.webdav?.enabled);
@@ -945,7 +846,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             config={config}
             autostartEnabled={autostartEnabled}
             togglingAutostart={togglingAutostart}
-            autostartNotice={autostartNotice}
             handleThemeChange={handleThemeChange}
             handleMaterialChange={handleMaterialChange}
             handleHideOnBlurChange={handleHideOnBlurChange}
@@ -959,7 +859,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             config={config}
             appCount={appCount}
             rescanning={rescanning}
-            behaviorNotice={behaviorNotice}
+            rescanDone={rescanDone}
             pickingAppFile={pickingAppFile}
             showAddRegexForm={showAddRegexForm}
             setShowAddRegexForm={setShowAddRegexForm}
@@ -1016,7 +916,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             s3SecretKey={s3SecretKey}
             setS3SecretKey={setS3SecretKey}
             syncBusy={syncBusy}
-            syncNotice={syncNotice}
+            syncDone={syncDone}
             showAdvancedSync={showAdvancedSync}
             setShowAdvancedSync={setShowAdvancedSync}
             confirmPullSync={confirmPullSync}
@@ -1028,7 +928,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             encStatus={encStatus}
             masterKeyInput={masterKeyInput}
             setMasterKeyInput={setMasterKeyInput}
-            cryptoNotice={cryptoNotice}
+            keySaved={keySaved}
             handleToggleSyncEnabled={handleToggleSyncEnabled}
             handleProtocolChange={handleProtocolChange}
             handleToggleAutoSync={handleToggleAutoSync}
@@ -1056,13 +956,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             config={config}
             recordingHotkey={recordingHotkey}
             setRecordingHotkey={setRecordingHotkey}
-            hotkeyFeedback={hotkeyFeedback}
-            setHotkeyFeedback={setHotkeyFeedback}
+            hotkeySaved={hotkeySaved}
             installedPlugins={installedPlugins}
             recordingPluginTarget={recordingPluginTarget}
             setRecordingPluginTarget={setRecordingPluginTarget}
-            pluginHotkeyFeedback={pluginHotkeyFeedback}
-            setPluginHotkeyFeedback={setPluginHotkeyFeedback}
             newShortcutPluginId={newShortcutPluginId}
             setNewShortcutPluginId={setNewShortcutPluginId}
             newShortcutFeature={newShortcutFeature}
@@ -1086,7 +983,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             dataRoot={dataRoot}
             checkingUpdate={checkingUpdate}
             updateResult={updateResult}
-            aboutNotice={aboutNotice}
+            envCopied={envCopied}
             handleOpenDataDir={handleOpenDataDir}
             handleOpenExternalUrl={handleOpenExternalUrl}
             handleCheckUpdate={handleCheckUpdate}
