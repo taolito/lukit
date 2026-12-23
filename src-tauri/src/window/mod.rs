@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +28,7 @@ pub const EVENT_EXIT_PLUGIN: &str = "lukit://exit-plugin";
 pub const EVENT_CLIPBOARD_CHANGED: &str = "lukit://clipboard-changed";
 pub const EVENT_PLUGIN_INVALIDATED: &str = "lukit://plugin-invalidated";
 pub const EVENT_THEME_CHANGED: &str = "lukit://theme-changed";
+pub const EVENT_MAIN_PINNED_CHANGED: &str = "lukit://main-pinned-changed";
 
 pub const PLUGIN_WIN_PREFIX: &str = "plugin-win-";
 pub const MAX_WINDOWS_PER_PLUGIN: usize = 2;
@@ -48,6 +49,8 @@ pub(crate) static MAIN_VISIBLE: AtomicBool = AtomicBool::new(false);
 pub(crate) static MAIN_HAD_FOREGROUND: AtomicBool = AtomicBool::new(false);
 pub(crate) static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MAIN_WINDOW_PINNED: AtomicBool = AtomicBool::new(false);
+pub(crate) static ACTIVE_MODAL_DIALOG_COUNT: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static POST_DIALOG_GRACE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
 pub(crate) static PINNED_TRACKER_RUNNING: AtomicBool = AtomicBool::new(false);
 pub(crate) static PINNED_PLUGIN_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();

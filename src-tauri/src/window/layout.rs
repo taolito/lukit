@@ -82,7 +82,58 @@ pub fn merge_plugin_window_spec(
     if ov.reusable.is_some() {
         merged.reusable = ov.reusable;
     }
+    if ov.shadow.is_some() {
+        merged.shadow = ov.shadow;
+    }
     merged
+}
+
+/// 以物理像素原子化应用窗口位置与尺寸：
+/// - Windows：通过 SetWindowPos 一次性提交位置与尺寸，并在跨不同 DPI 屏幕触发 WM_DPICHANGED 后做二次校正，
+///   彻底避免先 set_size 再 set_position 引发的高 DPI 首帧缩放偏差或贴边错位；
+/// - 其他平台：先 set_position 再 set_size。
+pub(super) fn apply_window_physical_bounds(
+    win: &WebviewWindow,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        };
+
+        if let Ok(raw_hwnd) = win.hwnd() {
+            let hwnd = raw_hwnd.0 as HWND;
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            let w = width.max(1) as i32;
+            let h = height.max(1) as i32;
+            unsafe {
+                let _ = SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, flags);
+            }
+            // 若窗口跨越不同缩放比显示器触发 WM_DPICHANGED，再次原子写入目标物理坐标与尺寸确保 1px 精确贴边
+            let pos_mismatch = win
+                .outer_position()
+                .map(|p| p.x != x || p.y != y)
+                .unwrap_or(false);
+            let size_mismatch = win
+                .outer_size()
+                .map(|s| s.width != width || s.height != height)
+                .unwrap_or(false);
+            if pos_mismatch || size_mismatch {
+                unsafe {
+                    let _ = SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, flags);
+                }
+            }
+            return;
+        }
+    }
+
+    let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    let _ = win.set_size(Size::Physical(PhysicalSize::new(width, height)));
 }
 
 /// 若匹配的插件独立窗口已存在，立即将新布局应用到该窗口
@@ -123,8 +174,7 @@ pub fn apply_plugin_window_layout(
             &layout,
             cursor_pos,
         );
-        let _ = win.set_size(Size::Physical(PhysicalSize::new(width, height)));
-        let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        apply_window_physical_bounds(&win, x, y, width, height);
     }
     if let Some(hide_on_blur) = spec.hide_on_blur {
         if let Ok(mut map) = plugin_blur_map().lock() {
@@ -190,6 +240,7 @@ pub struct PluginWindowOptions {
     pub resizable: Option<bool>,
     pub skip_taskbar: Option<bool>,
     pub reusable: Option<bool>,
+    pub shadow: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -171,6 +171,15 @@ fn test_main_window_pin_toggle() {
 }
 
 #[test]
+fn test_modal_dialog_guard_prevents_blur_hide() {
+    let guard = enter_modal_dialog();
+    assert!(is_modal_dialog_active());
+    drop(guard);
+    // 对话框刚关闭后仍处于短宽限期内，避免焦点交接瞬间误隐藏
+    assert!(is_modal_dialog_active());
+}
+
+#[test]
 fn test_validate_window_mode() {
     assert_eq!(validate_window_mode("fullscreen-overlay").unwrap(), "fullscreen-overlay");
     assert_eq!(validate_window_mode("floating").unwrap(), "floating");
