@@ -1041,11 +1041,11 @@ export function createLukitClient(options: LukitClientOptions = {}) {
           typeof options?.padding === "number" && Number.isFinite(options.padding)
             ? options.padding
             : 0;
-        let lastSent = -1;
+        let lastSent: number | null = null;
         const measureAndSend = () => {
           const rectH = el.getBoundingClientRect().height;
           const scrollH = el.scrollHeight;
-          let h = Math.ceil(Math.max(rectH, scrollH) + padding);
+          let h = Math.max(0, Math.ceil(Math.max(rectH, scrollH) + padding));
           if (
             typeof options?.minHeight === "number" &&
             Number.isFinite(options.minHeight)
@@ -1058,7 +1058,14 @@ export function createLukitClient(options: LukitClientOptions = {}) {
           ) {
             h = Math.min(Math.ceil(options.maxHeight), h);
           }
-          if (Math.abs(h - lastSent) <= 1) return;
+          if (
+            lastSent !== null &&
+            !(h === 0 && lastSent !== 0) &&
+            !(lastSent === 0 && h !== 0) &&
+            Math.abs(h - lastSent) <= 1
+          ) {
+            return;
+          }
           lastSent = h;
           window.parent.postMessage(
             { type: "lukit:resize", height: h, mode: "content" },
