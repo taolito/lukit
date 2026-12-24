@@ -1,3 +1,6 @@
+use std::fs;
+use serde_json::json;
+
 use super::*;
 use crate::config::ensure_default_files;
 
@@ -112,4 +115,85 @@ fn test_png_base64_rgba_roundtrip() {
         decode_image_base64_to_rgba(&format!("data:image/png;base64,{b64}")).expect("decode");
     assert_eq!((w, h), (2, 2));
     assert_eq!(decoded, rgba);
+}
+
+#[test]
+fn test_png_compression_modes_roundtrip() {
+    let rgba = vec![
+        255, 0, 0, 255,
+        0, 255, 0, 255,
+        0, 0, 255, 255,
+        255, 255, 255, 128,
+    ];
+    for mode in [
+        PngCompression::Fast,
+        PngCompression::Balanced,
+        PngCompression::High,
+    ] {
+        let bytes = rgba_to_png_bytes_with_compression(2, 2, &rgba, mode).expect("encode");
+        let (w, h, decoded) = decode_png_bytes_to_rgba(&bytes).expect("decode");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, rgba);
+    }
+}
+
+#[test]
+fn test_attach_encoded_image_modes() {
+    let sample = b"hello-png";
+    let mut obj_data_url = serde_json::Map::new();
+    system_io::attach_encoded_image(
+        &mut obj_data_url,
+        "image/png",
+        sample,
+        system_io::ImageEncoding::DataUrl,
+    );
+    assert!(obj_data_url.contains_key("dataUrl"));
+    assert!(!obj_data_url.contains_key("base64"));
+
+    let mut obj_base64 = serde_json::Map::new();
+    system_io::attach_encoded_image(
+        &mut obj_base64,
+        "image/png",
+        sample,
+        system_io::ImageEncoding::Base64,
+    );
+    assert!(obj_base64.contains_key("base64"));
+    assert!(!obj_base64.contains_key("dataUrl"));
+
+    let mut obj_both = serde_json::Map::new();
+    system_io::attach_encoded_image(
+        &mut obj_both,
+        "image/png",
+        sample,
+        system_io::ImageEncoding::Both,
+    );
+    assert!(obj_both.contains_key("dataUrl"));
+    assert!(obj_both.contains_key("base64"));
+
+    let mut obj_none = serde_json::Map::new();
+    system_io::attach_encoded_image(
+        &mut obj_none,
+        "image/png",
+        sample,
+        system_io::ImageEncoding::None,
+    );
+    assert!(obj_none.is_empty());
+}
+
+#[test]
+fn test_write_plugin_blob_bytes_persists_and_tracks_total() {
+    let tmp = std::env::temp_dir().join(format!("lukit_blob_helper_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let paths = LukitPaths::from_root(tmp.clone());
+
+    let (sz1, total1) = write_plugin_blob_bytes(&paths, TEST_PLUGIN_ID, "cap.png", b"12345")
+        .expect("write blob 1");
+    assert_eq!((sz1, total1), (5, 5));
+
+    let (sz2, total2) = write_plugin_blob_bytes(&paths, TEST_PLUGIN_ID, "cap.png", b"12345678")
+        .expect("overwrite blob 1");
+    assert_eq!((sz2, total2), (8, 8));
+
+    assert!(write_plugin_blob_bytes(&paths, TEST_PLUGIN_ID, "../escape.png", b"x").is_err());
+    let _ = fs::remove_dir_all(&tmp);
 }

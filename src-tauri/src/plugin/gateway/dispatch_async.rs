@@ -12,11 +12,14 @@ use crate::window;
 use super::dispatch_sync::dispatch_plugin_action;
 use super::http::handle_http_fetch;
 use super::system_io::{
-    capture_screen_png, decode_image_base64_to_rgba, hide_windows_on_main_thread_sync,
-    parse_capture_region, restore_external_foreground_on_main_thread_sync,
-    simulate_paste, CaptureRegion,
+    attach_encoded_image, capture_screen_png_bytes, decode_image_base64_to_rgba,
+    hide_windows_on_main_thread_sync, parse_capture_region, parse_image_encoding,
+    parse_png_compression, restore_external_foreground_on_main_thread_sync, simulate_paste,
+    CaptureRegion, ImageEncoding, PngCompression,
 };
-use super::{load_enabled_manifest, verify_plugin_permission};
+use super::{
+    load_enabled_manifest, validate_blob_key, verify_plugin_permission, write_plugin_blob_bytes,
+};
 
 /// 异步统一入口：支持网络代理、窗口联动、剪贴板历史及屏幕截图
 pub async fn dispatch_plugin_action_async(
@@ -548,6 +551,21 @@ pub async fn dispatch_plugin_action_async(
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
+            let save_to_blob = payload
+                .get("saveToBlob")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(key) = save_to_blob {
+                verify_plugin_permission(paths, plugin_id, "storage.write")?;
+                validate_blob_key(key)?;
+            }
+            let default_encoding = if save_to_blob.is_some() {
+                ImageEncoding::None
+            } else {
+                ImageEncoding::Both
+            };
+            let encoding = parse_image_encoding(&payload, default_encoding);
             let full = payload
                 .get("full")
                 .and_then(|v| v.as_bool())
@@ -557,15 +575,19 @@ pub async fn dispatch_plugin_action_async(
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize);
             let preview = history.get_image_preview(id, !full, file_index)?;
-            let base64 = preview.to_base64();
-            Ok(json!({
-                "id": id,
-                "width": preview.width,
-                "height": preview.height,
-                "mime": preview.mime,
-                "base64": base64,
-                "dataUrl": format!("data:{};base64,{base64}", preview.mime),
-            }))
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), json!(id));
+            obj.insert("width".into(), json!(preview.width));
+            obj.insert("height".into(), json!(preview.height));
+            obj.insert("mime".into(), json!(preview.mime));
+            obj.insert("sizeBytes".into(), json!(preview.bytes.len()));
+            if let Some(key) = save_to_blob {
+                let (_, total) = write_plugin_blob_bytes(paths, plugin_id, key, &preview.bytes)?;
+                obj.insert("blobKey".into(), json!(key));
+                obj.insert("blobTotalBytes".into(), json!(total));
+            }
+            attach_encoded_image(&mut obj, &preview.mime, &preview.bytes, encoding);
+            Ok(Value::Object(obj))
         }
         "clipboardHistory.pin" => {
             verify_plugin_permission(paths, plugin_id, "clipboardHistory.write")?;
@@ -772,18 +794,68 @@ pub async fn dispatch_plugin_action_async(
                     }
                 };
 
-            if hide_window {
-                hide_windows_on_main_thread_sync(app, None);
-                std::thread::sleep(Duration::from_millis(160));
+            let compression = parse_png_compression(&payload, PngCompression::Fast);
+            let save_to_blob = payload
+                .get("saveToBlob")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref key) = save_to_blob {
+                verify_plugin_permission(paths, plugin_id, "storage.write")?;
+                validate_blob_key(key)?;
             }
-            let result = capture_screen_png(cap_region, interactive);
-            if hide_window && restore_window {
+            let default_encoding = if save_to_blob.is_some() {
+                ImageEncoding::None
+            } else {
+                ImageEncoding::DataUrl
+            };
+            let encoding = parse_image_encoding(&payload, default_encoding);
+            let hide_delay_ms = payload
+                .get("hideDelayMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40)
+                .clamp(0, 1000);
+
+            let was_visible = if hide_window {
+                hide_windows_on_main_thread_sync(app, None)
+            } else {
+                false
+            };
+
+            let app_for_cap = app.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                if was_visible {
+                    // 仅当隐藏前确实可见时才轮询等待窗口隐藏完成，并留出极短合成器刷新余量（默认 40ms，替代硬编码 160ms）
+                    let poll_deadline =
+                        std::time::Instant::now() + Duration::from_millis(60);
+                    while std::time::Instant::now() < poll_deadline {
+                        let still_visible = app_for_cap
+                            .get_webview_window(window::MAIN_WINDOW_LABEL)
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                        if !still_visible {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                    if hide_delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(hide_delay_ms));
+                    }
+                }
+                capture_screen_png_bytes(cap_region, interactive, compression)
+            })
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("截屏后台任务异常：{e}")))?;
+
+            if hide_window && restore_window && was_visible {
                 let app_for_main = app.clone();
                 let _ = app.run_on_main_thread(move || {
                     let _ = window::show_launcher(&app_for_main);
                 });
             }
-            let (width, height, base64) = result?;
+
+            let (width, height, png_bytes) = result?;
             let final_bounds = if interactive {
                 window::DisplayRect {
                     x: resolved_bounds.x,
@@ -794,17 +866,25 @@ pub async fn dispatch_plugin_action_async(
             } else {
                 resolved_bounds
             };
-            Ok(json!({
-                "width": width,
-                "height": height,
-                "base64": base64,
-                "dataUrl": format!("data:image/png;base64,{base64}"),
-                "target": resolved_target,
-                "displayId": resolved_display_id,
-                "scaleFactor": resolved_scale,
-                "bounds": final_bounds,
-                "displays": snapshot.displays,
-            }))
+
+            let mut obj = serde_json::Map::new();
+            obj.insert("width".into(), json!(width));
+            obj.insert("height".into(), json!(height));
+            obj.insert("mime".into(), json!("image/png"));
+            obj.insert("sizeBytes".into(), json!(png_bytes.len()));
+            obj.insert("target".into(), json!(resolved_target));
+            obj.insert("displayId".into(), json!(resolved_display_id));
+            obj.insert("scaleFactor".into(), json!(resolved_scale));
+            obj.insert("bounds".into(), json!(final_bounds));
+            obj.insert("displays".into(), json!(snapshot.displays));
+
+            if let Some(ref key) = save_to_blob {
+                let (_, total) = write_plugin_blob_bytes(paths, plugin_id, key, &png_bytes)?;
+                obj.insert("blobKey".into(), json!(key));
+                obj.insert("blobTotalBytes".into(), json!(total));
+            }
+            attach_encoded_image(&mut obj, "image/png", &png_bytes, encoding);
+            Ok(Value::Object(obj))
         }
         _ => dispatch_plugin_action(paths, plugin_id, action, payload),
     }

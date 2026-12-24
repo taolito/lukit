@@ -10,12 +10,29 @@ export interface FileDialogFilter {
   extensions: string[];
 }
 
+/** 统一图片 IPC 编码策略（减少大体积截图/图片的 IPC 冗余传输） */
+export type ImageEncoding = "dataUrl" | "base64" | "both" | "none";
+
+/** PNG 编码压缩策略：fast（默认，5-10x 更快）| balanced | high */
+export type PngCompression = "fast" | "balanced" | "high";
+
+export interface ImageTransferOptions {
+  /** 返回编码格式：dataUrl | base64 | both | none（配合 saveToBlob 时默认 none） */
+  encoding?: ImageEncoding;
+  /** 将原始图片字节直接原子写入插件私有 Blob 存储（需声明 storage.write 权限），跳过大体积 Base64 IPC 往返 */
+  saveToBlob?: string;
+}
+
 export interface ClipboardImageResult {
   width: number;
   height: number;
   mime?: string;
-  base64: string;
-  dataUrl: string;
+  sizeBytes?: number;
+  base64?: string;
+  dataUrl?: string;
+  /** 若调用时指定了 saveToBlob，则返回已写入的 Blob 键名与当前总用量 */
+  blobKey?: string;
+  blobTotalBytes?: number;
 }
 
 export interface ClipboardFileEntry {
@@ -76,11 +93,15 @@ export interface DisplaysSnapshot {
 
 export type ScreenCaptureTarget = "cursor" | "primary" | "virtual" | "display";
 
-export interface ScreenCaptureOptions {
-  /** 截图前自动隐藏 Lukit 主窗口（默认 true） */
+export interface ScreenCaptureOptions extends ImageTransferOptions {
+  /** 截图前自动隐藏 Lukit 主窗口（默认 true；若主窗口原本已隐藏则 0ms 跳过等待） */
   hideWindow?: boolean;
-  /** 截图完成后自动恢复 Lukit 主窗口（默认 true） */
+  /** 截图完成后自动恢复 Lukit 主窗口（默认 true，仅在截图前确实可见时恢复） */
   restoreWindow?: boolean;
+  /** 隐藏主窗口后等待桌面合成器刷新的最小余量（毫秒，默认 40，范围 0..1000） */
+  hideDelayMs?: number;
+  /** PNG 编码压缩策略：fast（默认，适合 4K/多屏实时截图）| balanced | high */
+  compression?: PngCompression;
   /** 交互式选区截图（macOS 原生支持） */
   interactive?: boolean;
   /** 截屏目标策略：cursor（默认，光标所在屏）| primary | virtual（全虚拟桌面）| display */
@@ -492,7 +513,7 @@ export interface LukitPluginPermissionMap {
   "clipboard.read": { args: Record<string, never>; result: { text: string } };
   "clipboard.write": { args: { text: string }; result: { ok: boolean } };
   "clipboard.readImage": {
-    args: Record<string, never>;
+    args: ImageTransferOptions;
     result: ClipboardImageResult;
   };
   "clipboard.writeImage": {
@@ -572,15 +593,8 @@ export interface LukitPluginPermissionMap {
     result: { items: ClipboardHistoryItem[] };
   };
   "clipboardHistory.getImage": {
-    args: { id: string; full?: boolean; fileIndex?: number };
-    result: {
-      id: string;
-      width: number;
-      height: number;
-      mime?: string;
-      base64: string;
-      dataUrl: string;
-    };
+    args: { id: string; full?: boolean; fileIndex?: number } & ImageTransferOptions;
+    result: ClipboardImageResult & { id: string };
   };
   "clipboardHistory.pin": {
     args: { id: string; pinned: boolean };
@@ -1246,7 +1260,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     clipboard: {
       read: () => invoke("clipboard.read"),
       write: (text: string) => invoke("clipboard.write", { text }),
-      readImage: () => invoke("clipboard.readImage"),
+      readImage: (opts?: ImageTransferOptions) => invoke("clipboard.readImage", opts),
       writeImage: (payload: { base64?: string; dataUrl?: string }) =>
         invoke("clipboard.writeImage", payload),
       readFiles: () => invoke("clipboard.readFiles"),
@@ -1261,8 +1275,10 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       }) => invoke("clipboardHistory.list", opts),
       search: (query: string, limit?: number) =>
         invoke("clipboardHistory.search", { query, limit }),
-      getImage: (id: string, opts?: { full?: boolean; fileIndex?: number }) =>
-        invoke("clipboardHistory.getImage", { id, ...opts }),
+      getImage: (
+        id: string,
+        opts?: { full?: boolean; fileIndex?: number } & ImageTransferOptions
+      ) => invoke("clipboardHistory.getImage", { id, ...opts }),
       pin: (id: string, pinned: boolean) =>
         invoke("clipboardHistory.pin", { id, pinned }),
       delete: (id: string) => invoke("clipboardHistory.delete", { id }),

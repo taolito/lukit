@@ -108,6 +108,37 @@ pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f6
 #[cfg(target_os = "windows")]
 const BORDERLESS_SUBCLASS_ID: usize = 0x4C55_4B49; // "LUKI"
 
+/// 通用无边框窗口非客户区剥离策略（适用于主窗口、全屏透明覆盖层及任意 decorations: false 独立窗口）
+#[derive(Debug, Clone, Copy)]
+pub struct BorderlessChromeOptions {
+    /// 通过 DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED 彻底关闭 DWM 非客户区绘制（杜绝 Basic 主题蓝灰标题栏/粗边框）
+    pub disable_dwm_nc_rendering: bool,
+    /// 通过 DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE 消除 Windows 11 1px 系统描边
+    pub disable_dwm_border: bool,
+    /// 通过 DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND 禁用系统圆角裁切（全屏遮罩与透明自定义圆角窗口必备）
+    pub disable_rounded_corners: bool,
+}
+
+impl Default for BorderlessChromeOptions {
+    fn default() -> Self {
+        Self {
+            disable_dwm_nc_rendering: true,
+            disable_dwm_border: true,
+            disable_rounded_corners: true,
+        }
+    }
+}
+
+impl BorderlessChromeOptions {
+    pub fn for_window(disable_rounded_corners: bool) -> Self {
+        Self {
+            disable_dwm_nc_rendering: true,
+            disable_dwm_border: true,
+            disable_rounded_corners,
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 const WIN32_CHROME_STYLE_MASK: u32 = {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -123,13 +154,22 @@ const WIN32_CHROME_STYLE_MASK: u32 = {
         | WS_DLGFRAME
 };
 
+#[cfg(target_os = "windows")]
+const WIN32_CHROME_EXSTYLE_MASK: u32 = {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE,
+    };
+    WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE
+};
+
 /// Win32 子类化拦截器：
-/// tao 在每次 show/hide/set_always_on_top 时会通过 WindowFlags::apply_diff 重新写入 WS_CAPTION | WS_SYSMENU，
-/// 配合 SetWindowRgn 后会导致拖动、输入或切换焦点时 DefWindowProc 闪现经典白色标题栏。
-/// 本子类化在内核消息层永久拦截三处入口：
-/// 1) WM_STYLECHANGING：实时剔除 tao 重新注入的标题栏/系统菜单样式位；
-/// 2) WM_NCPAINT：直接返回 0，禁止任何非客户区 GDI 绘制；
-/// 3) WM_NCACTIVATE：以 lParam = -1 转发给 tao 与 DefWindowProc，保留焦点事件同时彻底禁绘标题栏。
+/// tao 在每次 show/hide/set_always_on_top/SetWindowPos 时会重新写入 WS_CAPTION | WS_SYSMENU 或触发非客户区重算，
+/// 导致无边框/透明窗口闪现经典 Basic 蓝灰标题栏与四周粗边框。
+/// 本子类化在内核消息层永久拦截四处入口：
+/// 1) WM_NCCALCSIZE：直接返回 0，将整个窗口矩形归为客户区，彻底归零非客户区尺寸；
+/// 2) WM_STYLECHANGING：实时剔除 GWL_STYLE 与 GWL_EXSTYLE 中重新注入的标题栏/边框样式位；
+/// 3) WM_NCPAINT：直接返回 0，禁止任何非客户区 GDI 绘制；
+/// 4) WM_NCACTIVATE：以 lParam = -1 转发给 tao 与 DefWindowProc，保留焦点事件同时彻底禁绘标题栏。
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn borderless_chrome_guard_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -141,18 +181,23 @@ unsafe extern "system" fn borderless_chrome_guard_proc(
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_STYLECHANGING,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
+        GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
+        WM_NCPAINT, WM_STYLECHANGING, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
     };
 
     match umsg {
+        WM_NCCALCSIZE => 0,
         WM_STYLECHANGING => {
-            if wparam as i32 == GWL_STYLE && lparam != 0 {
+            if lparam != 0 {
                 let st = &mut *(lparam as *mut STYLESTRUCT);
-                st.styleNew = (st.styleNew & !WIN32_CHROME_STYLE_MASK)
-                    | WS_POPUP
-                    | WS_CLIPCHILDREN
-                    | WS_CLIPSIBLINGS;
+                if wparam as i32 == GWL_STYLE {
+                    st.styleNew = (st.styleNew & !WIN32_CHROME_STYLE_MASK)
+                        | WS_POPUP
+                        | WS_CLIPCHILDREN
+                        | WS_CLIPSIBLINGS;
+                } else if wparam as i32 == GWL_EXSTYLE {
+                    st.styleNew &= !WIN32_CHROME_EXSTYLE_MASK;
+                }
             }
             DefSubclassProc(hwnd, umsg, wparam, lparam)
         }
@@ -166,13 +211,20 @@ unsafe extern "system" fn borderless_chrome_guard_proc(
     }
 }
 
-/// 彻底剥离 Windows 无边框窗口残余的 WS_CAPTION / WS_SYSMENU / 边框样式位并安装持久化子类化保护，
-/// 杜绝 tao 重写 GWL_STYLE 或拖动/输入/失焦时系统 DefWindowProc 闪现经典白色控制栏
+/// 彻底剥离 Windows 无边框窗口残余的 GWL_STYLE / GWL_EXSTYLE 非客户区样式位、关闭 DWM 非客户区渲染与边框，
+/// 并安装持久化子类化保护（覆盖主窗口、全屏透明覆盖层及所有自定义无边框独立插件窗口）。
 #[cfg(target_os = "windows")]
-pub fn strip_windows_nonclient_chrome(window: &WebviewWindow) {
+pub fn strip_windows_nonclient_chrome_with_options(
+    window: &WebviewWindow,
+    options: BorderlessChromeOptions,
+) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
     use windows_sys::Win32::UI::Shell::SetWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
         WS_POPUP,
     };
@@ -186,27 +238,74 @@ pub fn strip_windows_nonclient_chrome(window: &WebviewWindow) {
                 BORDERLESS_SUBCLASS_ID,
                 0,
             );
+
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
             let next_style =
                 (style & !WIN32_CHROME_STYLE_MASK) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
             if next_style != style {
                 SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
-                let _ = SetWindowPos(
+            }
+
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let next_ex_style = ex_style & !WIN32_CHROME_EXSTYLE_MASK;
+            if next_ex_style != ex_style {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex_style as i32);
+            }
+
+            if options.disable_dwm_nc_rendering {
+                let policy = DWMNCRP_DISABLED;
+                let _ = DwmSetWindowAttribute(
                     hwnd,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    DWMWA_NCRENDERING_POLICY as u32,
+                    &policy as *const _ as *const _,
+                    std::mem::size_of_val(&policy) as u32,
                 );
             }
+
+            if options.disable_dwm_border {
+                let color = DWMWA_COLOR_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR as u32,
+                    &color as *const _ as *const _,
+                    std::mem::size_of_val(&color) as u32,
+                );
+            }
+
+            if options.disable_rounded_corners {
+                let corner = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    &corner as *const _ as *const _,
+                    std::mem::size_of_val(&corner) as u32,
+                );
+            }
+
+            // 主动触发一次 SWP_FRAMECHANGED，确保 WM_NCCALCSIZE 立即生效并将非客户区尺寸归零
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn strip_windows_nonclient_chrome(_window: &WebviewWindow) {}
+pub fn strip_windows_nonclient_chrome_with_options(
+    _window: &WebviewWindow,
+    _options: BorderlessChromeOptions,
+) {
+}
+
+pub fn strip_windows_nonclient_chrome(window: &WebviewWindow) {
+    strip_windows_nonclient_chrome_with_options(window, BorderlessChromeOptions::default());
+}
 
 /// 启动阶段（窗口尚未显示时）一次性剥离非客户区标题栏样式并将 Windows 主窗口固定为最大逻辑高度 760×640，
 /// 随后仅用 SetWindowRgn 动态更新可视与可点击区域，避免运行期 set_size 拉伸抽动与失焦闪现系统标题栏

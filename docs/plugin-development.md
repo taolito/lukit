@@ -360,7 +360,10 @@ await lukit.window.open({
 - `screen.listDisplays`（无需额外高危权限）：返回当前光标坐标 `cursor`、`cursorDisplayId`、跨屏合并边界 `virtualBounds` 以及每个显示器的 `id`、`bounds`、`workArea`、`scaleFactor`、`isPrimary`、`isCursor`。
 - `screen.capture`（需 `screen.capture` 权限）：
   - 支持 `target`: `"cursor"`（默认，自动对齐光标所在屏）、`"primary"`、`"virtual"`（全虚拟桌面多屏拼接）或 `"display"` 配合 `displayId`；同时支持虚拟桌面物理坐标 `region: { x, y, width, height }`（兼容负坐标副屏）。
-  - 返回值除 `width` / `height` / `base64` / `dataUrl` 外，同时附带 `target`、`displayId`、`scaleFactor`、`bounds` 与 `displays` 列表，可直接与 `window.open({ pageId, display: res.displayId || "virtual" })` 1:1 像素对齐。
+  - **高性能 PNG 编码（`compression`）**：默认 `"fast"`（`Fast` + `NoFilter`，4K/多屏编码快 5–10×），也可按需指定 `"balanced"` 或 `"high"`。
+  - **按需编码与零 IPC 往返落盘（`encoding` / `saveToBlob`）**：默认 `encoding: "dataUrl"`（相比同时返回 `base64` + `dataUrl` 体积减半；兼容 `"base64"` / `"both"` / `"none"`）。传入 `saveToBlob: "<key>"`（需 `storage.write` 权限）时宿主直接将原始 PNG 写入插件私有 Blob 存储，且未显式传 `encoding` 时自动降为 `"none"`（零大体积 Base64 IPC 往返），同时返回 `blobKey`、`sizeBytes` 与 `blobTotalBytes`。（`clipboard.readImage` 与 `clipboardHistory.getImage` 亦同步支持 `encoding` 与 `saveToBlob`。）
+  - **智能窗口隐藏等待（`hideDelayMs`）**：`hideWindow: true` 时若主窗口原本已隐藏则 0ms 直接截屏；仅在实际隐藏可见窗口时短轮询隐藏态并等待 `hideDelayMs`（默认 `40ms`，可配 `0..1000`），且截屏与编码在后台阻塞线程池执行，不阻塞异步运行时。
+  - 返回值附带 `width`、`height`、`mime`、`sizeBytes`、`target`、`displayId`、`scaleFactor`、`bounds` 与 `displays` 列表，可直接与 `window.open({ pageId, display: res.displayId || "virtual" })` 1:1 像素对齐。
 
 ### 6.5 受控会话附件文件读取（`attachment.*`）
 

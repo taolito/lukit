@@ -9,18 +9,110 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde_json::Value;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::error::{LukitError, LukitResult};
 use crate::window;
 
-/// 将 RGBA 像素数组直接编码为 PNG 字节（避免不必要 Base64 往返）
-pub fn rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> LukitResult<Vec<u8>> {
+/// PNG 编码压缩策略：Fast 适合实时截屏（5-10x 更快），Balanced 适合持久化存储，High 适合最小体积
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PngCompression {
+    Fast,
+    Balanced,
+    High,
+}
+
+pub(super) fn parse_png_compression(payload: &Value, default: PngCompression) -> PngCompression {
+    match payload
+        .get("compression")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("fast") => PngCompression::Fast,
+        Some("balanced") | Some("default") => PngCompression::Balanced,
+        Some("high") | Some("best") => PngCompression::High,
+        _ => default,
+    }
+}
+
+/// 统一图片 IPC 编码策略：允许按需仅返回 dataUrl / base64 / both，或配合 saveToBlob 使用 none 零 IPC 传输
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImageEncoding {
+    DataUrl,
+    Base64,
+    Both,
+    None,
+}
+
+pub(super) fn parse_image_encoding(payload: &Value, default: ImageEncoding) -> ImageEncoding {
+    match payload
+        .get("encoding")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("dataurl") | Some("data-url") | Some("data_url") => ImageEncoding::DataUrl,
+        Some("base64") => ImageEncoding::Base64,
+        Some("both") => ImageEncoding::Both,
+        Some("none") => ImageEncoding::None,
+        _ => default,
+    }
+}
+
+pub(super) fn attach_encoded_image(
+    obj: &mut serde_json::Map<String, Value>,
+    mime: &str,
+    bytes: &[u8],
+    encoding: ImageEncoding,
+) {
+    match encoding {
+        ImageEncoding::None => {}
+        ImageEncoding::Base64 => {
+            obj.insert("base64".into(), Value::String(BASE64_STANDARD.encode(bytes)));
+        }
+        ImageEncoding::DataUrl => {
+            let b64 = BASE64_STANDARD.encode(bytes);
+            obj.insert(
+                "dataUrl".into(),
+                Value::String(format!("data:{mime};base64,{b64}")),
+            );
+        }
+        ImageEncoding::Both => {
+            let b64 = BASE64_STANDARD.encode(bytes);
+            obj.insert(
+                "dataUrl".into(),
+                Value::String(format!("data:{mime};base64,{b64}")),
+            );
+            obj.insert("base64".into(), Value::String(b64));
+        }
+    }
+}
+
+/// 将 RGBA 像素数组按指定压缩级别直接编码为 PNG 字节
+pub fn rgba_to_png_bytes_with_compression(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    compression: PngCompression,
+) -> LukitResult<Vec<u8>> {
     let mut png_bytes = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        match compression {
+            PngCompression::Fast => {
+                encoder.set_compression(png::Compression::Fast);
+                encoder.set_filter(png::Filter::NoFilter);
+            }
+            PngCompression::Balanced => {
+                encoder.set_compression(png::Compression::Balanced);
+            }
+            PngCompression::High => {
+                encoder.set_compression(png::Compression::High);
+            }
+        }
         let mut writer = encoder
             .write_header()
             .map_err(|e| LukitError::Clipboard(format!("PNG 编码头失败：{e}")))?;
@@ -29,6 +121,11 @@ pub fn rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> LukitResult<Ve
             .map_err(|e| LukitError::Clipboard(format!("PNG 编码数据失败：{e}")))?;
     }
     Ok(png_bytes)
+}
+
+/// 将 RGBA 像素数组直接编码为 PNG 字节（默认 Balanced，适合剪贴板持久化存储）
+pub fn rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> LukitResult<Vec<u8>> {
+    rgba_to_png_bytes_with_compression(width, height, rgba, PngCompression::Balanced)
 }
 
 /// 将 RGBA 像素数组编码为 PNG Base64 字符串
@@ -116,27 +213,49 @@ pub(super) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> LukitResult<()> {
     Ok(())
 }
 
-/// 同步切回主 UI 线程关闭插件窗并隐藏主启动器，杜绝 Tokio 工作线程直接调用 Win32 ShowWindow/hide 与消息循环竞态
-pub(super) fn hide_windows_on_main_thread_sync(app: &AppHandle, plugin_id: Option<&str>) {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+/// 同步切回主 UI 线程关闭插件窗并隐藏主启动器，杜绝 Tokio 工作线程直接调用 Win32 ShowWindow/hide 与消息循环竞态。
+/// 返回隐藏前是否有主窗口或插件窗口处于可见状态，便于调用方按需决定是否等待合成器刷新。
+pub(super) fn hide_windows_on_main_thread_sync(app: &AppHandle, plugin_id: Option<&str>) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
     let app_for_main = app.clone();
     let pid_owned = plugin_id.map(str::to_string);
     if app
         .run_on_main_thread(move || {
+            let mut any_visible = app_for_main
+                .get_webview_window(window::MAIN_WINDOW_LABEL)
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
             if let Some(pid) = pid_owned.as_deref() {
-                let _ = window::close_plugin_windows(&app_for_main, pid, None);
+                if let Ok(closed) = window::close_plugin_windows(&app_for_main, pid, None) {
+                    if closed > 0 {
+                        any_visible = true;
+                    }
+                }
             }
-            let _ = window::hide_launcher(&app_for_main);
-            let _ = tx.send(());
+            if any_visible {
+                let _ = window::hide_launcher(&app_for_main);
+            }
+            let _ = tx.send(any_visible);
         })
         .is_ok()
     {
-        let _ = rx.recv_timeout(Duration::from_millis(300));
+        rx.recv_timeout(Duration::from_millis(300)).unwrap_or(false)
     } else {
+        let mut any_visible = app
+            .get_webview_window(window::MAIN_WINDOW_LABEL)
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
         if let Some(pid) = plugin_id {
-            let _ = window::close_plugin_windows(app, pid, None);
+            if let Ok(closed) = window::close_plugin_windows(app, pid, None) {
+                if closed > 0 {
+                    any_visible = true;
+                }
+            }
         }
-        let _ = window::hide_launcher(app);
+        if any_visible {
+            let _ = window::hide_launcher(app);
+        }
+        any_visible
     }
 }
 
@@ -260,11 +379,22 @@ pub(super) fn parse_capture_region(payload: &Value) -> Option<CaptureRegion> {
     })
 }
 
-/// 跨平台屏幕截图（返回 width, height, PNG Base64）
-pub(super) fn capture_screen_png(
+/// 仅读取 PNG 头部尺寸，避免为获取宽高完整解码整张位图
+fn read_png_dimensions(bytes: &[u8]) -> LukitResult<(u32, u32)> {
+    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let reader = decoder
+        .read_info()
+        .map_err(|e| LukitError::InvalidPluginAction(format!("读取 PNG 尺寸头失败：{e}")))?;
+    let info = reader.info();
+    Ok((info.width, info.height))
+}
+
+/// 跨平台屏幕截图（返回 width, height, 原始 PNG 字节；默认使用 Fast 编码以显著降低 4K/多屏延迟）
+pub(super) fn capture_screen_png_bytes(
     region: Option<CaptureRegion>,
     _interactive: bool,
-) -> LukitResult<(u32, u32, String)> {
+    compression: PngCompression,
+) -> LukitResult<(u32, u32, Vec<u8>)> {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Graphics::Gdi::{
@@ -356,8 +486,8 @@ pub(super) fn capture_screen_png(
                 px.swap(0, 2);
                 px[3] = 255;
             }
-            let b64 = rgba_to_png_base64(width, height, &bgra)?;
-            return Ok((width, height, b64));
+            let png_bytes = rgba_to_png_bytes_with_compression(width, height, &bgra, compression)?;
+            return Ok((width, height, png_bytes));
         }
     }
 
@@ -384,9 +514,9 @@ pub(super) fn capture_screen_png(
         }
         let bytes = fs::read(&tmp)?;
         let _ = fs::remove_file(&tmp);
-        let b64 = BASE64_STANDARD.encode(&bytes);
-        let (w, h, _) = decode_image_base64_to_rgba(&b64)?;
-        return Ok((w, h, b64));
+        let _ = compression;
+        let (w, h) = read_png_dimensions(&bytes)?;
+        return Ok((w, h, bytes));
     }
 
     #[cfg(target_os = "linux")]
@@ -420,9 +550,9 @@ pub(super) fn capture_screen_png(
         }
         let bytes = fs::read(&tmp)?;
         let _ = fs::remove_file(&tmp);
-        let b64 = BASE64_STANDARD.encode(&bytes);
-        let (w, h, _) = decode_image_base64_to_rgba(&b64)?;
-        return Ok((w, h, b64));
+        let _ = compression;
+        let (w, h) = read_png_dimensions(&bytes)?;
+        return Ok((w, h, bytes));
     }
 
     #[allow(unreachable_code)]

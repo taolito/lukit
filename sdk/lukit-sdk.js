@@ -479,7 +479,7 @@ function createLukitClient(options = {}) {
         clipboard: {
             read: () => invoke("clipboard.read"),
             write: (text) => invoke("clipboard.write", { text }),
-            readImage: () => invoke("clipboard.readImage"),
+            readImage: (opts) => invoke("clipboard.readImage", opts),
             writeImage: (payload) => invoke("clipboard.writeImage", payload),
             readFiles: () => invoke("clipboard.readFiles"),
             writeFiles: (paths) => invoke("clipboard.writeFiles", { paths }),

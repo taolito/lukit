@@ -22,16 +22,16 @@ use crate::sync::{
 };
 
 use super::system_io::{
-    decode_image_base64_to_rgba, dir_total_bytes, open_external_url, parse_filters,
-    pick_open_file, pick_save_file, reveal_in_explorer, strip_base64_prefix,
-    write_bytes_atomic,
+    attach_encoded_image, decode_image_base64_to_rgba, open_external_url,
+    parse_filters, parse_image_encoding, pick_open_file, pick_save_file, reveal_in_explorer,
+    strip_base64_prefix, write_bytes_atomic, ImageEncoding,
 };
 use super::attachment::{
     handle_attachment_list_files, handle_attachment_read_file, handle_attachment_stat,
 };
 use super::{
     load_enabled_manifest, validate_blob_key, validate_external_url, verify_plugin_permission,
-    MAX_BLOB_BYTES, MAX_PLUGIN_BLOBS_TOTAL_BYTES,
+    write_plugin_blob_bytes, MAX_PLUGIN_BLOBS_TOTAL_BYTES,
 };
 
 /// 统一的高危 IPC 权限网关分发入口（同步能力）
@@ -107,19 +107,39 @@ pub fn dispatch_plugin_action(
         }
         "clipboard.readImage" => {
             verify_plugin_permission(paths, plugin_id, "clipboard.readImage")?;
+            let save_to_blob = payload
+                .get("saveToBlob")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(key) = save_to_blob {
+                verify_plugin_permission(paths, plugin_id, "storage.write")?;
+                validate_blob_key(key)?;
+            }
+            let default_encoding = if save_to_blob.is_some() {
+                ImageEncoding::None
+            } else {
+                ImageEncoding::Both
+            };
+            let encoding = parse_image_encoding(&payload, default_encoding);
             let Some((width, height, png_bytes, _)) =
                 crate::clipboard_history::read_clipboard_image_native()
                     .map_err(|_| LukitError::Clipboard("剪贴板正被其他程序占用，请稍后重试".into()))?
             else {
                 return Err(LukitError::Clipboard("剪贴板中无可用图片".into()));
             };
-            let base64 = BASE64_STANDARD.encode(&png_bytes);
-            Ok(json!({
-                "width": width,
-                "height": height,
-                "base64": base64,
-                "dataUrl": format!("data:image/png;base64,{base64}"),
-            }))
+            let mut obj = serde_json::Map::new();
+            obj.insert("width".into(), json!(width));
+            obj.insert("height".into(), json!(height));
+            obj.insert("mime".into(), json!("image/png"));
+            obj.insert("sizeBytes".into(), json!(png_bytes.len()));
+            if let Some(key) = save_to_blob {
+                let (_, total) = write_plugin_blob_bytes(paths, plugin_id, key, &png_bytes)?;
+                obj.insert("blobKey".into(), json!(key));
+                obj.insert("blobTotalBytes".into(), json!(total));
+            }
+            attach_encoded_image(&mut obj, "image/png", &png_bytes, encoding);
+            Ok(Value::Object(obj))
         }
         "clipboard.writeImage" => {
             verify_plugin_permission(paths, plugin_id, "clipboard.writeImage")?;
@@ -233,27 +253,11 @@ pub fn dispatch_plugin_action(
                 ));
             };
 
-            if bytes.len() > MAX_BLOB_BYTES {
-                return Err(LukitError::InvalidPluginAction(format!(
-                    "单个二进制附件不能超过 {} MB",
-                    MAX_BLOB_BYTES / (1024 * 1024)
-                )));
-            }
-            let blobs_dir = paths.plugin_blobs_dir(plugin_id);
-            let target = blobs_dir.join(key);
-            let existing = fs::metadata(&target).map(|m| m.len() as usize).unwrap_or(0);
-            let total = dir_total_bytes(&blobs_dir).saturating_sub(existing) + bytes.len();
-            if total > MAX_PLUGIN_BLOBS_TOTAL_BYTES {
-                return Err(LukitError::InvalidPluginAction(format!(
-                    "插件二进制存储总容量超出 {} MB 上限",
-                    MAX_PLUGIN_BLOBS_TOTAL_BYTES / (1024 * 1024)
-                )));
-            }
-            write_bytes_atomic(&target, &bytes)?;
+            let (size_bytes, total) = write_plugin_blob_bytes(paths, plugin_id, key, &bytes)?;
             Ok(json!({
                 "ok": true,
                 "key": key,
-                "sizeBytes": bytes.len(),
+                "sizeBytes": size_bytes,
                 "totalBytes": total,
             }))
         }

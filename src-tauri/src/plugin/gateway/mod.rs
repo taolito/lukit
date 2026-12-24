@@ -18,6 +18,7 @@ pub use dispatch_sync::dispatch_plugin_action;
 #[allow(unused_imports)]
 pub use system_io::{
     decode_image_base64_to_rgba, decode_png_bytes_to_rgba, rgba_to_png_base64, rgba_to_png_bytes,
+    rgba_to_png_bytes_with_compression, PngCompression,
 };
 pub use attachment::{clear_plugin_attachment_scope, set_plugin_attachment_scope};
 pub(crate) use system_io::{open_external_url, pick_open_file, FileDialogFilter};
@@ -115,3 +116,32 @@ pub fn validate_external_url(raw: &str) -> LukitResult<String> {
     }
 }
 
+/// 将原始字节原子写入插件私有二进制存储并执行配额校验，返回 (size_bytes, total_bytes)
+pub(super) fn write_plugin_blob_bytes(
+    paths: &LukitPaths,
+    plugin_id: &str,
+    key: &str,
+    bytes: &[u8],
+) -> LukitResult<(usize, usize)> {
+    validate_blob_key(key)?;
+    if bytes.len() > MAX_BLOB_BYTES {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "单个二进制附件不能超过 {} MB",
+            MAX_BLOB_BYTES / (1024 * 1024)
+        )));
+    }
+    let blobs_dir = paths.plugin_blobs_dir(plugin_id);
+    let target = blobs_dir.join(key);
+    let existing = std::fs::metadata(&target)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    let total = system_io::dir_total_bytes(&blobs_dir).saturating_sub(existing) + bytes.len();
+    if total > MAX_PLUGIN_BLOBS_TOTAL_BYTES {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "插件二进制存储总容量超出 {} MB 上限",
+            MAX_PLUGIN_BLOBS_TOTAL_BYTES / (1024 * 1024)
+        )));
+    }
+    system_io::write_bytes_atomic(&target, bytes)?;
+    Ok((bytes.len(), total))
+}

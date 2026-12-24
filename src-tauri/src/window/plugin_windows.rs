@@ -11,7 +11,7 @@ use crate::error::{LukitError, LukitResult};
 use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
 use crate::plugin::protocol::build_plugin_entry_url;
 use crate::plugin::manifest::PluginWindowSpec;
-use super::chrome::{hide_launcher, strip_windows_nonclient_chrome};
+use super::chrome::{hide_launcher, strip_windows_nonclient_chrome_with_options, BorderlessChromeOptions};
 use super::EVENT_WINDOW_SHOWN;
 use super::focus::{
     BLUR_CONFIRM_DELAY_MS, is_window_foreground_or_owned,
@@ -452,11 +452,26 @@ pub fn open_plugin_window(
     let mode = validate_window_mode(&opts.mode)?;
     let label = build_plugin_window_label(plugin_id, opts.label_suffix.as_deref());
     let cursor_pos = find_cursor_position_from_app(app);
+    let transparent = match mode {
+        "fullscreen-overlay" => true,
+        _ => opts.transparent.unwrap_or(false),
+    };
+    let decorations = match mode {
+        "fullscreen-overlay" => false,
+        "custom" => opts.decorations.unwrap_or(false),
+        _ => opts.decorations.unwrap_or(true),
+    };
 
     // 若同名独立窗口已存在，按配置隐藏主窗并在隐藏态或 cursor 锚点时重定位后可靠置前聚焦
     if let Some(existing) = app.get_webview_window(&label) {
         if opts.hide_main_window {
             let _ = hide_launcher(app);
+        }
+        if !decorations {
+            strip_windows_nonclient_chrome_with_options(
+                &existing,
+                BorderlessChromeOptions::for_window(mode == "fullscreen-overlay" || transparent),
+            );
         }
         let is_cursor_anchor = opts
             .layout
@@ -565,18 +580,9 @@ pub fn open_plugin_window(
         cursor_pos,
     );
 
-    let transparent = match mode {
-        "fullscreen-overlay" => true,
-        _ => opts.transparent.unwrap_or(false),
-    };
     let always_on_top = match mode {
         "fullscreen-overlay" | "custom" => opts.always_on_top.unwrap_or(true),
         _ => opts.always_on_top.unwrap_or(false),
-    };
-    let decorations = match mode {
-        "fullscreen-overlay" => false,
-        "custom" => opts.decorations.unwrap_or(false),
-        _ => opts.decorations.unwrap_or(true),
     };
     let resizable = opts.resizable.unwrap_or(mode == "floating");
     let skip_taskbar = opts.skip_taskbar.unwrap_or(mode != "floating");
@@ -625,7 +631,10 @@ pub fn open_plugin_window(
     }
     let win = builder.build()?;
     if !decorations {
-        strip_windows_nonclient_chrome(&win);
+        strip_windows_nonclient_chrome_with_options(
+            &win,
+            BorderlessChromeOptions::for_window(mode == "fullscreen-overlay" || transparent),
+        );
     }
     crate::memory::configure_webview_low_memory(&win);
 
