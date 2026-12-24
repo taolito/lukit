@@ -126,14 +126,18 @@ fn inject_iframe_escape_forwarder(bytes: Vec<u8>) -> Vec<u8> {
 
 /// 插件自定义协议统一 CSP 策略：
 /// - 放行 data:/blob: 图片、字体与媒体，确保剪贴板缩略图、截图预览、Canvas 导出与本地图片文件可正常渲染；
-/// - 保持 script-src / default-src 仅限本地插件协议源，维持沙箱隔离。
+/// - 放行 'wasm-unsafe-eval'、本地/data/blob connect-src 与 worker-src，原生支持 Rust/WebAssembly 插件
+///   （WebAssembly.instantiateStreaming、内联 WASM 与 Web Worker）；
+/// - 保持所有脚本、请求与 Worker 仅限本地插件协议源，维持外部网络沙箱隔离。
 const PLUGIN_CONTENT_SECURITY_POLICY: &str = concat!(
     "default-src 'self' plugin: http://plugin.localhost https://plugin.localhost; ",
     "img-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost; ",
     "media-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost; ",
     "font-src 'self' data: plugin: http://plugin.localhost https://plugin.localhost; ",
     "style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost; ",
-    "script-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost;"
+    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' plugin: http://plugin.localhost https://plugin.localhost; ",
+    "connect-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost; ",
+    "worker-src 'self' blob: plugin: http://plugin.localhost https://plugin.localhost;"
 );
 
 fn build_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response<Vec<u8>> {
@@ -191,15 +195,25 @@ fn resolve_safe_asset_path(plugin_root: &Path, rel_path: &str) -> Option<PathBuf
 }
 
 fn guess_mime(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref().unwrap_or("") {
         "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" => "application/json; charset=utf-8",
+        "wasm" => "application/wasm",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
         "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
         _ => "application/octet-stream",
     }
 }
@@ -247,6 +261,44 @@ mod tests {
             &format!("plugin://{plugin_id}/../config.json"),
         );
         assert_eq!(escape_resp.status(), StatusCode::FORBIDDEN);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_plugin_protocol_serves_wasm_mime_and_csp() {
+        let tmp = std::env::temp_dir().join(format!("lukit_proto_wasm_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = LukitPaths::from_root(tmp.clone());
+
+        ensure_default_files(&paths).expect("defaults");
+        let plugin_id = "rust-wasm-demo";
+        let plugin_dir = paths.plugin_dir(plugin_id);
+        fs::create_dir_all(plugin_dir.join("pkg")).expect("create pkg dir");
+        // Minimal valid WASM magic header ( asm v1)
+        let wasm_bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        fs::write(plugin_dir.join("pkg/demo_bg.wasm"), &wasm_bytes).expect("write wasm");
+        crate::config::save_enabled_plugins(&paths, &[plugin_id.to_string()])
+            .expect("save enabled plugins");
+
+        let resp = handle_plugin_request(&paths, &format!("plugin://{plugin_id}/pkg/demo_bg.wasm"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/wasm")
+        );
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("'wasm-unsafe-eval'"), "CSP missing wasm-unsafe-eval: {csp}");
+        assert!(csp.contains("connect-src 'self' data: blob:"), "CSP missing connect-src: {csp}");
+        assert!(csp.contains("worker-src 'self' blob:"), "CSP missing worker-src: {csp}");
+        assert_eq!(resp.body(), &wasm_bytes);
+        assert_eq!(guess_mime(Path::new("pkg/DEMO_BG.WASM")), "application/wasm");
 
         let _ = fs::remove_dir_all(&tmp);
     }

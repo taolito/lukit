@@ -403,6 +403,38 @@ await lukit.window.open({
   - 单个插件同步数据上限可由用户在设置中调整，范围为 **16 KB ～ 512 KB**（默认 **64 KB**）。
   - 可通过 `lukit.sync.quota()` 实时查询已用字节数；调用 `lukit.sync.write(data, ["apiToken"])` 时可指定 `secretFields`，用户开启云端加密后宿主会自动对其执行 AES-256-GCM 加密。
 
-## 9. 打包与发布到官方插件商店
+## 9. 使用 Rust + WebAssembly (WASM) 开发插件
+
+Lukit 插件自定义协议（`plugin://` / `http://plugin.localhost/`）原生支持 WebAssembly：
+
+- `.wasm` 文件自动以 `Content-Type: application/wasm` 返回，兼容 `WebAssembly.instantiateStreaming`。
+- 统一 CSP 已放行 `'wasm-unsafe-eval'`、本地/`data:`/`blob:` `connect-src` 及 `worker-src`（允许在 Web Worker 中运行 WASM），同时继续拦截未授权的外部网络请求。
+- 跨平台通用、无需为 Windows/macOS/Linux 分别编译二进制，也无需申请额外高危权限。
+
+### 9.1 使用 `wasm-pack` 构建并接入
+
+推荐使用 `wasm-pack` 编译为标准 ES Module（`--target web`），再在 `index.html` 中加载：
+
+```bash
+wasm-pack build --target web --out-dir dist/pkg
+```
+
+在 `dist/index.html` 中初始化 WASM 模块，并照常通过 `@taolito/lukit-plugin-sdk`（或 `lukit-sdk.js`）调用宿主能力：
+
+```html
+<script type="module">
+  import init, { process_text } from "./pkg/my_plugin.js";
+  await init();
+
+  const lukit = window.LukitSDK.createClient();
+  lukit.onInput((value) => {
+    document.getElementById("out").textContent = process_text(value);
+  });
+</script>
+```
+
+> 若使用 Leptos、Dioxus、Yew 等纯 Rust 前端框架，通过 Trunk 构建为静态产物（`index.html` + `.js` + `.wasm`）放入插件包根目录即可直接运行；如需调用宿主 SDK，可通过 `wasm-bindgen` 绑定 `window.LukitSDK`。
+
+## 10. 打包与发布到官方插件商店
 
 完成本地开发与验证后，请参考 **[插件商店发布指引](store-publishing.md)**，了解如何通过 GitHub Actions 一键发布并自动注册到 `taolito/lukit-store`，或如何手动提交注册 PR。
