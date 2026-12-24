@@ -340,7 +340,7 @@ await lukit.shortcuts.unbind({
 | `margin` | `number` (`0..=200`) | 贴边锚点距离屏幕边缘的内边距。 |
 | `reusable` | `boolean` | 为 `true` 时失焦或再次按热键仅隐藏不销毁 WebView，下次呼出实现零延迟秒开。 |
 
-### 6.3 代码中打开已声明的独立窗口
+### 6.3 代码中打开已声明的独立窗口（含多屏定向与全虚拟桌面覆盖）
 
 ```ts
 // pageId 必须在 manifest.json 的 pages 数组中声明且 kind 为 "window"
@@ -350,8 +350,25 @@ await lukit.window.open({
   width: 420,
   heightPercent: 96,
   margin: 12,
+  // 可选：指定目标显示器（"cursor" 默认 | "primary" | "virtual" 全虚拟桌面 | 具体 displayId）
+  display: "cursor",
 });
 ```
+
+### 6.4 多显示器快照与精准屏幕截图（`screen.listDisplays` / `screen.capture`）
+
+- `screen.listDisplays`（无需额外高危权限）：返回当前光标坐标 `cursor`、`cursorDisplayId`、跨屏合并边界 `virtualBounds` 以及每个显示器的 `id`、`bounds`、`workArea`、`scaleFactor`、`isPrimary`、`isCursor`。
+- `screen.capture`（需 `screen.capture` 权限）：
+  - 支持 `target`: `"cursor"`（默认，自动对齐光标所在屏）、`"primary"`、`"virtual"`（全虚拟桌面多屏拼接）或 `"display"` 配合 `displayId`；同时支持虚拟桌面物理坐标 `region: { x, y, width, height }`（兼容负坐标副屏）。
+  - 返回值除 `width` / `height` / `base64` / `dataUrl` 外，同时附带 `target`、`displayId`、`scaleFactor`、`bounds` 与 `displays` 列表，可直接与 `window.open({ pageId, display: res.displayId || "virtual" })` 1:1 像素对齐。
+
+### 6.5 受控会话附件文件读取（`attachment.*`）
+
+当用户复制/拖入本地文件触发 `fileCmds`（或携带原图路径的图片附件）进入插件时，宿主主窗口会自动将该会话的文件路径写入当前插件的受控白名单（退出插件时自动清空，且独立插件窗口无法越权修改）：
+
+- `attachment.listFiles`：返回当前会话已授权的文件元信息列表（`index`、`path`、`name`、`ext`、`mime`、`size`、`isDir`、`modifiedAtMs`）。
+- `attachment.stat`：按 `{ path }` 或 `{ index }` 查询单个已授权附件的元信息。
+- `attachment.readFile`：按 `{ path?, index?, readAs?: "base64" | "dataUrl" | "text", maxBytes?, offset?, length? }` 受控读取原文件（默认上限 20 MB，硬上限 50 MB；支持 `offset`/`length` 分片读取与 `eof` 标记，拒绝目录及白名单外任意路径）。
 
 ## 7. 权限与核心 API 清单
 
@@ -362,7 +379,8 @@ await lukit.window.open({
 | `window.create` / `window.overlay` | `lukit.window.open / close / setBounds / list / hide` | 创建、调整和关闭已声明的独立窗口（单插件最多 2 个） |
 | `window.hideAndPaste` | `lukit.window.hideAndPaste` | 隐藏窗口并向之前的前台应用模拟粘贴 |
 | `shortcuts.manage` | `lukit.shortcuts.list / bind / unbind` | 管理当前插件自身的页面全局快捷键 |
-| `screen.capture` | `lukit.screen.capture` | 全屏、选区或指定坐标截图 |
+| `screen.capture` | `lukit.screen.capture` / `screen.listDisplays` | 多屏/虚拟桌面/光标屏/指定坐标截图与显示器布局查询（含 `bounds` 与 `scaleFactor`） |
+| *(会话隐式授权)* | `attachment.listFiles / stat / readFile` | 仅限读取当前 `lukit:enter` 会话附件白名单内的原文件（支持 `base64`/`dataUrl`/`text` 及分片读取） |
 | `dialog.openFile` / `dialog.saveFile` | `lukit.dialog.openFile / saveFile` | 调用系统原生打开/保存文件对话框 |
 | `shell.openExternal` / `shell.revealInExplorer` | `lukit.shell.openExternal / revealInExplorer` | 打开外部链接或在文件管理器中定位文件 |
 | `http.fetch:<domain>` | `lukit.http.fetch` | 经由宿主向白名单域名发起受控 HTTP 请求（绕过 CORS） |

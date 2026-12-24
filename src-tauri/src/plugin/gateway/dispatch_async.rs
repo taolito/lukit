@@ -14,7 +14,7 @@ use super::http::handle_http_fetch;
 use super::system_io::{
     capture_screen_png, decode_image_base64_to_rgba, hide_windows_on_main_thread_sync,
     parse_capture_region, restore_external_foreground_on_main_thread_sync,
-    simulate_paste,
+    simulate_paste, CaptureRegion,
 };
 use super::{load_enabled_manifest, verify_plugin_permission};
 
@@ -116,6 +116,13 @@ pub async fn dispatch_plugin_action_async(
                     .map(str::to_string)
                     .or_else(|| Some(manifest.name.clone())),
                 layout,
+                display_target: payload
+                    .get("display")
+                    .or_else(|| payload.get("displayId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 transparent: payload.get("transparent").and_then(|v| v.as_bool()),
                 always_on_top: payload.get("alwaysOnTop").and_then(|v| v.as_bool()),
                 hide_on_blur: payload.get("hideOnBlur").and_then(|v| v.as_bool()),
@@ -641,6 +648,20 @@ pub async fn dispatch_plugin_action_async(
             }
             Ok(json!({ "ok": true, "keepOpen": keep_open, "pasted": pasted }))
         }
+        "screen.listDisplays" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let snapshot = window::list_displays_snapshot(app);
+            let cursor_val = snapshot
+                .cursor
+                .map(|(x, y)| json!({ "x": x, "y": y }))
+                .unwrap_or(Value::Null);
+            Ok(json!({
+                "cursor": cursor_val,
+                "cursorDisplayId": snapshot.cursor_display_id,
+                "virtualBounds": snapshot.virtual_bounds,
+                "displays": snapshot.displays,
+            }))
+        }
         "screen.capture" => {
             verify_plugin_permission(paths, plugin_id, "screen.capture")?;
             let hide_window = payload
@@ -655,13 +676,107 @@ pub async fn dispatch_plugin_action_async(
                 .get("interactive")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let region = parse_capture_region(&payload);
+            let explicit_region = parse_capture_region(&payload);
+            let display_id_param = payload
+                .get("displayId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_param = payload
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // 在隐藏窗口前采集光标与多屏布局快照，确保多屏与高分屏对齐准确
+            let snapshot = window::list_displays_snapshot(app);
+
+            let (resolved_target, resolved_display_id, resolved_bounds, resolved_scale, cap_region) =
+                if let Some(r) = explicit_region {
+                    let cx = r.x.saturating_add((r.width / 2) as i32);
+                    let cy = r.y.saturating_add((r.height / 2) as i32);
+                    let matched = snapshot.displays.iter().find(|d| {
+                        cx >= d.bounds.x
+                            && cx < d.bounds.x.saturating_add(d.bounds.width as i32)
+                            && cy >= d.bounds.y
+                            && cy < d.bounds.y.saturating_add(d.bounds.height as i32)
+                    });
+                    let scale = matched
+                        .or_else(|| snapshot.displays.iter().find(|d| d.is_primary))
+                        .map(|d| d.scale_factor)
+                        .unwrap_or(1.0);
+                    let bounds = window::DisplayRect {
+                        x: r.x,
+                        y: r.y,
+                        width: r.width,
+                        height: r.height,
+                    };
+                    (
+                        "region".to_string(),
+                        matched.map(|d| d.id.clone()),
+                        bounds,
+                        scale,
+                        Some(r),
+                    )
+                } else {
+                    let selector = match (target_param, display_id_param) {
+                        (Some(t), Some(did)) if t.eq_ignore_ascii_case("display") => Some(did),
+                        (Some(t), _) => Some(t),
+                        (None, Some(did)) => Some(did),
+                        (None, None) => Some("cursor"),
+                    };
+                    let target_label = if target_param
+                        .map(|t| t.eq_ignore_ascii_case("virtual"))
+                        .unwrap_or(false)
+                    {
+                        "virtual"
+                    } else if target_param
+                        .map(|t| t.eq_ignore_ascii_case("primary"))
+                        .unwrap_or(false)
+                    {
+                        "primary"
+                    } else if display_id_param.is_some() {
+                        "display"
+                    } else {
+                        "cursor"
+                    };
+
+                    if let Some(resolved) = window::resolve_display_target(&snapshot, selector) {
+                        let b = resolved.bounds;
+                        let cr = if interactive {
+                            None
+                        } else {
+                            Some(CaptureRegion {
+                                x: b.x,
+                                y: b.y,
+                                width: b.width,
+                                height: b.height,
+                            })
+                        };
+                        (
+                            target_label.to_string(),
+                            resolved.id,
+                            b,
+                            resolved.scale_factor,
+                            cr,
+                        )
+                    } else {
+                        let vb = snapshot.virtual_bounds;
+                        (
+                            "virtual".to_string(),
+                            None,
+                            vb,
+                            1.0,
+                            None,
+                        )
+                    }
+                };
 
             if hide_window {
                 hide_windows_on_main_thread_sync(app, None);
                 std::thread::sleep(Duration::from_millis(160));
             }
-            let result = capture_screen_png(region, interactive);
+            let result = capture_screen_png(cap_region, interactive);
             if hide_window && restore_window {
                 let app_for_main = app.clone();
                 let _ = app.run_on_main_thread(move || {
@@ -669,11 +784,26 @@ pub async fn dispatch_plugin_action_async(
                 });
             }
             let (width, height, base64) = result?;
+            let final_bounds = if interactive {
+                window::DisplayRect {
+                    x: resolved_bounds.x,
+                    y: resolved_bounds.y,
+                    width,
+                    height,
+                }
+            } else {
+                resolved_bounds
+            };
             Ok(json!({
                 "width": width,
                 "height": height,
                 "base64": base64,
                 "dataUrl": format!("data:image/png;base64,{base64}"),
+                "target": resolved_target,
+                "displayId": resolved_display_id,
+                "scaleFactor": resolved_scale,
+                "bounds": final_bounds,
+                "displays": snapshot.displays,
             }))
         }
         _ => dispatch_plugin_action(paths, plugin_id, action, payload),

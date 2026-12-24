@@ -424,6 +424,11 @@ pub(super) fn snapshot_window_info(win: &WebviewWindow, mode_hint: &str) -> Plug
     let pos = win.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
     let size = win.outer_size().unwrap_or(PhysicalSize::new(0, 0));
     let visible = win.is_visible().unwrap_or(false);
+    let scale_factor = win
+        .scale_factor()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
     PluginWindowInfo {
         label: win.label().to_string(),
         mode: mode_hint.to_string(),
@@ -432,6 +437,7 @@ pub(super) fn snapshot_window_info(win: &WebviewWindow, mode_hint: &str) -> Plug
         height: size.height,
         x: pos.x,
         y: pos.y,
+        scale_factor,
     }
 }
 
@@ -458,22 +464,25 @@ pub fn open_plugin_window(
             .as_deref()
             .map(|a| a.trim().eq_ignore_ascii_case("cursor"))
             .unwrap_or(false);
-        if is_cursor_anchor || !existing.is_visible().unwrap_or(false) {
-            if let Some(mon) = find_cursor_monitor_from_app(app) {
-                let pos = mon.position();
-                let size = mon.size();
-                let work = mon.work_area();
+        if is_cursor_anchor
+            || opts.display_target.is_some()
+            || !existing.is_visible().unwrap_or(false)
+        {
+            let snapshot = super::layout::list_displays_snapshot(app);
+            if let Some(target) =
+                super::layout::resolve_display_target(&snapshot, opts.display_target.as_deref())
+            {
                 let (x, y, width, height) = compute_plugin_window_rect_with_layout(
                     mode,
-                    pos.x,
-                    pos.y,
-                    size.width,
-                    size.height,
-                    work.position.x,
-                    work.position.y,
-                    work.size.width,
-                    work.size.height,
-                    mon.scale_factor(),
+                    target.bounds.x,
+                    target.bounds.y,
+                    target.bounds.width,
+                    target.bounds.height,
+                    target.work_area.x,
+                    target.work_area.y,
+                    target.work_area.width,
+                    target.work_area.height,
+                    target.scale_factor,
                     &opts.layout,
                     cursor_pos,
                 );
@@ -521,21 +530,21 @@ pub fn open_plugin_window(
         LukitError::InvalidPluginAction(format!("构造插件独立窗口入口 URL 失败：{e}"))
     })?;
 
+    let snapshot = super::layout::list_displays_snapshot(app);
     let (mon_x, mon_y, mon_w, mon_h, work_x, work_y, work_w, work_h, scale) =
-        if let Some(mon) = find_cursor_monitor_from_app(app) {
-            let pos = mon.position();
-            let size = mon.size();
-            let work = mon.work_area();
+        if let Some(target) =
+            super::layout::resolve_display_target(&snapshot, opts.display_target.as_deref())
+        {
             (
-                pos.x,
-                pos.y,
-                size.width,
-                size.height,
-                work.position.x,
-                work.position.y,
-                work.size.width,
-                work.size.height,
-                mon.scale_factor(),
+                target.bounds.x,
+                target.bounds.y,
+                target.bounds.width,
+                target.bounds.height,
+                target.work_area.x,
+                target.work_area.y,
+                target.work_area.width,
+                target.work_area.height,
+                target.scale_factor,
             )
         } else {
             (0, 0, 1920, 1080, 0, 0, 1920, 1040, 1.0)
@@ -709,6 +718,7 @@ pub fn open_plugin_window(
         height,
         x,
         y,
+        scale_factor: safe_scale,
     })
 }
 
@@ -910,6 +920,7 @@ pub fn toggle_plugin_window_for_manifest(
         feature_code: clean_feature.map(str::to_string),
         title: Some(feature_title),
         layout,
+        display_target: None,
         transparent: spec.transparent,
         always_on_top: spec.always_on_top,
         hide_on_blur: spec.hide_on_blur,

@@ -235,13 +235,12 @@ pub(super) fn simulate_paste() -> LukitResult<()> {
     ))
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CaptureRegion {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) width: u32,
+    pub(super) height: u32,
 }
 
 pub(super) fn parse_capture_region(payload: &Value) -> Option<CaptureRegion> {
@@ -274,15 +273,18 @@ pub(super) fn capture_screen_png(
             DIB_RGB_COLORS, SRCCOPY,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
         };
 
         let (x, y, width, height) = if let Some(r) = region {
-            (r.x, r.y, r.width.min(8192), r.height.min(8192))
+            (r.x, r.y, r.width.clamp(1, 16384), r.height.clamp(1, 16384))
         } else {
-            let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1) as u32;
-            let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1) as u32;
-            (0, 0, sw, sh)
+            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as u32;
+            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as u32;
+            (vx, vy, vw.min(16384), vh.min(16384))
         };
 
         unsafe {
@@ -389,17 +391,26 @@ pub(super) fn capture_screen_png(
 
     #[cfg(target_os = "linux")]
     {
-        let _ = region;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let tmp = std::env::temp_dir().join(format!("lukit_cap_{ts}.png"));
-        let tried = Command::new("grim")
-            .arg(&tmp)
-            .status()
-            .or_else(|_| Command::new("gnome-screenshot").args(["-f"]).arg(&tmp).status())
-            .or_else(|_| Command::new("scrot").arg(&tmp).status());
+        let tried = if let Some(r) = region {
+            let geom = format!("{},{} {}x{}", r.x, r.y, r.width, r.height);
+            Command::new("grim")
+                .args(["-g", &geom])
+                .arg(&tmp)
+                .status()
+                .or_else(|_| Command::new("gnome-screenshot").args(["-f"]).arg(&tmp).status())
+                .or_else(|_| Command::new("scrot").arg(&tmp).status())
+        } else {
+            Command::new("grim")
+                .arg(&tmp)
+                .status()
+                .or_else(|_| Command::new("gnome-screenshot").args(["-f"]).arg(&tmp).status())
+                .or_else(|_| Command::new("scrot").arg(&tmp).status())
+        };
         let ok = tried.map(|s| s.success()).unwrap_or(false);
         if !ok || !tmp.exists() {
             let _ = fs::remove_file(&tmp);

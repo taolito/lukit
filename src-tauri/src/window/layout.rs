@@ -232,6 +232,7 @@ pub struct PluginWindowOptions {
     pub feature_code: Option<String>,
     pub title: Option<String>,
     pub layout: WindowLayoutSpec,
+    pub display_target: Option<String>,
     pub transparent: Option<bool>,
     pub always_on_top: Option<bool>,
     pub hide_on_blur: Option<bool>,
@@ -253,6 +254,46 @@ pub struct PluginWindowInfo {
     pub height: u32,
     pub x: i32,
     pub y: i32,
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub is_primary: bool,
+    pub is_cursor: bool,
+    pub bounds: DisplayRect,
+    pub work_area: DisplayRect,
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplaysSnapshot {
+    pub cursor: Option<(i32, i32)>,
+    pub cursor_display_id: Option<String>,
+    pub virtual_bounds: DisplayRect,
+    pub displays: Vec<DisplayInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDisplayTarget {
+    pub id: Option<String>,
+    pub is_virtual: bool,
+    pub bounds: DisplayRect,
+    pub work_area: DisplayRect,
+    pub scale_factor: f64,
 }
 
 
@@ -336,6 +377,190 @@ pub(crate) fn find_cursor_position_from_app(app: &AppHandle) -> Option<(i32, i32
         .or_else(|| app.webview_windows().into_values().next())?;
     let pos = win.cursor_position().ok()?;
     Some((pos.x.round() as i32, pos.y.round() as i32))
+}
+
+/// 枚举全部显示器、虚拟桌面边界、DPI 缩放比及当前光标所在显示器
+pub fn list_displays_snapshot(app: &AppHandle) -> DisplaysSnapshot {
+    let cursor = find_cursor_position_from_app(app);
+    let primary_sig = app.primary_monitor().ok().flatten().map(|m| {
+        let p = m.position();
+        let sz = m.size();
+        (p.x, p.y, sz.width, sz.height)
+    });
+
+    let monitors = app.available_monitors().unwrap_or_default();
+    let mut displays = Vec::with_capacity(monitors.len());
+    let mut cursor_display_id: Option<String> = None;
+
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    for (idx, m) in monitors.into_iter().enumerate() {
+        let pos = m.position();
+        let size = m.size();
+        let work = m.work_area();
+        let id = format!("display-{idx}");
+        let is_primary = primary_sig
+            .map(|sig| sig == (pos.x, pos.y, size.width, size.height))
+            .unwrap_or(idx == 0);
+        let is_cursor = cursor
+            .map(|(cx, cy)| {
+                cx >= pos.x
+                    && cx < pos.x.saturating_add(size.width as i32)
+                    && cy >= pos.y
+                    && cy < pos.y.saturating_add(size.height as i32)
+            })
+            .unwrap_or(false);
+        if is_cursor && cursor_display_id.is_none() {
+            cursor_display_id = Some(id.clone());
+        }
+
+        min_x = min_x.min(pos.x);
+        min_y = min_y.min(pos.y);
+        max_x = max_x.max(pos.x.saturating_add(size.width as i32));
+        max_y = max_y.max(pos.y.saturating_add(size.height as i32));
+
+        let scale = m.scale_factor();
+        displays.push(DisplayInfo {
+            id,
+            name: m.name().cloned(),
+            is_primary,
+            is_cursor,
+            bounds: DisplayRect {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            },
+            work_area: DisplayRect {
+                x: work.position.x,
+                y: work.position.y,
+                width: work.size.width,
+                height: work.size.height,
+            },
+            scale_factor: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 },
+        });
+    }
+
+    if cursor_display_id.is_none() {
+        cursor_display_id = displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+            .map(|d| d.id.clone());
+    }
+
+    let virtual_bounds = if !displays.is_empty() && max_x > min_x && max_y > min_y {
+        DisplayRect {
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x) as u32,
+            height: (max_y - min_y) as u32,
+        }
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
+            };
+            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as u32;
+            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as u32;
+            DisplayRect {
+                x: vx,
+                y: vy,
+                width: vw,
+                height: vh,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            DisplayRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        }
+    };
+
+    DisplaysSnapshot {
+        cursor,
+        cursor_display_id,
+        virtual_bounds,
+        displays,
+    }
+}
+
+/// 根据目标策略（cursor / primary / virtual / displayId / 显示器名称）解析物理矩形与 DPI 缩放比
+pub fn resolve_display_target(
+    snapshot: &DisplaysSnapshot,
+    target: Option<&str>,
+) -> Option<ResolvedDisplayTarget> {
+    let raw = target.map(str::trim).filter(|s| !s.is_empty());
+
+    if raw.map(|s| s.eq_ignore_ascii_case("virtual")).unwrap_or(false) {
+        let scale = snapshot
+            .displays
+            .iter()
+            .find(|d| d.is_cursor)
+            .or_else(|| snapshot.displays.iter().find(|d| d.is_primary))
+            .or_else(|| snapshot.displays.first())
+            .map(|d| d.scale_factor)
+            .unwrap_or(1.0);
+        return Some(ResolvedDisplayTarget {
+            id: None,
+            is_virtual: true,
+            bounds: snapshot.virtual_bounds,
+            work_area: snapshot.virtual_bounds,
+            scale_factor: scale,
+        });
+    }
+
+    let picked = match raw {
+        Some(t) if t.eq_ignore_ascii_case("primary") => snapshot
+            .displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| snapshot.displays.first()),
+        Some(t) if t.eq_ignore_ascii_case("cursor") => snapshot
+            .displays
+            .iter()
+            .find(|d| d.is_cursor)
+            .or_else(|| snapshot.displays.iter().find(|d| d.is_primary))
+            .or_else(|| snapshot.displays.first()),
+        Some(t) => snapshot
+            .displays
+            .iter()
+            .find(|d| d.id.eq_ignore_ascii_case(t))
+            .or_else(|| {
+                snapshot
+                    .displays
+                    .iter()
+                    .find(|d| d.name.as_deref().map(|n| n.eq_ignore_ascii_case(t)).unwrap_or(false))
+            })
+            .or_else(|| snapshot.displays.iter().find(|d| d.is_cursor))
+            .or_else(|| snapshot.displays.iter().find(|d| d.is_primary))
+            .or_else(|| snapshot.displays.first()),
+        None => snapshot
+            .displays
+            .iter()
+            .find(|d| d.is_cursor)
+            .or_else(|| snapshot.displays.iter().find(|d| d.is_primary))
+            .or_else(|| snapshot.displays.first()),
+    }?;
+
+    Some(ResolvedDisplayTarget {
+        id: Some(picked.id.clone()),
+        is_virtual: false,
+        bounds: picked.bounds,
+        work_area: picked.work_area,
+        scale_factor: picked.scale_factor,
+    })
 }
 
 /// 根据独立窗口模式与自定义布局声明（百分比尺寸 / 逻辑像素 / 相对锚点 / 百分比坐标 / 边距偏移）计算物理位置与尺寸

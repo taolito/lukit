@@ -26,9 +26,12 @@ use super::system_io::{
     pick_open_file, pick_save_file, reveal_in_explorer, strip_base64_prefix,
     write_bytes_atomic,
 };
+use super::attachment::{
+    handle_attachment_list_files, handle_attachment_read_file, handle_attachment_stat,
+};
 use super::{
-    validate_blob_key, validate_external_url, verify_plugin_permission, MAX_BLOB_BYTES,
-    MAX_PLUGIN_BLOBS_TOTAL_BYTES,
+    load_enabled_manifest, validate_blob_key, validate_external_url, verify_plugin_permission,
+    MAX_BLOB_BYTES, MAX_PLUGIN_BLOBS_TOTAL_BYTES,
 };
 
 /// 统一的高危 IPC 权限网关分发入口（同步能力）
@@ -39,6 +42,19 @@ pub fn dispatch_plugin_action(
     payload: Value,
 ) -> LukitResult<Value> {
     match action {
+        // 受控会话附件网关：仅允许读取当前会话主动传递给该插件的文件白名单
+        "attachment.listFiles" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            handle_attachment_list_files(plugin_id)
+        }
+        "attachment.stat" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            handle_attachment_stat(plugin_id, &payload)
+        }
+        "attachment.readFile" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            handle_attachment_read_file(plugin_id, &payload)
+        }
         "clipboard.read" => {
             verify_plugin_permission(paths, plugin_id, "clipboard.read")?;
             let mut clipboard =

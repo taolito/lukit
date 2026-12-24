@@ -1,3 +1,4 @@
+mod attachment;
 mod dispatch_async;
 mod dispatch_sync;
 mod http;
@@ -18,6 +19,7 @@ pub use dispatch_sync::dispatch_plugin_action;
 pub use system_io::{
     decode_image_base64_to_rgba, decode_png_bytes_to_rgba, rgba_to_png_base64, rgba_to_png_bytes,
 };
+pub use attachment::{clear_plugin_attachment_scope, set_plugin_attachment_scope};
 pub(crate) use system_io::{open_external_url, pick_open_file, FileDialogFilter};
 
 pub(super) const MAX_HTTP_RESPONSE_BYTES: usize = 5 * 1024 * 1024;

@@ -2,8 +2,23 @@ import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } f
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { KeyRound, ShieldCheck, X } from "lucide-react";
-import type { PluginSession } from "../types/search";
+import type { ClipboardAttachment, PluginSession } from "../types/search";
 import { LUKIT_PROTOCOL_VERSION, type HostInputSource } from "../types/plugin-protocol";
+
+function extractAttachmentFilePaths(
+  attachment?: ClipboardAttachment | null
+): string[] {
+  if (!attachment) return [];
+  if (attachment.kind === "files") {
+    return attachment.files
+      .map((f) => f.path?.trim())
+      .filter((p): p is string => Boolean(p));
+  }
+  if (attachment.kind === "image" && attachment.filePath?.trim()) {
+    return [attachment.filePath.trim()];
+  }
+  return [];
+}
 
 export interface HostInputControlOptions {
   focus?: boolean;
@@ -178,6 +193,7 @@ export const PluginHostView = forwardRef<
   const lastEmittedVisibleRef = useRef<boolean | null>(null);
   const prevActiveRef = useRef(active);
   const pinnedRef = useRef(false);
+  const attachmentScopeSyncRef = useRef<Promise<void>>(Promise.resolve());
   const [secretPrompt, setSecretPrompt] = useState<PendingSecretPrompt | null>(
     null
   );
@@ -577,6 +593,9 @@ export const PluginHostView = forwardRef<
         }
 
         try {
+          if (data.action.startsWith("attachment.")) {
+            await attachmentScopeSyncRef.current;
+          }
           const result = await invoke<unknown>("plugin_invoke", {
             pluginId: session.pluginId,
             action: data.action,
@@ -619,6 +638,28 @@ export const PluginHostView = forwardRef<
     resolvedTheme,
     material,
   ]);
+
+  // 同步当前会话附件路径白名单到 Rust 网关（仅主窗口可授权，退出插件时自动清空）
+  useEffect(() => {
+    const pluginId = session.pluginId;
+    const paths = active ? extractAttachmentFilePaths(session.attachment) : [];
+    const task = invoke<void>("sync_plugin_attachment_scope", {
+      pluginId,
+      paths,
+    }).catch((err) => {
+      console.warn("[lukit] sync_plugin_attachment_scope failed:", err);
+    });
+    attachmentScopeSyncRef.current = task;
+
+    return () => {
+      if (active && paths.length > 0) {
+        invoke<void>("sync_plugin_attachment_scope", {
+          pluginId,
+          paths: [],
+        }).catch(() => {});
+      }
+    };
+  }, [session.pluginId, session.attachment, session.attachmentSeq, active]);
 
   // 缓存复用重入：走与 onLoad 完全相同的原子 lukit:enter 快照路径
   useEffect(() => {

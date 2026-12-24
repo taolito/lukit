@@ -117,6 +117,7 @@ pub fn toggle_plugin_enabled(
         }
     } else {
         window::invalidate_plugin_runtime(&app, &plugin_id);
+        crate::plugin::gateway::clear_plugin_attachment_scope(&plugin_id);
         list.retain(|id| id != &plugin_id);
     }
     save_enabled_plugins(&state.paths, &list)?;
@@ -137,6 +138,7 @@ pub fn uninstall_plugin(
 ) -> LukitResult<Vec<InstalledPluginSummary>> {
     validate_plugin_id(&plugin_id)?;
     window::invalidate_plugin_runtime(&app, &plugin_id);
+    crate::plugin::gateway::clear_plugin_attachment_scope(&plugin_id);
     let dir = state.paths.plugin_dir(&plugin_id);
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
@@ -422,4 +424,22 @@ pub async fn import_local_plugin_package(
         upgraded,
         plugin: Some(build_installed_summary(manifest, true, &shortcuts)),
     })
+}
+
+/// 仅允许主启动器窗口同步当前会话授权给插件的附件文件路径白名单
+#[tauri::command]
+pub fn sync_plugin_attachment_scope(
+    plugin_id: String,
+    paths: Vec<String>,
+    window: tauri::WebviewWindow,
+) -> LukitResult<()> {
+    if window.label() != crate::window::MAIN_WINDOW_LABEL {
+        return Err(LukitError::PermissionDenied {
+            plugin_id,
+            permission: "host.syncAttachmentScope".to_string(),
+        });
+    }
+    validate_plugin_id(&plugin_id)?;
+    crate::plugin::gateway::set_plugin_attachment_scope(&plugin_id, &paths);
+    Ok(())
 }
