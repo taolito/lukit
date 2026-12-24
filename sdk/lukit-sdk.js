@@ -588,7 +588,13 @@ function createLukitClient(options = {}) {
             listBlobs: () => invoke("storage.listBlobs"),
         },
         screen: {
+            listDisplays: () => invoke("screen.listDisplays"),
             capture: (opts) => invoke("screen.capture", opts),
+        },
+        attachment: {
+            listFiles: () => invoke("attachment.listFiles"),
+            stat: (opts) => invoke("attachment.stat", opts),
+            readFile: (opts) => invoke("attachment.readFile", opts),
         },
         secrets: {
             requestInput: (opts) => invoke("secrets.requestInput", opts),

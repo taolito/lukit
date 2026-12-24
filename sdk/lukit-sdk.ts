@@ -50,6 +50,32 @@ export interface CaptureRegion {
   height: number;
 }
 
+export interface DisplayRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DisplayInfo {
+  id: string;
+  name?: string | null;
+  isPrimary: boolean;
+  isCursor: boolean;
+  bounds: DisplayRect;
+  workArea: DisplayRect;
+  scaleFactor: number;
+}
+
+export interface DisplaysSnapshot {
+  cursor: { x: number; y: number } | null;
+  cursorDisplayId: string | null;
+  virtualBounds: DisplayRect;
+  displays: DisplayInfo[];
+}
+
+export type ScreenCaptureTarget = "cursor" | "primary" | "virtual" | "display";
+
 export interface ScreenCaptureOptions {
   /** 截图前自动隐藏 Lukit 主窗口（默认 true） */
   hideWindow?: boolean;
@@ -57,8 +83,55 @@ export interface ScreenCaptureOptions {
   restoreWindow?: boolean;
   /** 交互式选区截图（macOS 原生支持） */
   interactive?: boolean;
-  /** 指定截屏区域 */
+  /** 截屏目标策略：cursor（默认，光标所在屏）| primary | virtual（全虚拟桌面）| display */
+  target?: ScreenCaptureTarget;
+  /** 指定目标显示器 ID（来自 screen.listDisplays） */
+  displayId?: string;
+  /** 指定截屏区域（虚拟桌面物理像素坐标，支持负坐标副屏） */
   region?: CaptureRegion;
+}
+
+export interface ScreenCaptureResult extends ClipboardImageResult {
+  target?: "cursor" | "primary" | "virtual" | "display" | "region";
+  displayId?: string | null;
+  scaleFactor?: number;
+  bounds?: DisplayRect;
+  displays?: DisplayInfo[];
+}
+
+export interface AttachmentFileMeta {
+  index: number;
+  path: string;
+  name: string;
+  ext: string;
+  mime: string;
+  size: number;
+  isDir: boolean;
+  modifiedAtMs: number;
+}
+
+export interface AttachmentReadFileOptions {
+  /** 指定附件文件路径（必须在当前会话白名单内） */
+  path?: string;
+  /** 指定附件索引（默认 0） */
+  index?: number;
+  /** 返回格式：base64（默认）| dataUrl | text */
+  readAs?: "base64" | "dataUrl" | "text";
+  /** 单次最大读取字节数（默认 20MB，硬上限 50MB） */
+  maxBytes?: number;
+  /** 可选字节偏移量（用于分片读取） */
+  offset?: number;
+  /** 可选读取长度（用于分片读取） */
+  length?: number;
+}
+
+export interface AttachmentReadFileResult extends AttachmentFileMeta {
+  offset: number;
+  bytesRead: number;
+  eof: boolean;
+  base64?: string;
+  dataUrl?: string;
+  text?: string;
 }
 
 export interface OpenFileDialogOptions {
@@ -374,6 +447,10 @@ export interface OpenPluginWindowOptions {
   resizable?: boolean;
   skipTaskbar?: boolean;
   reusable?: boolean;
+  /** 目标显示器策略：cursor（默认）| primary | virtual（全虚拟桌面）| 具体 displayId */
+  display?: "cursor" | "primary" | "virtual" | string;
+  /** display 的别名，指定目标显示器 ID */
+  displayId?: string;
 }
 
 export type ShortcutOpenMode = "window" | "main";
@@ -394,6 +471,7 @@ export interface PluginWindowInfo {
   height: number;
   x: number;
   y: number;
+  scaleFactor?: number;
 }
 
 export interface StandaloneWindowContext {
@@ -549,9 +627,25 @@ export interface LukitPluginPermissionMap {
       maxTotalBytes: number;
     };
   };
+  "screen.listDisplays": {
+    args: Record<string, never>;
+    result: DisplaysSnapshot;
+  };
   "screen.capture": {
     args: ScreenCaptureOptions;
-    result: ClipboardImageResult;
+    result: ScreenCaptureResult;
+  };
+  "attachment.listFiles": {
+    args: Record<string, never>;
+    result: { files: AttachmentFileMeta[]; count: number };
+  };
+  "attachment.stat": {
+    args: { path?: string; index?: number };
+    result: AttachmentFileMeta;
+  };
+  "attachment.readFile": {
+    args: AttachmentReadFileOptions;
+    result: AttachmentReadFileResult;
   };
 
   // === P2/P3 宿主隔离凭证与 Sidecar 原生协议 ===
@@ -1306,7 +1400,16 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     },
 
     screen: {
+      listDisplays: () => invoke("screen.listDisplays"),
       capture: (opts?: ScreenCaptureOptions) => invoke("screen.capture", opts),
+    },
+
+    attachment: {
+      listFiles: () => invoke("attachment.listFiles"),
+      stat: (opts?: { path?: string; index?: number }) =>
+        invoke("attachment.stat", opts),
+      readFile: (opts?: AttachmentReadFileOptions) =>
+        invoke("attachment.readFile", opts),
     },
 
     secrets: {
