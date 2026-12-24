@@ -275,7 +275,15 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         pages: local?.pages ?? [],
         remoteEntry: p,
       };
-    });
+    })
+      .map((plugin, index) => ({ plugin, index }))
+      .sort((a, b) => {
+        const da = a.plugin.downloads ?? -1;
+        const db = b.plugin.downloads ?? -1;
+        if (db !== da) return db - da;
+        return a.index - b.index;
+      })
+      .map((item) => item.plugin);
   }, [catalog.plugins, installedMap]);
 
   const installedModels = useMemo<UnifiedPluginModel[]>(() => {
@@ -360,7 +368,15 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         pages: item.pages ?? [],
         remoteEntry: remote,
       };
-    });
+    })
+      .map((plugin, index) => ({ plugin, index }))
+      .sort((a, b) => {
+        const da = a.plugin.downloads ?? -1;
+        const db = b.plugin.downloads ?? -1;
+        if (db !== da) return db - da;
+        return a.index - b.index;
+      })
+      .map((item) => item.plugin);
   }, [installed, catalog.plugins]);
 
   // 动态汇总分类：内置 3 分类 + 远端 store.json 中出现的其他扩展分类
@@ -411,16 +427,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       return [];
     }
     const MAX_FEATURED = 5;
-    return discoverModels
-      .map((plugin, index) => ({ plugin, index }))
-      .sort((a, b) => {
-        const da = a.plugin.downloads ?? -1;
-        const db = b.plugin.downloads ?? -1;
-        if (db !== da) return db - da;
-        return a.index - b.index;
-      })
-      .slice(0, MAX_FEATURED)
-      .map((item) => item.plugin);
+    return discoverModels.slice(0, MAX_FEATURED);
   }, [activeNav, keyword, discoverModels]);
 
   const selectedPlugin = useMemo<UnifiedPluginModel | null>(() => {
