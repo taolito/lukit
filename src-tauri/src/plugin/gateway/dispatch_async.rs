@@ -11,6 +11,7 @@ use crate::window;
 
 use super::dispatch_sync::dispatch_plugin_action;
 use super::http::handle_http_fetch;
+use super::notification::handle_notification_send;
 use super::system_io::{
     attach_encoded_image, capture_screen_png_bytes, decode_image_base64_to_rgba,
     hide_windows_on_main_thread_sync, parse_capture_region, parse_image_encoding,
@@ -32,6 +33,8 @@ pub async fn dispatch_plugin_action_async(
 ) -> LukitResult<Value> {
     match action {
         "http.fetch" => handle_http_fetch(paths, plugin_id, payload).await,
+        "notification.send" => handle_notification_send(paths, plugin_id, payload, true).await,
+        "ui.notify" => handle_notification_send(paths, plugin_id, payload, false).await,
         "window.open" => {
             let manifest = verify_plugin_permission(paths, plugin_id, "window.create")?;
             let requested_page_id = payload

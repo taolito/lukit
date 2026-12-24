@@ -2,6 +2,7 @@ mod attachment;
 mod dispatch_async;
 mod dispatch_sync;
 mod http;
+mod notification;
 mod system_io;
 #[cfg(test)]
 mod tests;

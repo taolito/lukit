@@ -495,35 +495,7 @@ export const PluginHostView = forwardRef<
       }
 
       if (data.type === "lukit:invoke") {
-        // 宿主前端直接处理的轻量 UI 能力
-        if (data.action === "ui.notify") {
-          const msg =
-            typeof data.payload?.message === "string"
-              ? data.payload.message.trim()
-              : "";
-          const durationMs =
-            typeof data.payload?.durationMs === "number"
-              ? Math.max(800, Math.min(8000, data.payload.durationMs))
-              : 2800;
-          const delivered = msg ? onNotify(msg, durationMs) : false;
-          if (delivered === false) {
-            postToSandbox({
-              type: "lukit:response",
-              reqId: data.reqId,
-              ok: false,
-              error: "Host notification bar is disabled",
-            });
-          } else {
-            postToSandbox({
-              type: "lukit:response",
-              reqId: data.reqId,
-              ok: true,
-              data: { ok: true },
-            });
-          }
-          return;
-        }
-
+        // 宿主前端直接处理的轻量 UI 能力（ui.notify / notification.send 统一交由 Rust 网关对接操作系统原生通知）
         if (data.action === "theme.get") {
           postToSandbox({
             type: "lukit:response",

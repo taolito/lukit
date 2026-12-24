@@ -211,6 +211,31 @@ export interface ThemeInfo {
   accent: string;
 }
 
+export type NotificationLevel = "info" | "success" | "warning" | "error";
+
+export interface NotificationSendOptions {
+  /** 通知正文（必填，最长 500 字符） */
+  body: string;
+  /** 通知标题（可选，默认使用当前插件名称） */
+  title?: string;
+  /** 副标题或来源说明（可选，Windows 显示为 attribution，macOS 显示为 subtitle） */
+  subtitle?: string;
+  /** 是否静音推送（默认 false） */
+  silent?: boolean;
+  /** 去重/替换标签（可选，ASCII 字母数字与 -_，最长 16 字符；同插件同 tag 在通知中心覆盖更新） */
+  tag?: string;
+  /** 分组标识（可选，默认插件 ID） */
+  group?: string;
+  /** 语义级别：info（默认）| success | warning | error */
+  level?: NotificationLevel;
+}
+
+export interface NotificationSendResult {
+  ok: boolean;
+  channel: "os";
+  tag?: string | null;
+}
+
 export interface SecretMetadata {
   key: string;
   label: string;
@@ -540,8 +565,22 @@ export interface LukitPluginPermissionMap {
   "shell.revealInExplorer": { args: { path: string }; result: { ok: boolean } };
   "http.fetch": { args: HttpFetchOptions; result: HttpFetchResult };
   "ui.notify": {
-    args: { message: string; durationMs?: number };
-    result: { ok: boolean };
+    args: {
+      message?: string;
+      body?: string;
+      title?: string;
+      subtitle?: string;
+      silent?: boolean;
+      tag?: string;
+      group?: string;
+      level?: NotificationLevel;
+      durationMs?: number;
+    };
+    result: NotificationSendResult;
+  };
+  "notification.send": {
+    args: NotificationSendOptions;
+    result: NotificationSendResult;
   };
   "theme.get": { args: Record<string, never>; result: ThemeInfo };
 
@@ -1306,8 +1345,20 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     },
 
     ui: {
-      notify: (message: string, durationMs?: number) =>
-        invoke("ui.notify", { message, durationMs }),
+      notify: (
+        message: string,
+        optsOrDuration?: number | Omit<NotificationSendOptions, "body">
+      ) =>
+        invoke(
+          "ui.notify",
+          typeof optsOrDuration === "number"
+            ? { message, durationMs: optsOrDuration }
+            : { message, ...(optsOrDuration ?? {}) }
+        ),
+    },
+
+    notification: {
+      send: (opts: NotificationSendOptions) => invoke("notification.send", opts),
     },
 
     theme: {

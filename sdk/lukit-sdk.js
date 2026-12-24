@@ -507,7 +507,12 @@ function createLukitClient(options = {}) {
             fetch: (opts) => invoke("http.fetch", opts),
         },
         ui: {
-            notify: (message, durationMs) => invoke("ui.notify", { message, durationMs }),
+            notify: (message, optsOrDuration) => invoke("ui.notify", typeof optsOrDuration === "number"
+                ? { message, durationMs: optsOrDuration }
+                : { message, ...(optsOrDuration ?? {}) }),
+        },
+        notification: {
+            send: (opts) => invoke("notification.send", opts),
         },
         theme: {
             get: () => invoke("theme.get"),

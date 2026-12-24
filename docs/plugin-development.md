@@ -393,7 +393,8 @@ await lukit.window.open({
 | `secrets.use` / `secrets.manage` / `secrets.read` | `lukit.secrets.requestInput / list / get / delete` | 使用宿主隔离加密凭证库保存 API Key 等敏感信息 |
 | `crypto.encrypt` / `crypto.decrypt` | `lukit.crypto.encrypt / decrypt` | 使用用户主密钥执行 AES-256-GCM 加解密 |
 | `sidecar.exec` | `lukit.sidecar.invoke` | 调用 `bin/` 下声明的原生 Sidecar 扩展 |
-| `theme.get` / `ui.notify` | `lukit.theme.get` / `lukit.ui.notify` | 获取当前主题与材质信息；注：v0.2.0 宿主已禁用底部通知条，`ui.notify` 会诚实返回不可用错误，建议在插件页面内自行渲染提示 |
+| `notification.send` | `lukit.notification.send` | 向操作系统通知中心推送原生系统通知（支持 `title` / `body` / `subtitle` / `silent` / `tag` / `group` / `level`，内置防刷屏限流） |
+| `theme.get` / `ui.notify` | `lukit.theme.get` / `lukit.ui.notify` | 获取当前主题与材质信息；`ui.notify` 作为兼容别名自动转发至操作系统原生通知 |
 
 ## 8. 数据持久化与 WebDAV 云同步配额
 

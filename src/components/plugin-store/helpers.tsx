@@ -188,6 +188,10 @@ export const PERMISSION_DESCRIPTIONS: Record<
     title: "屏幕截图",
     desc: "截取当前屏幕或指定区域图像用于扫码、识别或标注",
   },
+  "notification.send": {
+    title: "发送系统通知",
+    desc: "通过操作系统通知中心向桌面推送原生系统通知",
+  },
   "secrets.use": {
     title: "使用托管凭证占位符",
     desc: "在 http.fetch 中使用 {{secret:key}} 占位符，由宿主自动注入且不暴露明文",

@@ -113,7 +113,7 @@ type HostInputSource =
 
 ## 5. `ui.notify` 诚实契约
 
-宿主已移除底部状态通知条。`ui.notify` 不再静默返回 `{ ok: true }`，改为在宿主未挂载通知实现时诚实返回 `{ ok: false, error: "Host notification bar is disabled" }`。
+自 v0.2.6 起，宿主正式对接操作系统原生通知中心（Windows WinRT Toast / macOS Notification Center / Linux `notify-send`）：新增标准权限接口 `notification.send`（`lukit.notification.send`），同时 `ui.notify` 自动转发至同一原生系统通知通道（内置单插件防刷屏限流与 Tag 覆盖去重），在主界面内嵌与独立窗口模式下均可用。
 
 ## 6. `taolito/lukit-store` 插件迁移要点
 
