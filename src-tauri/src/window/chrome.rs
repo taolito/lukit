@@ -111,8 +111,6 @@ const BORDERLESS_SUBCLASS_ID: usize = 0x4C55_4B49; // "LUKI"
 /// 通用无边框窗口非客户区剥离策略（适用于主窗口、全屏透明覆盖层及任意 decorations: false 独立窗口）
 #[derive(Debug, Clone, Copy)]
 pub struct BorderlessChromeOptions {
-    /// 通过 DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED 彻底关闭 DWM 非客户区绘制（杜绝 Basic 主题蓝灰标题栏/粗边框）
-    pub disable_dwm_nc_rendering: bool,
     /// 通过 DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE 消除 Windows 11 1px 系统描边
     pub disable_dwm_border: bool,
     /// 通过 DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND 禁用系统圆角裁切（全屏遮罩与透明自定义圆角窗口必备）
@@ -122,7 +120,6 @@ pub struct BorderlessChromeOptions {
 impl Default for BorderlessChromeOptions {
     fn default() -> Self {
         Self {
-            disable_dwm_nc_rendering: true,
             disable_dwm_border: true,
             disable_rounded_corners: true,
         }
@@ -132,7 +129,6 @@ impl Default for BorderlessChromeOptions {
 impl BorderlessChromeOptions {
     pub fn for_window(disable_rounded_corners: bool) -> Self {
         Self {
-            disable_dwm_nc_rendering: true,
             disable_dwm_border: true,
             disable_rounded_corners,
         }
@@ -162,11 +158,11 @@ const WIN32_CHROME_EXSTYLE_MASK: u32 = {
     WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE
 };
 
-/// Win32 子类化拦截器：
-/// tao 在每次 show/hide/set_always_on_top/SetWindowPos 时会重新写入 WS_CAPTION | WS_SYSMENU 或触发非客户区重算，
-/// 导致无边框/透明窗口闪现经典 Basic 蓝灰标题栏与四周粗边框。
+/// Win32 子类化拦截器（必须安装于 HWND 所属主 UI 线程，跨线程调用 SetWindowSubclass 会静默失败）：
+/// tao 在每次 show/hide/set_always_on_top/SetWindowPos 时会通过 WindowFlags::apply_diff 重新写入
+/// WS_CAPTION | WS_SYSMENU | WS_EX_WINDOWEDGE 并触发非客户区重算，导致无边框/透明窗口出现标题栏与边框。
 /// 本子类化在内核消息层永久拦截四处入口：
-/// 1) WM_NCCALCSIZE：直接返回 0，将整个窗口矩形归为客户区，彻底归零非客户区尺寸；
+/// 1) WM_NCCALCSIZE：直接返回 0，将整个窗口矩形归为客户区，非客户区尺寸归零；
 /// 2) WM_STYLECHANGING：实时剔除 GWL_STYLE 与 GWL_EXSTYLE 中重新注入的标题栏/边框样式位；
 /// 3) WM_NCPAINT：直接返回 0，禁止任何非客户区 GDI 绘制；
 /// 4) WM_NCACTIVATE：以 lParam = -1 转发给 tao 与 DefWindowProc，保留焦点事件同时彻底禁绘标题栏。
@@ -211,16 +207,14 @@ unsafe extern "system" fn borderless_chrome_guard_proc(
     }
 }
 
-/// 彻底剥离 Windows 无边框窗口残余的 GWL_STYLE / GWL_EXSTYLE 非客户区样式位、关闭 DWM 非客户区渲染与边框，
-/// 并安装持久化子类化保护（覆盖主窗口、全屏透明覆盖层及所有自定义无边框独立插件窗口）。
 #[cfg(target_os = "windows")]
-pub fn strip_windows_nonclient_chrome_with_options(
-    window: &WebviewWindow,
+unsafe fn apply_borderless_chrome_on_ui_thread(
+    hwnd: windows_sys::Win32::Foundation::HWND,
     options: BorderlessChromeOptions,
 ) {
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-        DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     };
     use windows_sys::Win32::UI::Shell::SetWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -229,69 +223,97 @@ pub fn strip_windows_nonclient_chrome_with_options(
         WS_POPUP,
     };
 
+    // 必须在 HWND 所属 UI 线程调用 SetWindowSubclass，否则 Win32 ComCtl32 会静默返回 FALSE
+    let _ = SetWindowSubclass(
+        hwnd,
+        Some(borderless_chrome_guard_proc),
+        BORDERLESS_SUBCLASS_ID,
+        0,
+    );
+
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    let next_style =
+        (style & !WIN32_CHROME_STYLE_MASK) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+    if next_style != style {
+        SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
+    }
+
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let next_ex_style = ex_style & !WIN32_CHROME_EXSTYLE_MASK;
+    if next_ex_style != ex_style {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex_style as i32);
+    }
+
+    // 注意：绝不设置 DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED，
+    // 因为禁用 DWM 非客户区渲染会强制 Windows 回退绘制经典 Basic 蓝灰边框并干扰透明合成。
+    if options.disable_dwm_border {
+        let color = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            &color as *const _ as *const _,
+            std::mem::size_of_val(&color) as u32,
+        );
+    }
+
+    if options.disable_rounded_corners {
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+    }
+
+    // 主动触发一次 SWP_FRAMECHANGED，确保 WM_NCCALCSIZE => 0 立即生效并将非客户区尺寸归零
+    let _ = SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+}
+
+/// 线程安全地剥离 Windows 无边框窗口非客户区样式并安装持久化子类化保护：
+/// 若当前在 Tokio 工作线程等后台线程中调用（例如 async 命令 window.open），
+/// 自动同步切回 HWND 所属主 UI 线程执行，确保 SetWindowSubclass 100% 安装成功。
+#[cfg(target_os = "windows")]
+pub fn strip_windows_nonclient_chrome_with_options(
+    window: &WebviewWindow,
+    options: BorderlessChromeOptions,
+) {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
     if let Ok(raw_hwnd) = window.hwnd() {
-        let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
-        unsafe {
-            let _ = SetWindowSubclass(
-                hwnd,
-                Some(borderless_chrome_guard_proc),
-                BORDERLESS_SUBCLASS_ID,
-                0,
-            );
+        let hwnd_raw = raw_hwnd.0 as usize;
+        let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+        let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+        let current_tid = unsafe { GetCurrentThreadId() };
 
-            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            let next_style =
-                (style & !WIN32_CHROME_STYLE_MASK) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
-            if next_style != style {
-                SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
+        if owner_tid != 0 && owner_tid == current_tid {
+            unsafe {
+                apply_borderless_chrome_on_ui_thread(hwnd, options);
             }
-
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            let next_ex_style = ex_style & !WIN32_CHROME_EXSTYLE_MASK;
-            if next_ex_style != ex_style {
-                SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex_style as i32);
+        } else {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let app = window.app_handle().clone();
+            if app
+                .run_on_main_thread(move || {
+                    let h = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+                    unsafe {
+                        apply_borderless_chrome_on_ui_thread(h, options);
+                    }
+                    let _ = tx.send(());
+                })
+                .is_ok()
+            {
+                let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
             }
-
-            if options.disable_dwm_nc_rendering {
-                let policy = DWMNCRP_DISABLED;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_NCRENDERING_POLICY as u32,
-                    &policy as *const _ as *const _,
-                    std::mem::size_of_val(&policy) as u32,
-                );
-            }
-
-            if options.disable_dwm_border {
-                let color = DWMWA_COLOR_NONE;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_BORDER_COLOR as u32,
-                    &color as *const _ as *const _,
-                    std::mem::size_of_val(&color) as u32,
-                );
-            }
-
-            if options.disable_rounded_corners {
-                let corner = DWMWCP_DONOTROUND;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                    &corner as *const _ as *const _,
-                    std::mem::size_of_val(&corner) as u32,
-                );
-            }
-
-            // 主动触发一次 SWP_FRAMECHANGED，确保 WM_NCCALCSIZE 立即生效并将非客户区尺寸归零
-            let _ = SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
         }
     }
 }
