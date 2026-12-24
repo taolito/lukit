@@ -406,11 +406,21 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     );
   }, [activeNav, discoverModels, installedModels, matchesKeyword]);
 
-  const featuredPlugin = useMemo(() => {
+  const featuredPlugins = useMemo(() => {
     if (activeNav !== "all" || keyword || discoverModels.length === 0) {
-      return null;
+      return [];
     }
-    return discoverModels[0];
+    const MAX_FEATURED = 5;
+    return discoverModels
+      .map((plugin, index) => ({ plugin, index }))
+      .sort((a, b) => {
+        const da = a.plugin.downloads ?? -1;
+        const db = b.plugin.downloads ?? -1;
+        if (db !== da) return db - da;
+        return a.index - b.index;
+      })
+      .slice(0, MAX_FEATURED)
+      .map((item) => item.plugin);
   }, [activeNav, keyword, discoverModels]);
 
   const selectedPlugin = useMemo<UnifiedPluginModel | null>(() => {
@@ -922,7 +932,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             importingLocal={importingLocal}
             installingIds={installingIds}
             visibleList={visibleList}
-            featuredPlugin={featuredPlugin}
+            featuredPlugins={featuredPlugins}
             setSelectedPluginId={setSelectedPluginId}
             setConfirmUninstallId={setConfirmUninstallId}
             loadAll={loadAll}

@@ -451,6 +451,7 @@ export const PluginIconView: React.FC<{
         className="store-plugin-img-icon"
         style={{ width: size, height: size }}
         loading="lazy"
+        decoding="async"
         onError={() => setFailed(true)}
       />
     );
