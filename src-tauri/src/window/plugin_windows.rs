@@ -44,6 +44,12 @@ static PLUGIN_WINDOW_SHOWN_STATE: OnceLock<Mutex<HashMap<String, (u64, u64)>>> =
 static PLUGIN_WINDOW_TOGGLE_STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 /// 独立插件窗口归属表：label -> plugin_id（供剪贴板广播等跨窗口事件做严格权限隔离）
 static PLUGIN_WINDOW_OWNERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// 记录以 transparent=true 创建的插件独立窗口（Windows DirectComposition 透明窗避免叠加 WS_EX_LAYERED+LWA_ALPHA 破坏每像素 Alpha）
+static PLUGIN_TRANSPARENT_WINDOWS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+fn plugin_transparent_set() -> &'static Mutex<std::collections::HashSet<String>> {
+    PLUGIN_TRANSPARENT_WINDOWS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
 
 pub(super) fn plugin_blur_map() -> &'static Mutex<HashMap<String, (bool, bool)>> {
     PLUGIN_WINDOW_BLUR_STATE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -189,6 +195,9 @@ fn clear_plugin_window_tracking(label: &str) {
     }
     if let Ok(mut owners) = plugin_owner_map().lock() {
         owners.remove(label);
+    }
+    if let Ok(mut set) = plugin_transparent_set().lock() {
+        set.remove(label);
     }
 }
 
@@ -825,6 +834,11 @@ pub fn open_plugin_window(
     if let Ok(mut owners) = plugin_owner_map().lock() {
         owners.insert(label.clone(), plugin_id.to_string());
     }
+    if transparent {
+        if let Ok(mut set) = plugin_transparent_set().lock() {
+            set.insert(label.clone());
+        }
+    }
     {
         let win_clone = win.clone();
         let label_for_event = label.clone();
@@ -1199,7 +1213,11 @@ pub fn toggle_plugin_window_for_manifest(
         exclude_from_capture: spec.exclude_from_capture,
         ignore_cursor_events: spec.ignore_cursor_events,
         opacity: spec.opacity,
-        max_windows: None,
+        max_windows: Some(if manifest.permissions.iter().any(|p| p == "window.overlay") {
+            super::MAX_OVERLAY_WINDOWS_PER_PLUGIN
+        } else {
+            MAX_WINDOWS_PER_PLUGIN
+        }),
     };
 
     open_plugin_window(app, &manifest.id, opts)?;
@@ -1270,6 +1288,26 @@ fn apply_window_opacity(win: &WebviewWindow, opacity: f64) -> f64 {
     } else {
         1.0
     };
+    let is_transparent = plugin_transparent_set()
+        .lock()
+        .ok()
+        .map(|s| s.contains(win.label()))
+        .unwrap_or(false);
+    if is_transparent {
+        // 透明 WebView2（DirectComposition）窗口不强制叠加 WS_EX_LAYERED+LWA_ALPHA，避免圆角/阴影黑边，改由根层 CSS 与事件同步
+        let js = format!("document.documentElement&&(document.documentElement.style.opacity='{clamped:.4}');");
+        let _ = win.eval(&js);
+        dispatch_plugin_window_message(
+            win,
+            &json!({
+                "protocolVersion": 2,
+                "type": "lukit:window-opacity",
+                "label": win.label(),
+                "opacity": clamped,
+            }),
+        );
+        return clamped;
+    }
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1287,7 +1325,15 @@ fn apply_window_opacity(win: &WebviewWindow, opacity: f64) -> f64 {
             }
         }
     }
-    let _ = win;
+    dispatch_plugin_window_message(
+        win,
+        &json!({
+            "protocolVersion": 2,
+            "type": "lukit:window-opacity",
+            "label": win.label(),
+            "opacity": clamped,
+        }),
+    );
     clamped
 }
 
