@@ -1231,6 +1231,74 @@ pub async fn dispatch_plugin_action_async(
             }
             Ok(Value::Object(obj))
         }
+        "screen.getCursor" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let snapshot = window::list_displays_snapshot(app);
+            let cursor_val = snapshot
+                .cursor
+                .map(|(x, y)| json!({ "x": x, "y": y }))
+                .unwrap_or(Value::Null);
+            Ok(json!({
+                "cursor": cursor_val,
+                "cursorDisplayId": snapshot.cursor_display_id,
+            }))
+        }
+        "screen.cropFrame" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            let frame_id = payload
+                .get("frameId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| LukitError::InvalidPluginAction("screen.cropFrame 缺少 frameId".into()))?;
+            let x = payload.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let y = payload.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let width = payload
+                .get("width")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| LukitError::InvalidPluginAction("screen.cropFrame 缺少 width".into()))?
+                as u32;
+            let height = payload
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| LukitError::InvalidPluginAction("screen.cropFrame 缺少 height".into()))?
+                as u32;
+            let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction(format!("未找到或已过期的截屏帧：{frame_id}"))
+                })?;
+            let (src_w, src_h, src_rgba) = if frame.format == "raw_rgba" {
+                (frame.width, frame.height, frame.bytes)
+            } else {
+                decode_png_bytes_to_rgba(&frame.bytes)?
+            };
+            let (out_w, out_h, cropped_rgba) =
+                crate::plugin::capture_frames::crop_rgba_bytes(src_w, src_h, &src_rgba, x, y, width, height)
+                    .map_err(LukitError::InvalidPluginAction)?;
+            let size_bytes = cropped_rgba.len();
+            let (new_frame_id, total_bytes) = crate::plugin::capture_frames::put_capture_frame(
+                plugin_id,
+                out_w,
+                out_h,
+                "application/octet-stream",
+                "raw_rgba",
+                cropped_rgba,
+            );
+            let frame_url = crate::plugin::protocol::build_plugin_entry_url(
+                plugin_id,
+                &format!("_capture/{new_frame_id}"),
+            );
+            Ok(json!({
+                "frameId": new_frame_id,
+                "frameUrl": frame_url,
+                "width": out_w,
+                "height": out_h,
+                "format": "raw_rgba",
+                "mime": "application/octet-stream",
+                "sizeBytes": size_bytes,
+                "frameTotalBytes": total_bytes,
+            }))
+        }
         "screen.releaseFrame" => {
             verify_plugin_permission(paths, plugin_id, "screen.capture")?;
             let all = payload.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1548,4 +1616,3 @@ pub async fn dispatch_plugin_action_async(
         _ => dispatch_plugin_action(paths, plugin_id, action, payload),
     }
 }
-
