@@ -242,6 +242,16 @@ pub struct PluginWindowOptions {
     pub skip_taskbar: Option<bool>,
     pub reusable: Option<bool>,
     pub shadow: Option<bool>,
+    /// 打开或唤起窗口时是否抢占系统焦点（默认 true；false 时无焦点弹出，适合贴图）
+    pub focus: Option<bool>,
+    /// 是否将该窗口从系统截屏/录屏画面中排除（Windows SetWindowDisplayAffinity）
+    pub exclude_from_capture: Option<bool>,
+    /// 是否启用鼠标事件穿透（点击/滚轮直达底层窗口）
+    pub ignore_cursor_events: Option<bool>,
+    /// 窗口整体不透明度（0.05..=1.0）
+    pub opacity: Option<f64>,
+    /// 该插件允许同时开启的独立窗口上限（默认 MAX_WINDOWS_PER_PLUGIN）
+    pub max_windows: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -38,6 +38,7 @@ function createLukitClient(options = {}) {
     const lifecycleListeners = new Set();
     const pinnedListeners = new Set();
     const clipboardChangedListeners = new Set();
+    const windowMessageListeners = new Set();
     const postToHost = (payload) => {
         window.parent.postMessage({ protocolVersion: LUKIT_PROTOCOL_VERSION, ...payload }, "*");
     };
@@ -151,6 +152,16 @@ function createLukitClient(options = {}) {
                 timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
             };
             inputSubmitListeners.forEach((fn) => fn(submitEvent));
+            return;
+        }
+        if (msg.type === "lukit:window-message") {
+            const wmEvent = {
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+                from: typeof msg.from === "string" ? msg.from : null,
+                target: typeof msg.target === "string" ? msg.target : null,
+                payload: msg.payload,
+            };
+            windowMessageListeners.forEach((fn) => fn(wmEvent));
             return;
         }
         if (msg.type === "lukit:input-keydown" && typeof msg.key === "string") {
@@ -356,6 +367,11 @@ function createLukitClient(options = {}) {
             routeListeners.add(listener);
             return () => routeListeners.delete(listener);
         },
+        /** 订阅同插件其他独立窗口通过 window.postMessage 发来的点对点消息 */
+        onWindowMessage(listener) {
+            windowMessageListeners.add(listener);
+            return () => windowMessageListeners.delete(listener);
+        },
         /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
         input: {
             /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
@@ -475,6 +491,7 @@ function createLukitClient(options = {}) {
             lifecycleListeners.clear();
             pinnedListeners.clear();
             clipboardChangedListeners.clear();
+            windowMessageListeners.clear();
         },
         clipboard: {
             read: () => invoke("clipboard.read"),
@@ -521,6 +538,16 @@ function createLukitClient(options = {}) {
             open: (opts) => invoke("window.open", opts),
             close: (label) => invoke("window.close", label ? { label } : {}),
             setBounds: (bounds) => invoke("window.setBounds", bounds),
+            setIgnoreCursorEvents: (ignore, label) => invoke("window.setIgnoreCursorEvents", label ? { ignore, label } : { ignore }),
+            startDragging: (label) => invoke("window.startDragging", label ? { label } : {}),
+            setAlwaysOnTop: (alwaysOnTop, label) => invoke("window.setAlwaysOnTop", label ? { alwaysOnTop, label } : { alwaysOnTop }),
+            setExcludeFromCapture: (exclude, label) => invoke("window.setExcludeFromCapture", label ? { exclude, label } : { exclude }),
+            setOpacity: (opacity, label) => invoke("window.setOpacity", label ? { opacity, label } : { opacity }),
+            postMessage: (targetLabel, payload, from) => invoke("window.postMessage", {
+                targetLabel,
+                payload,
+                from: from ?? getStandaloneBridge()?.__LUKIT_STANDALONE__?.label,
+            }),
             list: () => invoke("window.list"),
             hide: () => invoke("window.hide"),
             hideAndPaste: (payload) => invoke("window.hideAndPaste", payload),
@@ -595,6 +622,9 @@ function createLukitClient(options = {}) {
         screen: {
             listDisplays: () => invoke("screen.listDisplays"),
             capture: (opts) => invoke("screen.capture", opts),
+            releaseFrame: (opts) => invoke("screen.releaseFrame", opts ?? { all: true }),
+            listWindows: (opts) => invoke("screen.listWindows", opts ?? {}),
+            inspectElementAt: (x, y) => invoke("screen.inspectElementAt", { x, y }),
         },
         attachment: {
             listFiles: () => invoke("attachment.listFiles"),

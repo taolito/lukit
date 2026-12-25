@@ -11,7 +11,10 @@ export interface FileDialogFilter {
 }
 
 /** 统一图片 IPC 编码策略（减少大体积截图/图片的 IPC 冗余传输） */
-export type ImageEncoding = "dataUrl" | "base64" | "both" | "none";
+export type ImageEncoding = "dataUrl" | "base64" | "both" | "frame" | "none";
+
+/** 截屏输出像素格式：png（默认）| raw_rgba（跳过 PNG 压缩，适合 4K/多屏零延迟上屏） */
+export type ScreenCaptureFormat = "png" | "raw_rgba";
 
 /** PNG 编码压缩策略：fast（默认，5-10x 更快）| balanced | high */
 export type PngCompression = "fast" | "balanced" | "high";
@@ -110,6 +113,8 @@ export interface ScreenCaptureOptions extends ImageTransferOptions {
   displayId?: string;
   /** 指定截屏区域（虚拟桌面物理像素坐标，支持负坐标副屏） */
   region?: CaptureRegion;
+  /** 像素格式：png（默认）| raw_rgba（跳过 PNG 编码，默认走 encoding: "frame" 零拷贝通道） */
+  format?: ScreenCaptureFormat;
 }
 
 export interface ScreenCaptureResult extends ClipboardImageResult {
@@ -118,6 +123,38 @@ export interface ScreenCaptureResult extends ClipboardImageResult {
   scaleFactor?: number;
   bounds?: DisplayRect;
   displays?: DisplayInfo[];
+  format?: ScreenCaptureFormat;
+  /** encoding: "frame" 时返回的进程内零拷贝帧 ID */
+  frameId?: string;
+  /** encoding: "frame" 时可直接 fetch() 或 <img src> 读取的本地协议 URL */
+  frameUrl?: string;
+  /** 当前内存帧缓存总字节数 */
+  frameTotalBytes?: number;
+}
+
+export interface DesktopWindowInfo {
+  hwnd: string;
+  title: string;
+  processName: string;
+  bounds: DisplayRect;
+  zIndex: number;
+  isMinimized: boolean;
+}
+
+export interface ElementRectInfo {
+  hwnd: string;
+  title: string;
+  className: string;
+  processName: string;
+  bounds: DisplayRect;
+  windowBounds: DisplayRect;
+}
+
+export interface PluginWindowMessageEvent {
+  pluginId: string | null;
+  from: string | null;
+  target: string | null;
+  payload: unknown;
 }
 
 export interface AttachmentFileMeta {
@@ -497,6 +534,16 @@ export interface OpenPluginWindowOptions {
   display?: "cursor" | "primary" | "virtual" | string;
   /** display 的别名，指定目标显示器 ID */
   displayId?: string;
+  /** 动态多实例标识（拥有 window.overlay 权限时可同 pageId 多开最多 16 个独立窗口，如多图贴图） */
+  instanceId?: string;
+  /** 打开/唤起窗口时是否抢占系统焦点（默认 true；false 时无焦点弹出） */
+  focus?: boolean;
+  /** 是否将该窗口从系统截屏/录屏中排除（需 window.overlay 权限，Windows WDA_EXCLUDEFROMCAPTURE） */
+  excludeFromCapture?: boolean;
+  /** 是否启用鼠标穿透（需 window.overlay 权限） */
+  ignoreCursorEvents?: boolean;
+  /** 窗口整体不透明度（0.05..=1.0） */
+  opacity?: number;
 }
 
 export type ShortcutOpenMode = "window" | "main";
@@ -590,6 +637,30 @@ export interface LukitPluginPermissionMap {
   "window.setBounds": {
     args: { label?: string; x?: number; y?: number; width?: number; height?: number };
     result: PluginWindowInfo;
+  };
+  "window.setIgnoreCursorEvents": {
+    args: { label?: string; ignore: boolean };
+    result: { ok: boolean; ignore: boolean };
+  };
+  "window.startDragging": {
+    args: { label?: string };
+    result: { ok: boolean };
+  };
+  "window.setAlwaysOnTop": {
+    args: { label?: string; alwaysOnTop: boolean };
+    result: { ok: boolean; alwaysOnTop: boolean };
+  };
+  "window.setExcludeFromCapture": {
+    args: { label?: string; exclude: boolean };
+    result: { ok: boolean; exclude: boolean; applied: boolean };
+  };
+  "window.setOpacity": {
+    args: { label?: string; opacity: number };
+    result: { ok: boolean; opacity: number };
+  };
+  "window.postMessage": {
+    args: { targetLabel: string; payload?: unknown; from?: string };
+    result: { ok: boolean; targetLabel: string };
   };
   "window.list": { args: Record<string, never>; result: { items: PluginWindowInfo[] } };
   "window.hide": { args: Record<string, never>; result: { ok: boolean } };
@@ -687,6 +758,18 @@ export interface LukitPluginPermissionMap {
   "screen.capture": {
     args: ScreenCaptureOptions;
     result: ScreenCaptureResult;
+  };
+  "screen.releaseFrame": {
+    args: { frameId?: string; all?: boolean };
+    result: { ok: boolean; released: number };
+  };
+  "screen.listWindows": {
+    args: { includeMinimized?: boolean };
+    result: { windows: DesktopWindowInfo[] };
+  };
+  "screen.inspectElementAt": {
+    args: { x: number; y: number };
+    result: { element: ElementRectInfo | null };
   };
   "attachment.listFiles": {
     args: Record<string, never>;
@@ -797,6 +880,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
   const lifecycleListeners = new Set<(event: HostLifecycleEvent) => void>();
   const pinnedListeners = new Set<(event: HostPinnedChangedEvent) => void>();
   const clipboardChangedListeners = new Set<(event: HostClipboardChangedEvent) => void>();
+  const windowMessageListeners = new Set<(event: PluginWindowMessageEvent) => void>();
 
   const postToHost = (payload: Record<string, unknown>) => {
     window.parent.postMessage(
@@ -928,6 +1012,17 @@ export function createLukitClient(options: LukitClientOptions = {}) {
           typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
       };
       inputSubmitListeners.forEach((fn) => fn(submitEvent));
+      return;
+    }
+
+    if (msg.type === "lukit:window-message") {
+      const wmEvent: PluginWindowMessageEvent = {
+        pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+        from: typeof msg.from === "string" ? msg.from : null,
+        target: typeof msg.target === "string" ? msg.target : null,
+        payload: msg.payload,
+      };
+      windowMessageListeners.forEach((fn) => fn(wmEvent));
       return;
     }
 
@@ -1181,6 +1276,12 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       return () => routeListeners.delete(listener);
     },
 
+    /** 订阅同插件其他独立窗口通过 window.postMessage 发来的点对点消息 */
+    onWindowMessage(listener: (event: PluginWindowMessageEvent) => void): () => void {
+      windowMessageListeners.add(listener);
+      return () => windowMessageListeners.delete(listener);
+    },
+
     /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
     input: {
       /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
@@ -1294,6 +1395,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       lifecycleListeners.clear();
       pinnedListeners.clear();
       clipboardChangedListeners.clear();
+      windowMessageListeners.clear();
     },
 
     clipboard: {
@@ -1375,6 +1477,22 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         width?: number;
         height?: number;
       }) => invoke("window.setBounds", bounds),
+      setIgnoreCursorEvents: (ignore: boolean, label?: string) =>
+        invoke("window.setIgnoreCursorEvents", label ? { ignore, label } : { ignore }),
+      startDragging: (label?: string) =>
+        invoke("window.startDragging", label ? { label } : {}),
+      setAlwaysOnTop: (alwaysOnTop: boolean, label?: string) =>
+        invoke("window.setAlwaysOnTop", label ? { alwaysOnTop, label } : { alwaysOnTop }),
+      setExcludeFromCapture: (exclude: boolean, label?: string) =>
+        invoke("window.setExcludeFromCapture", label ? { exclude, label } : { exclude }),
+      setOpacity: (opacity: number, label?: string) =>
+        invoke("window.setOpacity", label ? { opacity, label } : { opacity }),
+      postMessage: (targetLabel: string, payload?: unknown, from?: string) =>
+        invoke("window.postMessage", {
+          targetLabel,
+          payload,
+          from: from ?? getStandaloneBridge()?.__LUKIT_STANDALONE__?.label,
+        }),
       list: () => invoke("window.list"),
       hide: () => invoke("window.hide"),
       hideAndPaste: (payload: {
@@ -1469,6 +1587,12 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     screen: {
       listDisplays: () => invoke("screen.listDisplays"),
       capture: (opts?: ScreenCaptureOptions) => invoke("screen.capture", opts),
+      releaseFrame: (opts?: { frameId?: string; all?: boolean }) =>
+        invoke("screen.releaseFrame", opts ?? { all: true }),
+      listWindows: (opts?: { includeMinimized?: boolean }) =>
+        invoke("screen.listWindows", opts ?? {}),
+      inspectElementAt: (x: number, y: number) =>
+        invoke("screen.inspectElementAt", { x, y }),
     },
 
     attachment: {

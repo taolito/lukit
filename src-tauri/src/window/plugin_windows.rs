@@ -504,8 +504,21 @@ pub fn open_plugin_window(
                 apply_window_physical_bounds(&existing, x, y, width, height);
             }
         }
+        if let Some(exclude) = opts.exclude_from_capture {
+            let _ = apply_window_exclude_from_capture(&existing, exclude);
+        }
+        if let Some(ignore) = opts.ignore_cursor_events {
+            let _ = existing.set_ignore_cursor_events(ignore);
+        }
+        if let Some(opacity) = opts.opacity {
+            let _ = apply_window_opacity(&existing, opacity);
+        }
         mark_plugin_window_shown(&label, PLUGIN_WARM_BLUR_GRACE_MS);
-        force_activate_window(&existing);
+        if opts.focus.unwrap_or(true) {
+            force_activate_window(&existing);
+        } else {
+            show_window_no_activate(&existing);
+        }
         if let Some(fc) = opts.feature_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(fc_json) = serde_json::to_string(fc) {
                 let _ = existing.eval(&format!(
@@ -518,16 +531,17 @@ pub fn open_plugin_window(
         return Ok(snapshot_window_info(&existing, mode));
     }
 
-    // 限制单个插件最多同时开启 MAX_WINDOWS_PER_PLUGIN 个独立窗口，防止资源滥用
+    // 限制单个插件同时开启的独立窗口上限，防止资源滥用
+    let max_allowed = opts.max_windows.unwrap_or(MAX_WINDOWS_PER_PLUGIN);
     let prefix = plugin_window_prefix(plugin_id);
     let existing_count = app
         .webview_windows()
         .keys()
         .filter(|k| k.starts_with(&prefix))
         .count();
-    if existing_count >= MAX_WINDOWS_PER_PLUGIN {
+    if existing_count >= max_allowed {
         return Err(LukitError::InvalidPluginAction(format!(
-            "插件 {plugin_id} 最多同时打开 {MAX_WINDOWS_PER_PLUGIN} 个独立窗口，请先关闭已有窗口"
+            "插件 {plugin_id} 最多同时打开 {max_allowed} 个独立窗口，请先关闭已有窗口"
         )));
     }
 
@@ -715,8 +729,22 @@ pub fn open_plugin_window(
         });
     }
 
+    if let Some(exclude) = opts.exclude_from_capture {
+        let _ = apply_window_exclude_from_capture(&win, exclude);
+    }
+    if let Some(ignore) = opts.ignore_cursor_events {
+        let _ = win.set_ignore_cursor_events(ignore);
+    }
+    if let Some(opacity) = opts.opacity {
+        let _ = apply_window_opacity(&win, opacity);
+    }
+
     mark_plugin_window_shown(&label, PLUGIN_COLD_BLUR_GRACE_MS);
-    force_activate_window(&win);
+    if opts.focus.unwrap_or(true) {
+        force_activate_window(&win);
+    } else {
+        show_window_no_activate(&win);
+    }
     let _ = win.emit(EVENT_WINDOW_SHOWN, 0u64);
 
     Ok(PluginWindowInfo {
@@ -939,9 +967,175 @@ pub fn toggle_plugin_window_for_manifest(
         skip_taskbar: spec.skip_taskbar,
         reusable: spec.reusable,
         shadow: spec.shadow,
+        focus: None,
+        exclude_from_capture: None,
+        ignore_cursor_events: None,
+        opacity: None,
+        max_windows: None,
     };
 
     open_plugin_window(app, &manifest.id, opts)?;
     Ok(true)
 }
 
+
+
+fn resolve_owned_plugin_window(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+) -> LukitResult<WebviewWindow> {
+    validate_plugin_id(plugin_id)?;
+    let prefix = plugin_window_prefix(plugin_id);
+    let target_label = match label_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) if raw.starts_with(&prefix) => raw.to_string(),
+        Some(raw) => build_plugin_window_label(plugin_id, Some(raw)),
+        None => build_plugin_window_label(plugin_id, None),
+    };
+    if !target_label.starts_with(&prefix) {
+        return Err(LukitError::PermissionDenied {
+            plugin_id: plugin_id.to_string(),
+            permission: "window.control(cross-plugin)".to_string(),
+        });
+    }
+    app.get_webview_window(&target_label)
+        .ok_or_else(|| LukitError::InvalidPluginAction(format!("未找到插件窗口：{target_label}")))
+}
+
+fn show_window_no_activate(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+        if let Ok(hwnd) = win.hwnd() {
+            unsafe {
+                ShowWindow(hwnd.0 as _, SW_SHOWNOACTIVATE);
+            }
+            return;
+        }
+    }
+    let _ = win.show();
+}
+
+fn apply_window_exclude_from_capture(win: &WebviewWindow, exclude: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        };
+        if let Ok(hwnd) = win.hwnd() {
+            let affinity = if exclude {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            let ok = unsafe { SetWindowDisplayAffinity(hwnd.0 as _, affinity) };
+            return ok != 0;
+        }
+    }
+    let _ = (win, exclude);
+    false
+}
+
+fn apply_window_opacity(win: &WebviewWindow, opacity: f64) -> f64 {
+    let clamped = if opacity.is_finite() {
+        opacity.clamp(0.05, 1.0)
+    } else {
+        1.0
+    };
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
+            WS_EX_LAYERED,
+        };
+        if let Ok(hwnd) = win.hwnd() {
+            let alpha = (clamped * 255.0).round().clamp(13.0, 255.0) as u8;
+            unsafe {
+                let ex_style = GetWindowLongW(hwnd.0 as _, GWL_EXSTYLE);
+                if (ex_style as u32 & WS_EX_LAYERED) == 0 {
+                    SetWindowLongW(hwnd.0 as _, GWL_EXSTYLE, ex_style | (WS_EX_LAYERED as i32));
+                }
+                SetLayeredWindowAttributes(hwnd.0 as _, 0, alpha, LWA_ALPHA);
+            }
+        }
+    }
+    let _ = win;
+    clamped
+}
+
+/// 切换指定插件独立窗口的鼠标穿透状态（用于贴图穿透、长截图/录屏选区框穿透滚动）
+pub fn set_plugin_window_ignore_cursor_events(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+    ignore: bool,
+) -> LukitResult<bool> {
+    let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    win.set_ignore_cursor_events(ignore)?;
+    Ok(ignore)
+}
+
+/// 启动无边框插件独立窗口的原生拖拽（避免 JS 轮询 setBounds 掉帧）
+pub fn start_plugin_window_dragging(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+) -> LukitResult<()> {
+    let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    win.start_dragging()?;
+    Ok(())
+}
+
+/// 动态切换插件独立窗口的置顶状态
+pub fn set_plugin_window_always_on_top(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+    always_on_top: bool,
+) -> LukitResult<bool> {
+    let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    win.set_always_on_top(always_on_top)?;
+    Ok(always_on_top)
+}
+
+/// 动态设置插件独立窗口是否从系统截屏/录屏中排除（Windows WDA_EXCLUDEFROMCAPTURE）
+pub fn set_plugin_window_exclude_from_capture(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+    exclude: bool,
+) -> LukitResult<bool> {
+    let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    Ok(apply_window_exclude_from_capture(&win, exclude))
+}
+
+/// 动态调整插件独立窗口整体不透明度（0.05..=1.0）
+pub fn set_plugin_window_opacity(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+    opacity: f64,
+) -> LukitResult<f64> {
+    let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    Ok(apply_window_opacity(&win, opacity))
+}
+
+/// 同插件多独立窗口之间的点对点消息传递（严格校验目标窗口归属）
+pub fn post_message_to_plugin_window(
+    app: &AppHandle,
+    plugin_id: &str,
+    target_label: &str,
+    from_label: Option<&str>,
+    payload: serde_json::Value,
+) -> LukitResult<bool> {
+    let win = resolve_owned_plugin_window(app, plugin_id, Some(target_label))?;
+    let msg = serde_json::json!({
+        "type": "lukit:window-message",
+        "pluginId": plugin_id,
+        "from": from_label,
+        "target": win.label(),
+        "payload": payload,
+    });
+    dispatch_plugin_window_message(&win, &msg);
+    Ok(true)
+}

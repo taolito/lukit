@@ -32,6 +32,8 @@ pub const EVENT_MAIN_PINNED_CHANGED: &str = "lukit://main-pinned-changed";
 
 pub const PLUGIN_WIN_PREFIX: &str = "plugin-win-";
 pub const MAX_WINDOWS_PER_PLUGIN: usize = 2;
+/// 拥有 window.overlay 权限的插件（如截图/多图贴图）允许同时开启更多独立悬浮窗
+pub const MAX_OVERLAY_WINDOWS_PER_PLUGIN: usize = 16;
 
 pub(crate) const WINDOW_LOGICAL_WIDTH: f64 = 760.0;
 /// 主窗口在 Windows 上固定保持最大逻辑高度，通过 Win32 SetWindowRgn 动态裁剪可视/可点击区域，

@@ -1,3 +1,4 @@
+use super::system_io::{capture_screen_raw_rgba_bytes, inspect_element_at, list_desktop_windows, parse_capture_format, CaptureFormat};
 use std::borrow::Cow;
 use std::time::Duration;
 
@@ -108,13 +109,49 @@ pub async fn dispatch_plugin_action_async(
                 margin: payload.get("margin").and_then(|v| v.as_f64()),
             };
 
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let focus = payload.get("focus").and_then(|v| v.as_bool());
+            let exclude_from_capture = payload
+                .get("excludeFromCapture")
+                .and_then(|v| v.as_bool());
+            let ignore_cursor_events = payload
+                .get("ignoreCursorEvents")
+                .and_then(|v| v.as_bool());
+            let opacity = payload.get("opacity").and_then(|v| v.as_f64());
+
+            if instance_id.is_some()
+                || exclude_from_capture == Some(true)
+                || ignore_cursor_events == Some(true)
+            {
+                verify_plugin_permission(paths, plugin_id, "window.overlay")?;
+            }
+
+            let explicit_label = payload
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let computed_label_suffix = match (explicit_label, instance_id) {
+                (Some(lbl), Some(inst)) => Some(format!("{lbl}-{inst}")),
+                (None, Some(inst)) => Some(format!("{}-{inst}", declared_page.id)),
+                (Some(lbl), None) => Some(lbl.to_string()),
+                (None, None) => None,
+            };
+            let has_overlay_perm = manifest.permissions.iter().any(|p| p == "window.overlay");
+            let max_windows = if has_overlay_perm {
+                window::MAX_OVERLAY_WINDOWS_PER_PLUGIN
+            } else {
+                window::MAX_WINDOWS_PER_PLUGIN
+            };
+
             let opts = window::PluginWindowOptions {
                 mode: valid_mode.to_string(),
                 entry,
-                label_suffix: payload
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                label_suffix: computed_label_suffix,
                 feature_code: Some(declared_page.id.clone()),
                 title: payload
                     .get("title")
@@ -141,6 +178,11 @@ pub async fn dispatch_plugin_action_async(
                 skip_taskbar: payload.get("skipTaskbar").and_then(|v| v.as_bool()),
                 reusable: payload.get("reusable").and_then(|v| v.as_bool()),
                 shadow: payload.get("shadow").and_then(|v| v.as_bool()),
+                focus,
+                exclude_from_capture,
+                ignore_cursor_events,
+                opacity,
+                max_windows: Some(max_windows),
             };
             // 若调用方未显式传入尺寸/锚点，自动合并该插件保存的运行时布局覆盖（window.setLayout）
             let mut opts = opts;
@@ -316,6 +358,80 @@ pub async fn dispatch_plugin_action_async(
             let height = payload.get("height").and_then(|v| v.as_f64());
             let info = window::set_plugin_window_bounds(app, plugin_id, label, x, y, width, height)?;
             Ok(serde_json::to_value(info)?)
+        }
+        "window.setIgnoreCursorEvents" => {
+            verify_plugin_permission(paths, plugin_id, "window.overlay")?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let ignore = payload
+                .get("ignore")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let applied =
+                window::set_plugin_window_ignore_cursor_events(app, plugin_id, label, ignore)?;
+            Ok(json!({ "ok": true, "ignore": applied }))
+        }
+        "window.startDragging" => {
+            verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            window::start_plugin_window_dragging(app, plugin_id, label)?;
+            Ok(json!({ "ok": true }))
+        }
+        "window.setAlwaysOnTop" => {
+            verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let always_on_top = payload
+                .get("alwaysOnTop")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let applied =
+                window::set_plugin_window_always_on_top(app, plugin_id, label, always_on_top)?;
+            Ok(json!({ "ok": true, "alwaysOnTop": applied }))
+        }
+        "window.setExcludeFromCapture" => {
+            verify_plugin_permission(paths, plugin_id, "window.overlay")?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let exclude = payload
+                .get("exclude")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let applied =
+                window::set_plugin_window_exclude_from_capture(app, plugin_id, label, exclude)?;
+            Ok(json!({ "ok": true, "exclude": exclude, "applied": applied }))
+        }
+        "window.setOpacity" => {
+            verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let opacity = payload
+                .get("opacity")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            let applied = window::set_plugin_window_opacity(app, plugin_id, label, opacity)?;
+            Ok(json!({ "ok": true, "opacity": applied }))
+        }
+        "window.postMessage" => {
+            verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let target_label = payload
+                .get("targetLabel")
+                .or_else(|| payload.get("label"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("window.postMessage 缺少 targetLabel".into())
+                })?;
+            let from_label = payload.get("from").and_then(|v| v.as_str());
+            let msg_payload = payload
+                .get("payload")
+                .cloned()
+                .unwrap_or(Value::Null);
+            window::post_message_to_plugin_window(
+                app,
+                plugin_id,
+                target_label,
+                from_label,
+                msg_payload,
+            )?;
+            Ok(json!({ "ok": true, "targetLabel": target_label }))
         }
         "window.list" => {
             load_enabled_manifest(paths, plugin_id)?;
@@ -798,6 +914,7 @@ pub async fn dispatch_plugin_action_async(
                 };
 
             let compression = parse_png_compression(&payload, PngCompression::Fast);
+            let capture_format = parse_capture_format(&payload);
             let save_to_blob = payload
                 .get("saveToBlob")
                 .and_then(|v| v.as_str())
@@ -810,6 +927,8 @@ pub async fn dispatch_plugin_action_async(
             }
             let default_encoding = if save_to_blob.is_some() {
                 ImageEncoding::None
+            } else if capture_format == CaptureFormat::RawRgba {
+                ImageEncoding::Frame
             } else {
                 ImageEncoding::DataUrl
             };
@@ -846,7 +965,10 @@ pub async fn dispatch_plugin_action_async(
                         std::thread::sleep(Duration::from_millis(hide_delay_ms));
                     }
                 }
-                capture_screen_png_bytes(cap_region, interactive, compression)
+                match capture_format {
+                    CaptureFormat::Png => capture_screen_png_bytes(cap_region, interactive, compression),
+                    CaptureFormat::RawRgba => capture_screen_raw_rgba_bytes(cap_region, interactive),
+                }
             })
             .await
             .map_err(|e| LukitError::InvalidPluginAction(format!("截屏后台任务异常：{e}")))?;
@@ -858,7 +980,11 @@ pub async fn dispatch_plugin_action_async(
                 });
             }
 
-            let (width, height, png_bytes) = result?;
+            let (width, height, cap_bytes) = result?;
+            let (mime, format_str) = match capture_format {
+                CaptureFormat::Png => ("image/png", "png"),
+                CaptureFormat::RawRgba => ("application/octet-stream", "raw_rgba"),
+            };
             let final_bounds = if interactive {
                 window::DisplayRect {
                     x: resolved_bounds.x,
@@ -873,8 +999,9 @@ pub async fn dispatch_plugin_action_async(
             let mut obj = serde_json::Map::new();
             obj.insert("width".into(), json!(width));
             obj.insert("height".into(), json!(height));
-            obj.insert("mime".into(), json!("image/png"));
-            obj.insert("sizeBytes".into(), json!(png_bytes.len()));
+            obj.insert("mime".into(), json!(mime));
+            obj.insert("format".into(), json!(format_str));
+            obj.insert("sizeBytes".into(), json!(cap_bytes.len()));
             obj.insert("target".into(), json!(resolved_target));
             obj.insert("displayId".into(), json!(resolved_display_id));
             obj.insert("scaleFactor".into(), json!(resolved_scale));
@@ -882,12 +1009,71 @@ pub async fn dispatch_plugin_action_async(
             obj.insert("displays".into(), json!(snapshot.displays));
 
             if let Some(ref key) = save_to_blob {
-                let (_, total) = write_plugin_blob_bytes(paths, plugin_id, key, &png_bytes)?;
+                let (_, total) = write_plugin_blob_bytes(paths, plugin_id, key, &cap_bytes)?;
                 obj.insert("blobKey".into(), json!(key));
                 obj.insert("blobTotalBytes".into(), json!(total));
             }
-            attach_encoded_image(&mut obj, "image/png", &png_bytes, encoding);
+            if encoding == ImageEncoding::Frame {
+                let (frame_id, total_bytes) = crate::plugin::capture_frames::put_capture_frame(
+                    plugin_id,
+                    width,
+                    height,
+                    mime,
+                    format_str,
+                    cap_bytes,
+                );
+                let frame_url = crate::plugin::protocol::build_plugin_entry_url(
+                    plugin_id,
+                    &format!("_capture/{frame_id}"),
+                );
+                obj.insert("frameId".into(), json!(frame_id));
+                obj.insert("frameUrl".into(), json!(frame_url));
+                obj.insert("frameTotalBytes".into(), json!(total_bytes));
+            } else {
+                attach_encoded_image(&mut obj, mime, &cap_bytes, encoding);
+            }
             Ok(Value::Object(obj))
+        }
+        "screen.releaseFrame" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            let all = payload.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let frame_id = if all {
+                None
+            } else {
+                payload.get("frameId").and_then(|v| v.as_str())
+            };
+            let released = crate::plugin::capture_frames::release_capture_frame(plugin_id, frame_id);
+            Ok(json!({ "ok": true, "released": released }))
+        }
+        "screen.listWindows" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            let include_minimized = payload
+                .get("includeMinimized")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let windows = tauri::async_runtime::spawn_blocking(move || {
+                list_desktop_windows(include_minimized)
+            })
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("窗口枚举任务异常：{e}")))?;
+            Ok(json!({ "windows": windows }))
+        }
+        "screen.inspectElementAt" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            let x = payload
+                .get("x")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| LukitError::InvalidPluginAction("screen.inspectElementAt 缺少坐标 x".into()))?
+                as i32;
+            let y = payload
+                .get("y")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| LukitError::InvalidPluginAction("screen.inspectElementAt 缺少坐标 y".into()))?
+                as i32;
+            let element = tauri::async_runtime::spawn_blocking(move || inspect_element_at(x, y))
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("元素探测任务异常：{e}")))?;
+            Ok(json!({ "element": element }))
         }
         _ => dispatch_plugin_action(paths, plugin_id, action, payload),
     }

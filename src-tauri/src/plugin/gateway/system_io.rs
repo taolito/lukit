@@ -42,6 +42,7 @@ pub(super) enum ImageEncoding {
     DataUrl,
     Base64,
     Both,
+    Frame,
     None,
 }
 
@@ -55,6 +56,7 @@ pub(super) fn parse_image_encoding(payload: &Value, default: ImageEncoding) -> I
         Some("dataurl") | Some("data-url") | Some("data_url") => ImageEncoding::DataUrl,
         Some("base64") => ImageEncoding::Base64,
         Some("both") => ImageEncoding::Both,
+        Some("frame") => ImageEncoding::Frame,
         Some("none") => ImageEncoding::None,
         _ => default,
     }
@@ -67,7 +69,7 @@ pub(super) fn attach_encoded_image(
     encoding: ImageEncoding,
 ) {
     match encoding {
-        ImageEncoding::None => {}
+        ImageEncoding::None | ImageEncoding::Frame => {}
         ImageEncoding::Base64 => {
             obj.insert("base64".into(), Value::String(BASE64_STANDARD.encode(bytes)));
         }
@@ -856,3 +858,398 @@ pub(super) fn dir_total_bytes(dir: &Path) -> usize {
         .sum()
 }
 
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureFormat {
+    Png,
+    RawRgba,
+}
+
+pub(super) fn parse_capture_format(payload: &Value) -> CaptureFormat {
+    match payload
+        .get("format")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("raw_rgba") | Some("rgba") | Some("raw") => CaptureFormat::RawRgba,
+        _ => CaptureFormat::Png,
+    }
+}
+
+/// 跨平台屏幕截图（直接返回 width, height, 原始 RGBA 像素字节，跳过 PNG 压缩以实现 4K/多屏零延迟）
+pub(super) fn capture_screen_raw_rgba_bytes(
+    region: Option<CaptureRegion>,
+    interactive: bool,
+) -> LukitResult<(u32, u32, Vec<u8>)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            DIB_RGB_COLORS, SRCCOPY,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        let _ = interactive;
+
+        let (x, y, width, height) = if let Some(r) = region {
+            (r.x, r.y, r.width.clamp(1, 16384), r.height.clamp(1, 16384))
+        } else {
+            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as u32;
+            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as u32;
+            (vx, vy, vw.min(16384), vh.min(16384))
+        };
+
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err(LukitError::InvalidPluginAction("无法获取屏幕 DC".into()));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+            if mem_dc.is_null() || bmp.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err(LukitError::InvalidPluginAction("创建截图位图失败".into()));
+            }
+
+            let old_obj = SelectObject(mem_dc, bmp);
+            let blt_ok = BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                screen_dc,
+                x,
+                y,
+                SRCCOPY,
+            );
+
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = width as i32;
+            bmi.bmiHeader.biHeight = -(height as i32);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+            let lines = if blt_ok != 0 {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    height,
+                    rgba.as_mut_ptr() as *mut _,
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+
+            SelectObject(mem_dc, old_obj);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+            if blt_ok == 0 || lines == 0 {
+                return Err(LukitError::InvalidPluginAction("读取屏幕像素数据失败".into()));
+            }
+
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            return Ok((width, height, rgba));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (_, _, png_bytes) = capture_screen_png_bytes(region, interactive, PngCompression::Fast)?;
+        decode_png_bytes_to_rgba(&png_bytes)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DesktopWindowInfo {
+    pub hwnd: String,
+    pub title: String,
+    pub process_name: String,
+    pub bounds: window::DisplayRect,
+    pub z_index: usize,
+    pub is_minimized: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ElementRectInfo {
+    pub hwnd: String,
+    pub title: String,
+    pub class_name: String,
+    pub process_name: String,
+    pub bounds: window::DisplayRect,
+    pub window_bounds: window::DisplayRect,
+}
+
+#[cfg(target_os = "windows")]
+fn win_read_window_text(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_read_class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    unsafe {
+        let mut buf = [0u16; 256];
+        let copied = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_read_process_name(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_visible_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<window::DisplayRect> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    unsafe {
+        let mut rect: RECT = std::mem::zeroed();
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            &mut rect as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        );
+        if hr != 0 && GetWindowRect(hwnd, &mut rect) == 0 {
+            return None;
+        }
+        let w = rect.right.saturating_sub(rect.left);
+        let h = rect.bottom.saturating_sub(rect.top);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some(window::DisplayRect {
+            x: rect.left,
+            y: rect.top,
+            width: w as u32,
+            height: h as u32,
+        })
+    }
+}
+
+/// 按 Z-order 枚举当前桌面可见顶层窗口（自动过滤 Lukit 自身与 UWP 隐身窗口），供截图智能窗口吸附使用
+pub(super) fn list_desktop_windows(include_minimized: bool) -> Vec<DesktopWindowInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+        };
+
+        struct EnumCtx {
+            self_pid: u32,
+            include_minimized: bool,
+            items: Vec<DesktopWindowInfo>,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam as *mut EnumCtx);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == ctx.self_pid {
+                return 1;
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+                return 1;
+            }
+            let is_minimized = IsIconic(hwnd) != 0;
+            if is_minimized && !ctx.include_minimized {
+                return 1;
+            }
+            let mut cloaked: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                return 1;
+            }
+            let Some(bounds) = win_visible_rect(hwnd) else {
+                return 1;
+            };
+            if bounds.width < 8 || bounds.height < 8 {
+                return 1;
+            }
+            let title = win_read_window_text(hwnd);
+            if title.is_empty() {
+                return 1;
+            }
+            let z_index = ctx.items.len();
+            ctx.items.push(DesktopWindowInfo {
+                hwnd: format!("0x{:x}", hwnd as usize),
+                title,
+                process_name: win_read_process_name(pid),
+                bounds,
+                z_index,
+                is_minimized,
+            });
+            1
+        }
+
+        let mut ctx = EnumCtx {
+            self_pid: std::process::id(),
+            include_minimized,
+            items: Vec::with_capacity(32),
+        };
+        unsafe {
+            EnumWindows(Some(enum_proc), &mut ctx as *mut EnumCtx as LPARAM);
+        }
+        return ctx.items;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = include_minimized;
+        Vec::new()
+    }
+}
+
+/// 探测指定物理屏幕坐标下的最深层可见子控件与所属顶层窗口矩形，供截图元素吸附使用
+pub(super) fn inspect_element_at(x: i32, y: i32) -> Option<ElementRectInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetWindowRect, GetWindowThreadProcessId, RealChildWindowFromPoint,
+            WindowFromPoint, GA_ROOT,
+        };
+
+        unsafe {
+            let pt = POINT { x, y };
+            let mut target = WindowFromPoint(pt);
+            if target.is_null() {
+                return None;
+            }
+            let root = GetAncestor(target, GA_ROOT);
+            let root_hwnd = if root.is_null() { target } else { root };
+
+            // 向下探测最深层子控件
+            for _ in 0..8 {
+                let mut client_pt = pt;
+                if ScreenToClient(target, &mut client_pt) == 0 {
+                    break;
+                }
+                let child = RealChildWindowFromPoint(target, client_pt);
+                if child.is_null() || child == target {
+                    break;
+                }
+                target = child;
+            }
+
+            let mut elem_rect: RECT = std::mem::zeroed();
+            if GetWindowRect(target, &mut elem_rect) == 0 {
+                return None;
+            }
+            let ew = elem_rect.right.saturating_sub(elem_rect.left);
+            let eh = elem_rect.bottom.saturating_sub(elem_rect.top);
+            if ew <= 0 || eh <= 0 {
+                return None;
+            }
+            let bounds = window::DisplayRect {
+                x: elem_rect.left,
+                y: elem_rect.top,
+                width: ew as u32,
+                height: eh as u32,
+            };
+            let window_bounds = win_visible_rect(root_hwnd).unwrap_or(bounds);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(root_hwnd, &mut pid);
+            let mut title = win_read_window_text(target);
+            if title.is_empty() {
+                title = win_read_window_text(root_hwnd);
+            }
+            return Some(ElementRectInfo {
+                hwnd: format!("0x{:x}", target as usize),
+                title,
+                class_name: win_read_class_name(target),
+                process_name: win_read_process_name(pid),
+                bounds,
+                window_bounds,
+            });
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y);
+        None
+    }
+}

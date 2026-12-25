@@ -379,10 +379,10 @@ await lukit.window.open({
 | --- | --- | --- |
 | `clipboard.read` / `clipboard.write` | `lukit.clipboard.read / write / readImage / writeImage / readFiles / writeFiles` | 读写系统文本、图片与文件剪贴板 |
 | `clipboardHistory.read` / `clipboardHistory.write` | `lukit.clipboardHistory.list / search / getImage / pin / delete / clear / copy / paste` | 访问与管理 Lukit 剪贴板历史 |
-| `window.create` / `window.overlay` | `lukit.window.open / close / setBounds / list / hide` | 创建、调整和关闭已声明的独立窗口（单插件最多 2 个） |
+| `window.create` / `window.overlay` | `lukit.window.open / close / setBounds / list / hide / setIgnoreCursorEvents / startDragging / setAlwaysOnTop / setExcludeFromCapture / setOpacity / postMessage` | 创建与控制独立窗口（普通上限 2 个；拥有 `window.overlay` 时支持 `instanceId` 多开最多 16 个、无焦点弹出、鼠标穿透与截屏排除） |
 | `window.hideAndPaste` | `lukit.window.hideAndPaste` | 隐藏窗口并向之前的前台应用模拟粘贴 |
 | `shortcuts.manage` | `lukit.shortcuts.list / bind / unbind` | 管理当前插件自身的页面全局快捷键 |
-| `screen.capture` | `lukit.screen.capture` / `screen.listDisplays` | 多屏/虚拟桌面/光标屏/指定坐标截图与显示器布局查询（含 `bounds` 与 `scaleFactor`） |
+| `screen.capture` | `lukit.screen.capture / releaseFrame / listDisplays / listWindows / inspectElementAt` | 多屏/虚拟桌面/局部截图（支持 `raw_rgba` 与 `encoding: "frame"` 零拷贝内存帧通道）、Z-order 桌面窗口枚举与坐标元素探测 |
 | *(会话隐式授权)* | `attachment.listFiles / stat / readFile` | 仅限读取当前 `lukit:enter` 会话附件白名单内的原文件（支持 `base64`/`dataUrl`/`text` 及分片读取） |
 | `dialog.openFile` / `dialog.saveFile` | `lukit.dialog.openFile / saveFile` | 调用系统原生打开/保存文件对话框 |
 | `shell.openExternal` / `shell.revealInExplorer` | `lukit.shell.openExternal / revealInExplorer` | 打开外部链接或在文件管理器中定位文件 |

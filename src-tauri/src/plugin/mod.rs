@@ -1,3 +1,4 @@
+pub mod capture_frames;
 pub mod gateway;
 pub mod manifest;
 pub mod protocol;

@@ -62,6 +62,31 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
         return text_response(StatusCode::FORBIDDEN, "Plugin is not enabled");
     }
 
+    // 内存级零拷贝截屏帧通道：plugin://<id>/_capture/<frameId>（严格按 plugin_id 隔离）
+    if let Some(frame_id) = rel_path.strip_prefix("_capture/") {
+        if frame_id.is_empty() || frame_id.contains('/') || frame_id.contains("..") {
+            return text_response(StatusCode::BAD_REQUEST, "Invalid capture frame id");
+        }
+        return match crate::plugin::capture_frames::get_capture_frame(&plugin_id, frame_id) {
+            Some(frame) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, frame.mime)
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(
+                    "Access-Control-Expose-Headers",
+                    "X-Lukit-Width, X-Lukit-Height, X-Lukit-Format",
+                )
+                .header("X-Lukit-Width", frame.width.to_string())
+                .header("X-Lukit-Height", frame.height.to_string())
+                .header("X-Lukit-Format", frame.format)
+                .header(header::CONTENT_SECURITY_POLICY, PLUGIN_CONTENT_SECURITY_POLICY)
+                .body(frame.bytes)
+                .unwrap_or_else(|_| Response::new(Vec::new())),
+            None => text_response(StatusCode::NOT_FOUND, "Capture frame not found or expired"),
+        };
+    }
+
     let cache_key = (paths.root.clone(), plugin_id.clone(), rel_path.clone());
     if let Ok(guard) = asset_cache().read() {
         if let Some(cached) = guard.get(&cache_key) {
@@ -275,7 +300,7 @@ mod tests {
         let plugin_id = "rust-wasm-demo";
         let plugin_dir = paths.plugin_dir(plugin_id);
         fs::create_dir_all(plugin_dir.join("pkg")).expect("create pkg dir");
-        // Minimal valid WASM magic header ( asm v1)
+        // Minimal valid WASM magic header (\0asm v1)
         let wasm_bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
         fs::write(plugin_dir.join("pkg/demo_bg.wasm"), &wasm_bytes).expect("write wasm");
         crate::config::save_enabled_plugins(&paths, &[plugin_id.to_string()])
