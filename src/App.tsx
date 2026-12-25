@@ -9,13 +9,11 @@ import {
   useState,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { SearchBar, type DockedPluginInfo } from "./components/SearchBar";
 import { toDisplayText } from "./utils/whitespaceText";
-import { CompactTileGrid, seedIconCache, trimIconCache } from "./components/CompactTileGrid";
+import { CompactTileGrid, seedIconCache } from "./components/CompactTileGrid";
 import {
   PluginHostView,
-  type HostForwardKey,
   type HostInputConfigPatch,
   type HostInputControlOptions,
   type PluginHostViewHandle,
@@ -38,102 +36,28 @@ import type {
   SearchResult,
 } from "./types/search";
 
-function toSearchAttachmentContext(att: ClipboardAttachment | null) {
-  if (!att || att.kind === "text") return null;
-  if (att.kind === "image") return { kind: "image" as const };
-  return { kind: "files" as const, files: att.files };
-}
+import {
+  applyAppearanceToRoot,
+  BAR_HEIGHT,
+  computeExpandedHeight,
+  computeWindowHeight,
+  DEFAULT_PLUGIN_INPUT_CONFIG,
+  DEFAULT_PLUGIN_INPUT_DEBOUNCE_MS,
+  EXPANDED_PLUGIN_HEIGHT,
+  getPluginSessionKey,
+  GRID_COLUMNS,
+  MAX_PLUGIN_CONTENT_HEIGHT,
+  MAX_VISIBLE_ROWS,
+  MAX_WINDOW_HEIGHT,
+  MIN_PLUGIN_CONTENT_HEIGHT,
+  sameForwardKeys,
+  toSearchAttachmentContext,
+  type ActiveMode,
+  type PluginInputConfig,
+} from "./utils/launcherLayout";
+import { useLauncherTauriEvents } from "./hooks/useLauncherTauriEvents";
+import { useLauncherKeyboard } from "./hooks/useLauncherKeyboard";
 
-type ActiveMode = "search" | "settings" | "store" | "task-manager" | "plugin";
-
-const GRID_COLUMNS = 7;
-const BAR_HEIGHT = 64;
-const EXPANDED_PLUGIN_HEIGHT = 492;
-const MIN_PLUGIN_CONTENT_HEIGHT = 0;
-const MAX_WINDOW_HEIGHT = 640;
-const MAX_PLUGIN_CONTENT_HEIGHT = MAX_WINDOW_HEIGHT - BAR_HEIGHT;
-const DEFAULT_PLUGIN_INPUT_DEBOUNCE_MS = 180;
-const MAX_VISIBLE_ROWS = 3;
-
-interface PluginInputConfig {
-  debounceMs: number;
-  emitDuringComposition: boolean;
-  forwardKeys: HostForwardKey[];
-}
-
-const DEFAULT_PLUGIN_INPUT_CONFIG: PluginInputConfig = {
-  debounceMs: DEFAULT_PLUGIN_INPUT_DEBOUNCE_MS,
-  emitDuringComposition: false,
-  forwardKeys: [],
-};
-
-function sameForwardKeys(a: readonly HostForwardKey[], b: readonly HostForwardKey[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function getPluginSessionKey(session: PluginSession | null): string | null {
-  return session ? `${session.pluginId}::${session.entryUrl}` : null;
-}
-
-function computeExpandedHeight(mode: ActiveMode, activePlugin: PluginSession | null, pluginHeights: Record<string, number>): number {
-  if (mode === "plugin" && activePlugin) {
-    const key = getPluginSessionKey(activePlugin);
-    const customContent = key ? pluginHeights[key] : undefined;
-    if (typeof customContent === "number" && Number.isFinite(customContent)) {
-      return Math.max(
-        BAR_HEIGHT + MIN_PLUGIN_CONTENT_HEIGHT,
-        Math.min(MAX_WINDOW_HEIGHT, Math.ceil(BAR_HEIGHT + customContent))
-      );
-    }
-  }
-  return EXPANDED_PLUGIN_HEIGHT;
-}
-
-function resolveThemeMode(theme: LukitConfig["theme"]): "dark" | "light" {
-  if (theme === "light") return "light";
-  if (theme === "dark") return "dark";
-  return window.matchMedia("(prefers-color-scheme: dark)").matches
-    ? "dark"
-    : "light";
-}
-
-function applyAppearanceToRoot(cfg: LukitConfig): "dark" | "light" {
-  const root = document.documentElement;
-  const resolved = resolveThemeMode(cfg.theme);
-  root.setAttribute("data-resolved-theme", resolved);
-  root.setAttribute("data-material", cfg.material || "mica");
-  return resolved;
-}
-
-/**
- * 按当前内容状态直接算出精确目标高度，单次同步窗口大小，彻底消除缓慢拉长感
- */
-function computeWindowHeight(
-  mode: ActiveMode,
-  hasQuery: boolean,
-  itemCount: number,
-  menuOpen: boolean,
-  expandedHeight: number = EXPANDED_PLUGIN_HEIGHT
-): number {
-  if (mode !== "search") {
-    return Math.max(expandedHeight, menuOpen ? 216 : 0);
-  }
-  if (!hasQuery && itemCount === 0) {
-    return Math.max(BAR_HEIGHT, menuOpen ? 216 : 0);
-  }
-  if (hasQuery && itemCount === 0) {
-    return BAR_HEIGHT + 92;
-  }
-  const rows = Math.min(MAX_VISIBLE_ROWS, Math.ceil(itemCount / GRID_COLUMNS));
-  const sectionPadding = 26;
-  // 760px 宽下 7 列 8px 间距，每格严格 1:1 正方形约为 97px × 97px
-  const gridHeight = rows * 97 + Math.max(0, rows - 1) * 8;
-  return BAR_HEIGHT + sectionPadding + gridHeight;
-}
 
 export function App() {
   const [mode, setMode] = useState<ActiveMode>("search");
@@ -610,272 +534,47 @@ export function App() {
     syncWindowHeight,
   ]);
 
-  useEffect(() => {
-    let unlistenShown: (() => void) | undefined;
-    let unlistenHidden: (() => void) | undefined;
-    let unlistenIndex: (() => void) | undefined;
-    let unlistenOpenView: (() => void) | undefined;
-    let unlistenOpenPlugin: (() => void) | undefined;
-    let unlistenExitPlugin: (() => void) | undefined;
-    let unlistenAutoSync: (() => void) | undefined;
 
-    listen<number>("lukit://window-shown", (event) => {
-      setMainWindowVisible(true);
-      const elapsedMs = typeof event.payload === "number" ? event.payload : Number.MAX_SAFE_INTEGER;
-      const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 30;
-      const retentionMs = retentionSec * 1000;
+  useLauncherTauriEvents({
+    configRef,
+    modeRef,
+    activePluginRef,
+    pluginHeightsRef,
+    isComposingRef,
+    inputRef,
+    pluginEnterSeqRef,
+    pluginReturnModeRef,
+    routeSeqRef,
+    executeItemRef,
+    clipboardAttachmentRef,
+    queryRef,
+    exitPluginModeRef,
+    userPinnedRef,
+    setMainWindowVisible,
+    setMenuOpen,
+    setMode,
+    setActivePlugin,
+    setMountedPlugins,
+    setPluginHeights,
+    setPluginInputConfigs,
+    setQuery,
+    setCommittedQuery,
+    setClipboardAttachment,
+    setSearchActive,
+    setSearchResults,
+    setSelectedIndex,
+    setAppCount,
+    setConfig,
+    setMainPinned,
+    loadRecent,
+    runSearch,
+    syncWindowHeight,
+    checkNewClipboard,
+    flashStatus,
+    setPluginInputImmediate,
+    scheduleInputFocus,
+  });
 
-      // 在保留时长内重新唤起，维持当前打开的插件 / 设置 / 商店页面及插件动态高度；超时后恢复默认搜索框
-      if (modeRef.current !== "search" && retentionMs > 0 && elapsedMs < retentionMs) {
-        setMenuOpen(false);
-        const retainedHeight = computeExpandedHeight(modeRef.current, activePluginRef.current, pluginHeightsRef.current);
-        syncWindowHeight(retainedHeight, true);
-        if (modeRef.current !== "plugin") {
-          scheduleInputFocus();
-        }
-        return;
-      }
-
-      setMode("search");
-      setActivePlugin(null);
-      setMenuOpen(false);
-      isComposingRef.current = false;
-      setQuery("");
-      setCommittedQuery("");
-      setClipboardAttachment(null);
-      setPluginInputImmediate("");
-      setSearchActive(false);
-      setSearchResults([]);
-      setSelectedIndex(0);
-      loadRecent();
-      checkNewClipboard();
-      window.requestAnimationFrame(() => {
-        if (modeRef.current === "search") {
-          inputRef.current?.focus();
-          inputRef.current?.select();
-        }
-      });
-    }).then((fn) => {
-      unlistenShown = fn;
-    });
-
-    listen("lukit://window-hidden", () => {
-      setMainWindowVisible(false);
-      setMenuOpen(false);
-      if (modeRef.current === "search") {
-        setSearchActive(false);
-        setSearchResults([]);
-      }
-      trimIconCache();
-    }).then((fn) => {
-      unlistenHidden = fn;
-    });
-
-    listen<string>("lukit://open-view", (event) => {
-      setMainWindowVisible(true);
-      if (event.payload === "settings") {
-        setMode("settings");
-        setActivePlugin(null);
-        setPluginInputImmediate("");
-        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
-        scheduleInputFocus();
-      } else if (event.payload === "store") {
-        setMode("store");
-        setActivePlugin(null);
-        setPluginInputImmediate("");
-        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
-        scheduleInputFocus();
-      } else if (event.payload === "task-manager") {
-        setMode("task-manager");
-        setActivePlugin(null);
-        setPluginInputImmediate("");
-        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
-        scheduleInputFocus();
-      }
-    }).then((fn) => {
-      unlistenOpenView = fn;
-    });
-
-    listen<{
-      pluginId: string;
-      featureCode?: string;
-      route?: string | null;
-      params?: unknown;
-    }>(
-      "lukit://open-plugin",
-      (event) => {
-        setMainWindowVisible(true);
-        if (!event.payload?.pluginId) return;
-        const { pluginId, featureCode, route, params } = event.payload;
-        if (featureCode === "__settings__") {
-          invoke<PluginSession>("open_plugin_settings_page", { pluginId })
-            .then((session) => {
-              const nextSession: PluginSession = {
-                ...session,
-                enterSeq: ++pluginEnterSeqRef.current,
-              };
-              pluginReturnModeRef.current = "search";
-              setActivePlugin(nextSession);
-              setMountedPlugins((prev) => {
-                const key = `${nextSession.pluginId}::${nextSession.entryUrl}`;
-                const filtered = prev.filter(
-                  (p) => `${p.pluginId}::${p.entryUrl}` !== key
-                );
-                return [nextSession, ...filtered].slice(0, 3);
-              });
-              setPluginInputImmediate("");
-              setMode("plugin");
-              syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
-            })
-            .catch(() => {
-              executeItemRef.current(`plugin:${pluginId}:default`);
-            });
-          return;
-        }
-        const feature = featureCode || "default";
-        executeItemRef.current(`plugin:${pluginId}:${feature}`).then(() => {
-          if (route || params !== undefined) {
-            const seq = ++routeSeqRef.current;
-            setActivePlugin((prev) =>
-              prev && prev.pluginId === pluginId
-                ? { ...prev, route: route ?? null, routeParams: params, routeSeq: seq }
-                : prev
-            );
-            setMountedPlugins((prev) =>
-              prev.map((p) =>
-                p.pluginId === pluginId
-                  ? { ...p, route: route ?? null, routeParams: params, routeSeq: seq }
-                  : p
-              )
-            );
-          }
-        });
-      }
-    ).then((fn) => {
-      unlistenOpenPlugin = fn;
-    });
-
-    listen<number>("lukit://index-updated", (event) => {
-      setAppCount(event.payload);
-      loadRecent();
-      const attached = clipboardAttachmentRef.current;
-      if (queryRef.current.trim()) {
-        runSearch(queryRef.current, attached !== null, attached);
-      } else if (attached) {
-        runSearch(
-          attached.kind === "text" ? attached.text : "",
-          true,
-          attached
-        );
-      }
-    }).then((fn) => {
-      unlistenIndex = fn;
-    });
-
-    listen("lukit://exit-plugin", () => {
-      if (modeRef.current !== "search") {
-        exitPluginModeRef.current();
-      }
-    }).then((fn) => {
-      unlistenExitPlugin = fn;
-    });
-
-    let unlistenPluginInvalidated: (() => void) | undefined;
-    listen<string>("lukit://plugin-invalidated", (event) => {
-      const targetId = event.payload;
-      if (!targetId) return;
-      const prefix = `${targetId}::`;
-      setMountedPlugins((prev) =>
-        prev.filter((p) => p.pluginId !== targetId)
-      );
-      setPluginHeights((prev) => {
-        const next = { ...prev };
-        let changed = false;
-        for (const k of Object.keys(next)) {
-          if (k.startsWith(prefix)) {
-            delete next[k];
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-      setPluginInputConfigs((prev) => {
-        const next = { ...prev };
-        let changed = false;
-        for (const k of Object.keys(next)) {
-          if (k.startsWith(prefix)) {
-            delete next[k];
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-      if (activePluginRef.current?.pluginId === targetId) {
-        exitPluginModeRef.current();
-      }
-    }).then((fn) => {
-      unlistenPluginInvalidated = fn;
-    });
-
-    let unlistenLaunchErr: (() => void) | undefined;
-    listen<string>("lukit://launch-error", (event) => {
-      if (event.payload) {
-        flashStatus(event.payload, 4000);
-      }
-    }).then((fn) => {
-      unlistenLaunchErr = fn;
-    });
-
-    let unlistenSyncNotice: (() => void) | undefined;
-    listen<LukitConfig>("lukit:auto-sync-completed", (event) => {
-      if (event.payload) {
-        setConfig(event.payload);
-        loadRecent();
-      }
-    }).then((fn) => {
-      unlistenAutoSync = fn;
-    });
-    let unlistenConfigUpdated: (() => void) | undefined;
-    let unlistenMainPinned: (() => void) | undefined;
-    listen<string>("lukit:sync-notice", (event) => {
-      if (event.payload) {
-        flashStatus(event.payload, 5000);
-      }
-    }).then((fn) => {
-      unlistenSyncNotice = fn;
-    });
-    listen<LukitConfig>("lukit:config-updated", (event) => {
-      if (event.payload) {
-        setConfig(event.payload);
-      }
-    }).then((fn) => {
-      unlistenConfigUpdated = fn;
-    });
-    listen<boolean>("lukit://main-pinned-changed", (event) => {
-      const next = Boolean(event.payload);
-      setMainPinned(next);
-      if (!next) {
-        userPinnedRef.current = false;
-      }
-    }).then((fn) => {
-      unlistenMainPinned = fn;
-    });
-
-    return () => {
-      unlistenShown?.();
-      unlistenHidden?.();
-      unlistenIndex?.();
-      unlistenOpenView?.();
-      unlistenOpenPlugin?.();
-      unlistenExitPlugin?.();
-      unlistenPluginInvalidated?.();
-      unlistenLaunchErr?.();
-      unlistenAutoSync?.();
-      unlistenSyncNotice?.();
-      unlistenConfigUpdated?.();
-      unlistenMainPinned?.();
-    };
-  }, [loadRecent, runSearch, syncWindowHeight, checkNewClipboard, flashStatus, setPluginInputImmediate]);
 
   const handleToggleMainPin = useCallback(async () => {
     const next = !mainPinned;
@@ -1060,129 +759,34 @@ export function App() {
   );
   executeItemRef.current = executeItem;
 
-  // 全局 window 键盘监听：确保点击设置/商店下方任意非输入区域后，按 Esc 依然能立即退出
-  useEffect(() => {
-    const onGlobalKeyDown = async (e: KeyboardEvent) => {
-      if (document.body.dataset.recordingHotkey === "true") {
-        return;
-      }
-      // 中文等输入法正在拼写选词时，不拦截方向键、回车或 Esc，交由输入法候选框处理
-      if (isComposingRef.current || e.isComposing || e.keyCode === 229) {
-        return;
-      }
 
-      if (e.key === "Escape") {
-        e.preventDefault();
-        if (menuOpen) {
-          setMenuOpen(false);
-        } else if (mode !== "search") {
-          exitPluginMode();
-        } else if (query.length > 0 || clipboardAttachment !== null) {
-          setQuery("");
-          setCommittedQuery("");
-          setSearchActive(false);
-          setClipboardAttachment(null);
-          setSelectedIndex(0);
-        } else {
-          await invoke("hide_window");
-        }
-        return;
-      }
+  const { handleSearchInputKeyDown } = useLauncherKeyboard({
+    mode,
+    menuOpen,
+    displayedItems,
+    selectedIndex,
+    query,
+    clipboardAttachment,
+    modeRef,
+    activePluginRef,
+    isComposingRef,
+    pluginHostHandlesRef,
+    pluginInputRef,
+    pluginInputTimerRef,
+    pluginSubmitSeqRef,
+    pluginInputConfigsRef,
+    setMenuOpen,
+    setQuery,
+    setCommittedQuery,
+    setSearchActive,
+    setClipboardAttachment,
+    setSelectedIndex,
+    setCommittedPluginInput,
+    executeItem,
+    exitPluginMode,
+    clearPluginInputTimer,
+  });
 
-      if (mode !== "search" || displayedItems.length === 0) return;
-
-      if (e.key === "ArrowRight") {
-        e.preventDefault();
-        setSelectedIndex((prev) => (prev + 1) % displayedItems.length);
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        setSelectedIndex(
-          (prev) => (prev - 1 + displayedItems.length) % displayedItems.length
-        );
-      } else if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setSelectedIndex((prev) =>
-          prev + GRID_COLUMNS < displayedItems.length
-            ? prev + GRID_COLUMNS
-            : (prev + 1) % displayedItems.length
-        );
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setSelectedIndex((prev) =>
-          prev >= GRID_COLUMNS
-            ? prev - GRID_COLUMNS
-            : (prev - 1 + displayedItems.length) % displayedItems.length
-        );
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        const target = displayedItems[selectedIndex];
-        if (target) {
-          await executeItem(
-            target.item.id,
-            Boolean(target.matchedByRegex || target.matchedByOver || target.matchedByAttachment),
-            e.ctrlKey || e.metaKey
-          );
-        }
-      }
-    };
-
-    window.addEventListener("keydown", onGlobalKeyDown);
-    return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [mode, menuOpen, displayedItems, selectedIndex, query, clipboardAttachment, executeItem, exitPluginMode, clearPluginInputTimer]);
-
-  const handleSearchInputKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLInputElement>) => {
-      if (modeRef.current !== "plugin" || !activePluginRef.current) return;
-      if (document.body.dataset.recordingHotkey === "true") return;
-      if (menuOpen) return;
-      if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
-        return;
-      }
-
-      const activeKey = getPluginSessionKey(activePluginRef.current);
-      if (!activeKey) return;
-      const hostHandle = pluginHostHandlesRef.current.get(activeKey);
-      const modifiers = {
-        ctrl: e.ctrlKey,
-        meta: e.metaKey,
-        shift: e.shiftKey,
-        alt: e.altKey,
-      };
-
-      if (e.key === "Enter") {
-        e.preventDefault();
-        if (e.repeat) return;
-        const currentVal = pluginInputRef.current;
-        const hadPendingDebounce = pluginInputTimerRef.current !== null;
-        if (hadPendingDebounce) {
-          clearPluginInputTimer();
-          setCommittedPluginInput(currentVal);
-        }
-        const seq = ++pluginSubmitSeqRef.current;
-        hostHandle?.dispatchInputSubmit({
-          value: currentVal,
-          modifiers,
-          seq,
-          flushInput: hadPendingDebounce,
-        });
-        return;
-      }
-
-      const cfg =
-        pluginInputConfigsRef.current[activeKey] ?? DEFAULT_PLUGIN_INPUT_CONFIG;
-      if (cfg.forwardKeys.includes(e.key as HostForwardKey)) {
-        e.preventDefault();
-        hostHandle?.dispatchInputKeyDown({
-          key: e.key as HostForwardKey,
-          code: e.code,
-          value: pluginInputRef.current,
-          modifiers,
-          repeat: e.repeat,
-        });
-      }
-    },
-    [menuOpen, clearPluginInputTimer]
-  );
 
   const isPluginZeroHeight =
     mode === "plugin" &&
