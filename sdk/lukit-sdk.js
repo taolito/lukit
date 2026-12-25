@@ -613,6 +613,8 @@ function createLukitClient(options = {}) {
             writeImage: (payload) => invoke("clipboard.writeImage", payload),
             readFiles: () => invoke("clipboard.readFiles"),
             writeFiles: (paths) => invoke("clipboard.writeFiles", { paths }),
+            /** 将图片（frameId/base64/dataUrl）写入插件临时缓存目录并以文件形式写入系统剪贴板（支持直接粘贴为文件，免目录授权） */
+            writeImageFile: (payload) => invoke("clipboard.writeImageFile", payload),
         },
         clipboardHistory: {
             list: (opts) => invoke("clipboardHistory.list", opts),
@@ -746,8 +748,11 @@ function createLukitClient(options = {}) {
         },
         screen: {
             listDisplays: () => invoke("screen.listDisplays"),
+            getCursor: () => invoke("screen.getCursor"),
             getTaskbarRect: () => invoke("screen.getTaskbarRect"),
             capture: (opts) => invoke("screen.capture", opts),
+            /** 原生零拷贝裁剪内存帧并生成新 frameId/frameUrl */
+            cropFrame: (opts) => invoke("screen.cropFrame", opts),
             releaseFrame: (opts) => invoke("screen.releaseFrame", opts ?? { all: true }),
             listWindows: (opts) => invoke("screen.listWindows", opts ?? {}),
             inspectElementAt: (x, y) => invoke("screen.inspectElementAt", { x, y }),

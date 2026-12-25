@@ -572,6 +572,14 @@ off();
    - `lukit.window.showContextMenu(items, { label?, x?, y? })`：调用操作系统原生 `TrackPopupMenu` 在光标处（或指定逻辑坐标）弹出右键菜单，**彻底突破 `180×32` 等迷你悬浮窗的边界裁切限制**，支持勾选态、分隔线与二级子菜单，直接 `await` 返回 `{ selectedId: string | null }`。
    - `aboveTaskbar: true`：在 `lukit.window.open({ aboveTaskbar: true })` 或 `lukit.window.setAlwaysOnTop(true, { aboveTaskbar: true })` 中开启，宿主会以非抢焦点的 `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` 轻量保活，防止按 `Win+D` 或点击任务栏时悬浮条被任务栏盖住。
 
+### 9.4 截图、贴图与文件剪贴板增强（`v0.2.19`）
+
+- **多贴图与热键配额修复**：全局快捷键唤起独立窗口（`toggle_plugin_window_for_manifest`）现已正确继承 `window.overlay` 的 16 窗口配额，桌面上贴有多张图时按热键截图不再触发 2 窗口上限报错。
+- **透明窗口不透明度兼容**：对 `transparent: true` 的独立窗口调用 `lukit.window.setOpacity()` 时不再强行叠加 `WS_EX_LAYERED + LWA_ALPHA`，改由根层 CSS 与 `lukit:window-opacity` 事件同步，避免 DirectComposition 圆角/阴影黑边。
+- **零拷贝帧裁剪与光标查询**：新增 `lukit.screen.cropFrame({ frameId, x, y, width, height })` 与 `lukit.screen.getCursor()`，可在 Rust 侧直接裁剪 `raw_rgba` 内存帧生成新 `frameId`。
+- **免授权复制为文件**：新增 `lukit.clipboard.writeImageFile({ frameId?, dataUrl?, base64?, fileName? })`，自动落盘至插件临时目录（自动轮转保留最近 20 份）并以系统文件对象写入剪贴板。
+- **多平台 Sidecar 自动解析**：`manifest.sidecar` 新增可选 `entries` 映射（如 `{ "windows-x86_64": "recorder-win.exe", "macos-aarch64": "recorder-mac" }`），按 `{os}-{arch}` → `{os}` → `entry` 顺序自动选择。
+
 ## 10. 打包与发布到官方插件商店
 
 完成本地开发与验证后，请参考 **[插件商店发布指引](store-publishing.md)**，了解如何通过 GitHub Actions 一键发布并自动注册到 `taolito/lukit-store`，或如何手动提交注册 PR。
