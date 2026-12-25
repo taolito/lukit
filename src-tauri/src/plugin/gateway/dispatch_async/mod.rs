@@ -1,0 +1,94 @@
+mod clipboard;
+mod fs;
+mod screen_ocr;
+mod shortcuts_tray;
+mod sidecar;
+mod window;
+
+use serde_json::Value;
+use tauri::AppHandle;
+
+use crate::clipboard_history::ClipboardHistoryStore;
+use crate::error::LukitResult;
+use crate::paths::LukitPaths;
+
+use super::dispatch_sync::dispatch_plugin_action;
+use super::http::handle_http_fetch;
+use super::notification::handle_notification_send;
+
+/// 异步统一入口：按能力域路由至各子处理器，未命中则回退同步网关
+pub async fn dispatch_plugin_action_async(
+    app: &AppHandle,
+    paths: &LukitPaths,
+    history: &ClipboardHistoryStore,
+    plugin_id: &str,
+    action: &str,
+    payload: Value,
+) -> LukitResult<Value> {
+    match action {
+        "http.fetch" => handle_http_fetch(paths, plugin_id, payload).await,
+        "notification.send" => handle_notification_send(paths, plugin_id, payload, true).await,
+        "ui.notify" => handle_notification_send(paths, plugin_id, payload, false).await,
+        "window.open"
+        | "window.close"
+        | "window.setBounds"
+        | "window.getBounds"
+        | "window.setIgnoreCursorEvents"
+        | "window.startDragging"
+        | "window.setAlwaysOnTop"
+        | "window.showContextMenu"
+        | "window.setExcludeFromCapture"
+        | "window.setOpacity"
+        | "window.postMessage"
+        | "window.list"
+        | "window.hide"
+        | "window.setPinned"
+        | "window.getPinned"
+        | "window.setLayout"
+        | "window.getLayout"
+        | "window.openMain"
+        | "window.hideAndPaste"
+        | "theme.get" => window::handle(app, paths, plugin_id, action, payload).await,
+        "shortcuts.list"
+        | "shortcuts.bind"
+        | "shortcuts.unbind"
+        | "screen.listDisplays"
+        | "screen.getTaskbarRect"
+        | "system.getFullscreenState"
+        | "system.getTaskbarAppearance"
+        | "system.getPrivilegeStatus"
+        | "tray.setMenu"
+        | "tray.updateMenuItem"
+        | "tray.clearMenu"
+        | "autostart.getStatus"
+        | "autostart.openSettings" => {
+            shortcuts_tray::handle(app, paths, plugin_id, action, payload).await
+        }
+        "clipboardHistory.list"
+        | "clipboardHistory.search"
+        | "clipboardHistory.getImage"
+        | "clipboardHistory.pin"
+        | "clipboardHistory.delete"
+        | "clipboardHistory.clear"
+        | "clipboardHistory.copy"
+        | "clipboardHistory.paste" => {
+            clipboard::handle(app, paths, history, plugin_id, action, payload).await
+        }
+        "screen.capture"
+        | "screen.getCursor"
+        | "screen.cropFrame"
+        | "screen.releaseFrame"
+        | "screen.listWindows"
+        | "screen.inspectElementAt"
+        | "ocr.recognize"
+        | "input.sendWheel" => screen_ocr::handle(app, paths, plugin_id, action, payload).await,
+        "fs.pickDirectory"
+        | "fs.listAuthorizedDirs"
+        | "fs.revokeDirectory"
+        | "fs.writeAuthorizedFile" => fs::handle(paths, plugin_id, action, payload).await,
+        "sidecar.spawn" | "sidecar.ensure" | "sidecar.send" | "sidecar.kill" | "sidecar.list" => {
+            sidecar::handle(app, paths, plugin_id, action, payload).await
+        }
+        _ => dispatch_plugin_action(paths, plugin_id, action, payload),
+    }
+}
