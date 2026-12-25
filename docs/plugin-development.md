@@ -550,7 +550,7 @@ off();
      }
    });
 
-   // 4. 挂载插件专属托盘快捷子菜单（需声明 tray.menu 权限，最多 16 项）
+   // 4. 挂载插件专属托盘快捷子菜单（需声明 tray.menu 权限，每级最多 16 项，支持 3 级嵌套 submenu；v0.2.22 起主线程合并刷新，且支持 lukit.tray.updateMenuItem 局部更新勾选态/文案）
    await lukit.tray.setMenu([
      { id: "toggle-float", label: "显示悬浮窗", checked: true },
      { id: "lock-pos", label: "锁定位置", checked: false },

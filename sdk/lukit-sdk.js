@@ -764,6 +764,7 @@ function createLukitClient(options = {}) {
         },
         tray: {
             setMenu: (items) => invoke("tray.setMenu", { items }),
+            updateMenuItem: (patch) => invoke("tray.updateMenuItem", Array.isArray(patch) ? { items: patch } : patch),
             clearMenu: () => invoke("tray.clearMenu"),
         },
         autostart: {

@@ -186,11 +186,18 @@ export interface PluginTrayMenuItem {
   enabled?: boolean;
   checked?: boolean;
   separator?: boolean;
-}
-
-export interface PluginContextMenuItem extends PluginTrayMenuItem {
+  /** 嵌套子菜单（最多支持 3 级，每级最多 16 项） */
   submenu?: PluginTrayMenuItem[];
 }
+
+export interface PluginTrayMenuPatch {
+  id: string;
+  label?: string;
+  enabled?: boolean;
+  checked?: boolean;
+}
+
+export interface PluginContextMenuItem extends PluginTrayMenuItem {}
 
 export interface TrayMenuClickEvent {
   pluginId: string | null;
@@ -1064,6 +1071,10 @@ export interface LukitPluginPermissionMap {
   "tray.setMenu": {
     args: { items: PluginTrayMenuItem[] };
     result: { ok: boolean; count: number };
+  };
+  "tray.updateMenuItem": {
+    args: PluginTrayMenuPatch | { items: PluginTrayMenuPatch[] };
+    result: { ok: boolean; updated: number; changed: boolean };
   };
   "tray.clearMenu": {
     args: Record<string, never>;
@@ -2148,6 +2159,8 @@ export function createLukitClient(options: LukitClientOptions = {}) {
 
     tray: {
       setMenu: (items: PluginTrayMenuItem[]) => invoke("tray.setMenu", { items }),
+      updateMenuItem: (patch: PluginTrayMenuPatch | PluginTrayMenuPatch[]) =>
+        invoke("tray.updateMenuItem", Array.isArray(patch) ? { items: patch } : patch),
       clearMenu: () => invoke("tray.clearMenu"),
     },
 

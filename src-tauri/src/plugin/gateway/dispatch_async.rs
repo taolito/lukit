@@ -997,6 +997,29 @@ pub async fn dispatch_plugin_action_async(
             )?;
             Ok(json!({ "ok": true, "count": count }))
         }
+        "tray.updateMenuItem" => {
+            verify_plugin_permission(paths, plugin_id, "tray.menu")?;
+            let patches: Vec<crate::plugin::plugin_tray::PluginTrayMenuPatch> =
+                if let Some(items_val) = payload.get("items").cloned() {
+                    serde_json::from_value(items_val).map_err(|e| {
+                        LukitError::InvalidPluginAction(format!(
+                            "tray.updateMenuItem items 格式无效：{e}"
+                        ))
+                    })?
+                } else {
+                    let single: crate::plugin::plugin_tray::PluginTrayMenuPatch =
+                        serde_json::from_value(payload.clone()).map_err(|e| {
+                            LukitError::InvalidPluginAction(format!(
+                                "tray.updateMenuItem 参数格式无效：{e}"
+                            ))
+                        })?;
+                    vec![single]
+                };
+            let (updated, changed) = crate::plugin::plugin_tray::update_plugin_tray_menu_items(
+                app, plugin_id, &patches,
+            )?;
+            Ok(json!({ "ok": true, "updated": updated, "changed": changed }))
+        }
         "tray.clearMenu" => {
             verify_plugin_permission(paths, plugin_id, "tray.menu")?;
             crate::plugin::plugin_tray::clear_plugin_tray_menu(app, plugin_id);
