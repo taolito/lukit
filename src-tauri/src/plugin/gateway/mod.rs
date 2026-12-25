@@ -147,3 +147,5 @@ pub(super) fn write_plugin_blob_bytes(
     system_io::write_bytes_atomic(&target, bytes)?;
     Ok((bytes.len(), total))
 }
+
+pub use system_io::start_fullscreen_watcher;

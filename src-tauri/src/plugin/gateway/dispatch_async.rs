@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use super::system_io::{decode_png_bytes_to_rgba, rgba_to_png_bytes_with_compression, strip_base64_prefix};
 use super::ocr;
 use super::system_io::{
-    capture_screen_raw_rgba_bytes, inspect_element_at, list_authorized_dirs, list_desktop_windows,
+    capture_screen_raw_rgba_bytes, get_fullscreen_state, get_taskbar_rect, inspect_element_at, list_authorized_dirs, list_desktop_windows,
     parse_capture_format, pick_directory, register_authorized_dir, revoke_authorized_dir,
     simulate_mouse_wheel, write_file_in_authorized_dir, CaptureFormat,
 };
@@ -401,6 +401,11 @@ pub async fn dispatch_plugin_action_async(
                 app, plugin_id, label, x, y, width, height, physical,
             )?;
             Ok(serde_json::to_value(info)?)
+        }
+        "window.getBounds" => {
+            verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            window::get_plugin_window_bounds(app, plugin_id, label)
         }
         "window.setIgnoreCursorEvents" => {
             verify_plugin_permission(paths, plugin_id, "window.overlay")?;
@@ -894,6 +899,66 @@ pub async fn dispatch_plugin_action_async(
                 "virtualBounds": snapshot.virtual_bounds,
                 "displays": snapshot.displays,
             }))
+        }
+        "screen.getTaskbarRect" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let info = tauri::async_runtime::spawn_blocking(get_taskbar_rect)
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("任务栏探测任务异常：{e}")))?;
+            Ok(serde_json::to_value(info)?)
+        }
+        "system.getFullscreenState" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let info = tauri::async_runtime::spawn_blocking(get_fullscreen_state)
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("全屏状态探测异常：{e}")))?;
+            Ok(serde_json::to_value(info)?)
+        }
+        "tray.setMenu" => {
+            let manifest = verify_plugin_permission(paths, plugin_id, "tray.menu")?;
+            let items: Vec<crate::plugin::plugin_tray::PluginTrayMenuItem> = payload
+                .get("items")
+                .cloned()
+                .ok_or_else(|| LukitError::InvalidPluginAction("tray.setMenu 缺少 items 数组".into()))
+                .and_then(|v| {
+                    serde_json::from_value(v).map_err(|e| {
+                        LukitError::InvalidPluginAction(format!("tray.setMenu items 格式无效：{e}"))
+                    })
+                })?;
+            let count = crate::plugin::plugin_tray::set_plugin_tray_menu(
+                app,
+                plugin_id,
+                &manifest.name,
+                items,
+            )?;
+            Ok(json!({ "ok": true, "count": count }))
+        }
+        "tray.clearMenu" => {
+            verify_plugin_permission(paths, plugin_id, "tray.menu")?;
+            crate::plugin::plugin_tray::clear_plugin_tray_menu(app, plugin_id);
+            Ok(json!({ "ok": true }))
+        }
+        "autostart.getStatus" => {
+            let manifest = load_enabled_manifest(paths, plugin_id)?;
+            let spec = manifest.autostart.as_ref();
+            let allowed = spec.map(|s| s.allow).unwrap_or(false);
+            let enabled = app
+                .try_state::<crate::commands::AppState>()
+                .and_then(|s| s.config.lock().ok().map(|c| c.plugin_autostart.iter().any(|id| id == plugin_id)))
+                .unwrap_or(false);
+            Ok(json!({
+                "declared": spec.is_some(),
+                "allowed": allowed,
+                "enabled": allowed && enabled,
+                "mode": spec.map(|s| s.mode.clone()),
+                "pageId": spec.and_then(|s| s.page_id.clone()),
+                "delayMs": spec.and_then(|s| s.delay_ms).unwrap_or(2000),
+            }))
+        }
+        "autostart.openSettings" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            window::show_launcher_view(app, "task-manager")?;
+            Ok(json!({ "ok": true }))
         }
         "screen.capture" => {
             verify_plugin_permission(paths, plugin_id, "screen.capture")?;

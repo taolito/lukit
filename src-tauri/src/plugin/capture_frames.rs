@@ -149,6 +149,21 @@ pub fn release_capture_frame(plugin_id: &str, frame_id: Option<&str>) -> usize {
     count
 }
 
+/// 统计各插件当前占用的零拷贝帧缓存数量与总字节数（供任务管理器展示）
+pub fn snapshot_plugin_frame_stats() -> HashMap<String, (usize, usize)> {
+    let Ok(mut guard) = store().lock() else {
+        return HashMap::new();
+    };
+    guard.purge_expired(Instant::now());
+    let mut stats: HashMap<String, (usize, usize)> = HashMap::new();
+    for entry in guard.frames.values() {
+        let slot = stats.entry(entry.plugin_id.clone()).or_insert((0, 0));
+        slot.0 += 1;
+        slot.1 = slot.1.saturating_add(entry.bytes.len());
+    }
+    stats
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

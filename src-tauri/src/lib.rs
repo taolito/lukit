@@ -226,6 +226,10 @@ pub fn run() {
             commands::update_hotkey,
             commands::set_plugin_shortcut,
             commands::open_plugin_settings_page,
+            commands::get_task_manager_snapshot,
+            commands::force_kill_plugin_runtime,
+            commands::set_plugin_autostart,
+            commands::focus_plugin_window_by_label,
             commands::test_webdav_connection,
             commands::webdav_sync_merge,
             commands::webdav_sync_push,
@@ -483,20 +487,28 @@ pub fn run() {
                                 .tooltip("Lukit · 快速唤起")
                                 .menu(&menu)
                                 .show_menu_on_left_click(false)
-                                .on_menu_event(|app, event| match event.id.as_ref() {
-                                    "tray_toggle" => {
-                                        let _ = window::toggle_launcher(app);
+                                .on_menu_event(|app, event| {
+                                    let id = event.id.as_ref();
+                                    match id {
+                                        "tray_toggle" => {
+                                            let _ = window::toggle_launcher(app);
+                                        }
+                                        "tray_task_manager" => {
+                                            let _ = window::show_launcher_view(app, "task-manager");
+                                        }
+                                        "tray_settings" => {
+                                            let _ = window::show_launcher_view(app, "settings");
+                                        }
+                                        "tray_rescan" => {
+                                            spawn_background_app_scan(app.clone());
+                                        }
+                                        "tray_quit" => {
+                                            app.exit(0);
+                                        }
+                                        _ => {
+                                            let _ = plugin::plugin_tray::handle_tray_menu_event(app, id);
+                                        }
                                     }
-                                    "tray_settings" => {
-                                        let _ = window::show_launcher_view(app, "settings");
-                                    }
-                                    "tray_rescan" => {
-                                        spawn_background_app_scan(app.clone());
-                                    }
-                                    "tray_quit" => {
-                                        app.exit(0);
-                                    }
-                                    _ => {}
                                 })
                                 .on_tray_icon_event(|tray, event| {
                                     if let TrayIconEvent::Click {
@@ -522,6 +534,8 @@ pub fn run() {
 
                             if let Err(err) = tray_builder.build(app) {
                                 eprintln!("[lukit] failed to build system tray icon: {err}");
+                            } else {
+                                let _ = plugin::plugin_tray::rebuild_lukit_tray_menu(app.handle());
                             }
                         }
                     }
@@ -544,6 +558,8 @@ pub fn run() {
                 if !cache_is_fresh {
                     spawn_background_app_scan(app.handle().clone());
                 }
+                plugin::gateway::start_fullscreen_watcher(app.handle().clone());
+                plugin::task_manager::schedule_autostart_plugins(app.handle().clone());
                 // 后台预热最近打开的前 10 个应用图标至内存/磁盘缓存，避免首次展开主窗时图标闪烁
                 {
                     let warm_handle = app.handle().clone();

@@ -153,6 +153,7 @@ pub fn uninstall_plugin(
         let before = cfg.plugin_shortcuts.len();
         cfg.plugin_shortcuts
             .retain(|k, _| parse_shortcut_target(k).0 != plugin_id);
+        cfg.plugin_autostart.retain(|id| id != &plugin_id);
         if cfg.plugin_shortcuts.len() != before {
             let _ = save_config(&state.paths, &cfg);
             #[cfg(desktop)]
@@ -442,4 +443,51 @@ pub fn sync_plugin_attachment_scope(
     validate_plugin_id(&plugin_id)?;
     crate::plugin::gateway::set_plugin_attachment_scope(&plugin_id, &paths);
     Ok(())
+}
+
+
+#[tauri::command]
+pub fn get_task_manager_snapshot(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<crate::plugin::task_manager::TaskManagerSnapshot> {
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| LukitError::StateLock)?
+        .clone();
+    Ok(crate::plugin::task_manager::collect_task_manager_snapshot(&app, &state.paths, &cfg))
+}
+
+#[tauri::command]
+pub fn force_kill_plugin_runtime(
+    plugin_id: String,
+    disable_autostart: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<bool> {
+    validate_plugin_id(&plugin_id)?;
+    crate::plugin::task_manager::force_kill_plugin_runtime(
+        &app,
+        &state.paths,
+        &plugin_id,
+        disable_autostart.unwrap_or(false),
+    )?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn set_plugin_autostart(
+    plugin_id: String,
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> LukitResult<bool> {
+    validate_plugin_id(&plugin_id)?;
+    let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+    crate::plugin::task_manager::set_plugin_autostart(&state.paths, &mut cfg, &plugin_id, enabled)
+}
+
+#[tauri::command]
+pub fn focus_plugin_window_by_label(label: String, app: AppHandle) -> LukitResult<bool> {
+    window::focus_plugin_window_by_label(&app, &label)
 }

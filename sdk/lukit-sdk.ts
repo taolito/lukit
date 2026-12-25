@@ -117,6 +117,72 @@ export interface ScreenCaptureOptions extends ImageTransferOptions {
   format?: ScreenCaptureFormat;
 }
 
+export interface WindowBoundsInfo {
+  label: string;
+  visible: boolean;
+  scaleFactor: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  physicalX: number;
+  physicalY: number;
+  physicalWidth: number;
+  physicalHeight: number;
+}
+
+export interface WindowBoundsChangeEvent extends WindowBoundsInfo {
+  reason: "moved" | "resized";
+}
+
+export interface FullscreenStateInfo {
+  fullscreen: boolean;
+  state: string;
+  supported: boolean;
+}
+
+export interface TaskbarRectBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface TaskbarRectInfo {
+  supported: boolean;
+  found: boolean;
+  edge: "bottom" | "top" | "left" | "right" | string;
+  autoHide: boolean;
+  scaleFactor: number;
+  bounds: TaskbarRectBox | null;
+  physicalBounds: TaskbarRectBox | null;
+  trayNotifyBounds: TaskbarRectBox | null;
+  physicalTrayNotifyBounds: TaskbarRectBox | null;
+  suggestedOverlayBounds: TaskbarRectBox | null;
+}
+
+export interface PluginTrayMenuItem {
+  id: string;
+  label?: string;
+  enabled?: boolean;
+  checked?: boolean;
+  separator?: boolean;
+}
+
+export interface TrayMenuClickEvent {
+  pluginId: string | null;
+  itemId: string;
+}
+
+export interface PluginAutostartStatus {
+  declared: boolean;
+  allowed: boolean;
+  enabled: boolean;
+  mode: string | null;
+  pageId: string | null;
+  delayMs: number;
+}
+
 export interface ScreenCaptureResult extends ClipboardImageResult {
   target?: "cursor" | "primary" | "virtual" | "display" | "region";
   displayId?: string | null;
@@ -735,6 +801,10 @@ export interface LukitPluginPermissionMap {
     };
     result: PluginWindowInfo;
   };
+  "window.getBounds": {
+    args: { label?: string };
+    result: WindowBoundsInfo;
+  };
   "window.setIgnoreCursorEvents": {
     args: { label?: string; ignore: boolean };
     result: { ok: boolean; ignore: boolean };
@@ -861,6 +931,30 @@ export interface LukitPluginPermissionMap {
   "screen.listDisplays": {
     args: Record<string, never>;
     result: DisplaysSnapshot;
+  };
+  "screen.getTaskbarRect": {
+    args: Record<string, never>;
+    result: TaskbarRectInfo;
+  };
+  "system.getFullscreenState": {
+    args: Record<string, never>;
+    result: FullscreenStateInfo;
+  };
+  "tray.setMenu": {
+    args: { items: PluginTrayMenuItem[] };
+    result: { ok: boolean; count: number };
+  };
+  "tray.clearMenu": {
+    args: Record<string, never>;
+    result: { ok: boolean };
+  };
+  "autostart.getStatus": {
+    args: Record<string, never>;
+    result: PluginAutostartStatus;
+  };
+  "autostart.openSettings": {
+    args: Record<string, never>;
+    result: { ok: boolean };
   };
   "screen.capture": {
     args: ScreenCaptureOptions;
@@ -1029,6 +1123,9 @@ export function createLukitClient(options: LukitClientOptions = {}) {
   const clipboardChangedListeners = new Set<(event: HostClipboardChangedEvent) => void>();
   const windowMessageListeners = new Set<(event: PluginWindowMessageEvent) => void>();
   const sidecarEventListeners = new Set<(event: SidecarStreamEvent) => void>();
+  const windowBoundsListeners = new Set<(event: WindowBoundsChangeEvent) => void>();
+  const fullscreenListeners = new Set<(event: FullscreenStateInfo) => void>();
+  const trayMenuClickListeners = new Set<(event: TrayMenuClickEvent) => void>();
 
   const postToHost = (payload: Record<string, unknown>) => {
     window.parent.postMessage(
@@ -1185,6 +1282,44 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         code: typeof msg.code === "number" ? msg.code : null,
       };
       sidecarEventListeners.forEach((fn) => fn(scEvent));
+      return;
+    }
+
+    if (msg.type === "lukit:window-bounds") {
+      const boundsEvent: WindowBoundsChangeEvent = {
+        label: typeof msg.label === "string" ? msg.label : "",
+        visible: Boolean(msg.visible),
+        scaleFactor: typeof msg.scaleFactor === "number" ? msg.scaleFactor : 1,
+        x: typeof msg.x === "number" ? msg.x : 0,
+        y: typeof msg.y === "number" ? msg.y : 0,
+        width: typeof msg.width === "number" ? msg.width : 0,
+        height: typeof msg.height === "number" ? msg.height : 0,
+        physicalX: typeof msg.physicalX === "number" ? msg.physicalX : 0,
+        physicalY: typeof msg.physicalY === "number" ? msg.physicalY : 0,
+        physicalWidth: typeof msg.physicalWidth === "number" ? msg.physicalWidth : 0,
+        physicalHeight: typeof msg.physicalHeight === "number" ? msg.physicalHeight : 0,
+        reason: msg.reason === "resized" ? "resized" : "moved",
+      };
+      windowBoundsListeners.forEach((fn) => fn(boundsEvent));
+      return;
+    }
+
+    if (msg.type === "lukit:fullscreen-changed") {
+      const fsEvent: FullscreenStateInfo = {
+        fullscreen: Boolean(msg.fullscreen),
+        state: typeof msg.state === "string" ? msg.state : "unknown",
+        supported: Boolean(msg.supported),
+      };
+      fullscreenListeners.forEach((fn) => fn(fsEvent));
+      return;
+    }
+
+    if (msg.type === "lukit:tray-menu-click") {
+      const trayEvent: TrayMenuClickEvent = {
+        pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+        itemId: typeof msg.itemId === "string" ? msg.itemId : "",
+      };
+      trayMenuClickListeners.forEach((fn) => fn(trayEvent));
       return;
     }
 
@@ -1450,6 +1585,24 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       return () => sidecarEventListeners.delete(listener);
     },
 
+    /** 订阅独立窗口位置或尺寸变化事件（用于悬浮窗拖拽后持久化位置） */
+    onBoundsChange(listener: (event: WindowBoundsChangeEvent) => void): () => void {
+      windowBoundsListeners.add(listener);
+      return () => windowBoundsListeners.delete(listener);
+    },
+
+    /** 订阅系统全屏应用状态变化事件（全屏游戏/视频/PPT 时自动隐藏悬浮窗） */
+    onFullscreenChange(listener: (event: FullscreenStateInfo) => void): () => void {
+      fullscreenListeners.add(listener);
+      return () => fullscreenListeners.delete(listener);
+    },
+
+    /** 订阅插件在 Lukit 系统托盘中挂载的快捷子菜单点击事件 */
+    onTrayMenuClick(listener: (event: TrayMenuClickEvent) => void): () => void {
+      trayMenuClickListeners.add(listener);
+      return () => trayMenuClickListeners.delete(listener);
+    },
+
     /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
     input: {
       /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
@@ -1565,6 +1718,9 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       clipboardChangedListeners.clear();
       windowMessageListeners.clear();
       sidecarEventListeners.clear();
+      windowBoundsListeners.clear();
+      fullscreenListeners.clear();
+      trayMenuClickListeners.clear();
     },
 
     clipboard: {
@@ -1647,6 +1803,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         height?: number;
         unit?: "logical" | "physical";
       }) => invoke("window.setBounds", bounds),
+      getBounds: (label?: string) => invoke("window.getBounds", label ? { label } : {}),
       setIgnoreCursorEvents: (ignore: boolean, label?: string) =>
         invoke("window.setIgnoreCursorEvents", label ? { ignore, label } : { ignore }),
       startDragging: (label?: string) =>
@@ -1764,6 +1921,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
 
     screen: {
       listDisplays: () => invoke("screen.listDisplays"),
+      getTaskbarRect: () => invoke("screen.getTaskbarRect"),
       capture: (opts?: ScreenCaptureOptions) => invoke("screen.capture", opts),
       releaseFrame: (opts?: { frameId?: string; all?: boolean }) =>
         invoke("screen.releaseFrame", opts ?? { all: true }),
@@ -1771,6 +1929,20 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         invoke("screen.listWindows", opts ?? {}),
       inspectElementAt: (x: number, y: number) =>
         invoke("screen.inspectElementAt", { x, y }),
+    },
+
+    system: {
+      getFullscreenState: () => invoke("system.getFullscreenState"),
+    },
+
+    tray: {
+      setMenu: (items: PluginTrayMenuItem[]) => invoke("tray.setMenu", { items }),
+      clearMenu: () => invoke("tray.clearMenu"),
+    },
+
+    autostart: {
+      getStatus: () => invoke("autostart.getStatus"),
+      openSettings: () => invoke("autostart.openSettings"),
     },
 
     attachment: {

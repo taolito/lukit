@@ -773,9 +773,51 @@ export const PluginHostView = forwardRef<
       }
     });
 
+    let unlistenTray: (() => void) | null = null;
+    let unlistenFullscreen: (() => void) | null = null;
+
+    listen<{ pluginId?: string; itemId?: string }>("lukit://tray-menu-click", (event) => {
+      if (!loadedRef.current) return;
+      const payload = event.payload ?? {};
+      if (payload.pluginId && payload.pluginId !== session.pluginId) return;
+      postToSandbox({
+        type: "lukit:tray-menu-click",
+        pluginId: payload.pluginId ?? session.pluginId,
+        itemId: payload.itemId ?? "",
+      });
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenTray = fn;
+      }
+    });
+
+    listen<{ fullscreen?: boolean; state?: string; supported?: boolean }>(
+      "lukit://fullscreen-changed",
+      (event) => {
+        if (!loadedRef.current) return;
+        const payload = event.payload ?? {};
+        postToSandbox({
+          type: "lukit:fullscreen-changed",
+          fullscreen: Boolean(payload.fullscreen),
+          state: payload.state ?? "unknown",
+          supported: Boolean(payload.supported),
+        });
+      }
+    ).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenFullscreen = fn;
+      }
+    });
+
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenTray?.();
+      unlistenFullscreen?.();
     };
   }, [session.pluginId]);
 

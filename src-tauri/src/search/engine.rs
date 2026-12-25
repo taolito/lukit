@@ -1165,6 +1165,31 @@ fn damped_frecency_bonus(frecency: u32, tier: u8) -> u32 {
 pub fn builtin_items() -> Vec<SearchItem> {
     vec![
         SearchItem {
+            id: "cmd:task-manager".into(),
+            title: "任务管理器".into(),
+            subtitle: "查看运行中的插件进程、CPU/内存占用、自启动管理与强制关闭".into(),
+            category: ItemCategory::Command,
+            icon: "activity".into(),
+            aliases: vec![
+                "tm".into(),
+                "task".into(),
+                "taskmanager".into(),
+                "task-manager".into(),
+                "任务管理器".into(),
+                "进程".into(),
+                "插件进程".into(),
+                "自启动".into(),
+            ],
+            over_rules: Vec::new(),
+            file_rules: Vec::new(),
+            accept_image: false,
+            regex_patterns: Vec::new(),
+            frecency: 100,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
+        },
+        SearchItem {
             id: "cmd:settings".into(),
             title: "偏好设置".into(),
             subtitle: "外观材质、启动与检索、本地配置与快捷键".into(),

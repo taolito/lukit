@@ -40,6 +40,9 @@ function createLukitClient(options = {}) {
     const clipboardChangedListeners = new Set();
     const windowMessageListeners = new Set();
     const sidecarEventListeners = new Set();
+    const windowBoundsListeners = new Set();
+    const fullscreenListeners = new Set();
+    const trayMenuClickListeners = new Set();
     const postToHost = (payload) => {
         window.parent.postMessage({ protocolVersion: LUKIT_PROTOCOL_VERSION, ...payload }, "*");
     };
@@ -175,6 +178,41 @@ function createLukitClient(options = {}) {
                 code: typeof msg.code === "number" ? msg.code : null,
             };
             sidecarEventListeners.forEach((fn) => fn(scEvent));
+            return;
+        }
+        if (msg.type === "lukit:window-bounds") {
+            const boundsEvent = {
+                label: typeof msg.label === "string" ? msg.label : "",
+                visible: Boolean(msg.visible),
+                scaleFactor: typeof msg.scaleFactor === "number" ? msg.scaleFactor : 1,
+                x: typeof msg.x === "number" ? msg.x : 0,
+                y: typeof msg.y === "number" ? msg.y : 0,
+                width: typeof msg.width === "number" ? msg.width : 0,
+                height: typeof msg.height === "number" ? msg.height : 0,
+                physicalX: typeof msg.physicalX === "number" ? msg.physicalX : 0,
+                physicalY: typeof msg.physicalY === "number" ? msg.physicalY : 0,
+                physicalWidth: typeof msg.physicalWidth === "number" ? msg.physicalWidth : 0,
+                physicalHeight: typeof msg.physicalHeight === "number" ? msg.physicalHeight : 0,
+                reason: msg.reason === "resized" ? "resized" : "moved",
+            };
+            windowBoundsListeners.forEach((fn) => fn(boundsEvent));
+            return;
+        }
+        if (msg.type === "lukit:fullscreen-changed") {
+            const fsEvent = {
+                fullscreen: Boolean(msg.fullscreen),
+                state: typeof msg.state === "string" ? msg.state : "unknown",
+                supported: Boolean(msg.supported),
+            };
+            fullscreenListeners.forEach((fn) => fn(fsEvent));
+            return;
+        }
+        if (msg.type === "lukit:tray-menu-click") {
+            const trayEvent = {
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+                itemId: typeof msg.itemId === "string" ? msg.itemId : "",
+            };
+            trayMenuClickListeners.forEach((fn) => fn(trayEvent));
             return;
         }
         if (msg.type === "lukit:input-keydown" && typeof msg.key === "string") {
@@ -390,6 +428,21 @@ function createLukitClient(options = {}) {
             sidecarEventListeners.add(listener);
             return () => sidecarEventListeners.delete(listener);
         },
+        /** 订阅独立窗口位置或尺寸变化事件（用于悬浮窗拖拽后持久化位置） */
+        onBoundsChange(listener) {
+            windowBoundsListeners.add(listener);
+            return () => windowBoundsListeners.delete(listener);
+        },
+        /** 订阅系统全屏应用状态变化事件（全屏游戏/视频/PPT 时自动隐藏悬浮窗） */
+        onFullscreenChange(listener) {
+            fullscreenListeners.add(listener);
+            return () => fullscreenListeners.delete(listener);
+        },
+        /** 订阅插件在 Lukit 系统托盘中挂载的快捷子菜单点击事件 */
+        onTrayMenuClick(listener) {
+            trayMenuClickListeners.add(listener);
+            return () => trayMenuClickListeners.delete(listener);
+        },
         /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
         input: {
             /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
@@ -511,6 +564,9 @@ function createLukitClient(options = {}) {
             clipboardChangedListeners.clear();
             windowMessageListeners.clear();
             sidecarEventListeners.clear();
+            windowBoundsListeners.clear();
+            fullscreenListeners.clear();
+            trayMenuClickListeners.clear();
         },
         clipboard: {
             read: () => invoke("clipboard.read"),
@@ -557,6 +613,7 @@ function createLukitClient(options = {}) {
             open: (opts) => invoke("window.open", opts),
             close: (label) => invoke("window.close", label ? { label } : {}),
             setBounds: (bounds) => invoke("window.setBounds", bounds),
+            getBounds: (label) => invoke("window.getBounds", label ? { label } : {}),
             setIgnoreCursorEvents: (ignore, label) => invoke("window.setIgnoreCursorEvents", label ? { ignore, label } : { ignore }),
             startDragging: (label) => invoke("window.startDragging", label ? { label } : {}),
             setAlwaysOnTop: (alwaysOnTop, label) => invoke("window.setAlwaysOnTop", label ? { alwaysOnTop, label } : { alwaysOnTop }),
@@ -642,10 +699,22 @@ function createLukitClient(options = {}) {
         },
         screen: {
             listDisplays: () => invoke("screen.listDisplays"),
+            getTaskbarRect: () => invoke("screen.getTaskbarRect"),
             capture: (opts) => invoke("screen.capture", opts),
             releaseFrame: (opts) => invoke("screen.releaseFrame", opts ?? { all: true }),
             listWindows: (opts) => invoke("screen.listWindows", opts ?? {}),
             inspectElementAt: (x, y) => invoke("screen.inspectElementAt", { x, y }),
+        },
+        system: {
+            getFullscreenState: () => invoke("system.getFullscreenState"),
+        },
+        tray: {
+            setMenu: (items) => invoke("tray.setMenu", { items }),
+            clearMenu: () => invoke("tray.clearMenu"),
+        },
+        autostart: {
+            getStatus: () => invoke("autostart.getStatus"),
+            openSettings: () => invoke("autostart.openSettings"),
         },
         attachment: {
             listFiles: () => invoke("attachment.listFiles"),

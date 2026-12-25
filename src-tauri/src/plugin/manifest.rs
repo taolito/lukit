@@ -175,6 +175,30 @@ pub struct PluginSidecarSpec {
     pub timeout_ms: Option<u64>,
 }
 
+fn default_autostart_mode() -> String {
+    "window".to_string()
+}
+
+/// 插件随 Lukit 宿主静默自启动声明（仅声明支持能力，须经用户在设置或任务管理器中显式开启才会生效）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAutostartSpec {
+    #[serde(default)]
+    pub allow: bool,
+    /// 自启动模式："window"（静默拉起无焦点独立悬浮窗）| "sidecar"（后台无头拉起流式 Sidecar）
+    #[serde(default = "default_autostart_mode")]
+    pub mode: String,
+    /// mode="window" 时要拉起的页面 ID（对应 manifest.pages 中 kind="window" 的页面）
+    #[serde(default)]
+    pub page_id: Option<String>,
+    /// 随宿主启动后额外延迟毫秒数（最大 15000ms）
+    #[serde(default)]
+    pub delay_ms: Option<u64>,
+    /// mode="sidecar" 时的附加启动参数
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 fn default_window_mode() -> String {
     "custom".to_string()
 }
@@ -386,6 +410,8 @@ pub struct PluginManifest {
     pub settings_schema: Vec<PluginSettingField>,
     #[serde(default)]
     pub sidecar: Option<PluginSidecarSpec>,
+    #[serde(default)]
+    pub autostart: Option<PluginAutostartSpec>,
     #[serde(default)]
     pub window_mode: Option<PluginWindowSpec>,
     #[serde(default)]

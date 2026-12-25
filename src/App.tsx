@@ -27,6 +27,7 @@ const SettingsView = lazy(() =>
 const PluginStoreView = lazy(() =>
   import("./components/PluginStoreView").then((m) => ({ default: m.PluginStoreView }))
 );
+const TaskManagerView = lazy(() => import("./components/TaskManagerView"));
 import { resolveFluentIconKind } from "./components/FluentIcons";
 import { DEFAULT_CONFIG, type LukitConfig } from "./types/config";
 import type {
@@ -43,7 +44,7 @@ function toSearchAttachmentContext(att: ClipboardAttachment | null) {
   return { kind: "files" as const, files: att.files };
 }
 
-type ActiveMode = "search" | "settings" | "store" | "plugin";
+type ActiveMode = "search" | "settings" | "store" | "task-manager" | "plugin";
 
 const GRID_COLUMNS = 7;
 const BAR_HEIGHT = 64;
@@ -306,6 +307,14 @@ export function App() {
         name: "插件商店",
         iconKind: "store",
         placeholder: "搜索插件",
+      };
+    }
+    if (mode === "task-manager") {
+      return {
+        id: "cmd:task-manager",
+        name: "任务管理器",
+        iconKind: "settings",
+        placeholder: "筛选运行中的插件或进程...",
       };
     }
     if (mode === "plugin" && activePlugin) {
@@ -676,6 +685,12 @@ export function App() {
         setPluginInputImmediate("");
         syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
         scheduleInputFocus();
+      } else if (event.payload === "task-manager") {
+        setMode("task-manager");
+        setActivePlugin(null);
+        setPluginInputImmediate("");
+        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+        scheduleInputFocus();
       }
     }).then((fn) => {
       unlistenOpenView = fn;
@@ -924,6 +939,15 @@ export function App() {
         const resp = await invoke<ExecuteResponse>("execute_item", { id, asAdmin });
         if (resp.openView === "store") {
           setMode("store");
+          setActivePlugin(null);
+          setQuery("");
+          setCommittedQuery("");
+          setSearchActive(false);
+          setClipboardAttachment(null);
+          setPluginInputImmediate("");
+          scheduleInputFocus();
+        } else if (resp.openView === "task-manager") {
+          setMode("task-manager");
           setActivePlugin(null);
           setQuery("");
           setCommittedQuery("");
@@ -1251,6 +1275,10 @@ export function App() {
               loadRecent();
             }}
           />
+        </Suspense>
+      ) : mode === "task-manager" ? (
+        <Suspense fallback={<div className="empty-state"><span>正在加载任务管理器...</span></div>}>
+          <TaskManagerView filterQuery={pluginInput} />
         </Suspense>
       ) : mode === "store" ? (
         <Suspense fallback={<div className="empty-state"><span>正在加载插件商店...</span></div>}>

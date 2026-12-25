@@ -325,6 +325,7 @@ await lukit.shortcuts.unbind({
 | `mode` | 适用场景 | 所需权限 | 默认特性 |
 | --- | --- | --- | --- |
 | `custom`（默认） | 贴边抽屉、居中工具面板、鼠标随行小窗 | `window.create`（透明/置顶建议加 `window.overlay`） | 无边框、置顶、隐藏任务栏图标，支持屏幕百分比与九宫格/`cursor` 锚点 |
+| `tray.menu` | 在 Lukit 系统托盘右键菜单中挂载本插件的专属快捷子菜单（最多 16 项，退出或停用时自动清理） |
 | `fullscreen-overlay` | 全屏截图、屏幕取色、录屏选区 | `window.create` + `window.overlay` | 覆盖光标所在显示器全屏、透明、置顶、内置 `Esc` 关闭 |
 | `floating` | 常驻悬浮笔记、监控面板 | `window.create` | 带系统标题栏、可调整大小、失焦不自动隐藏 |
 
@@ -499,6 +500,67 @@ await lukit.sidecar.send(sessionId, { cmd: "stop" });
 await lukit.screen.releaseFrame({ frameId: cap.frameId });
 off();
 ```
+
+
+### 9.3 系统监控 / 常驻悬浮窗插件能力（对标 TrafficMonitor）
+
+从 `v0.2.15` 起，Lukit 为常驻悬浮窗与 Rust Sidecar 系统监控类插件提供了完整的生命周期、进程治理、全屏避让、任务栏贴合与托盘子菜单支持：
+
+1. **声明自启动能力（`manifest.json`）**：
+   插件需在 `manifest.json` 中显式声明 `autostart` 字段，用户可在 **任务管理器**（托盘右键 → `任务管理器`，或主搜索框输入 `tm` / `任务管理器`）中按需开启自启动或一键强制关闭运行中的插件：
+   ```json
+   {
+     "permissions": ["window.create", "window.overlay", "sidecar.exec", "tray.menu"],
+     "autostart": {
+       "allow": true,
+       "mode": "window",
+       "pageId": "overlay",
+       "delayMs": 2000
+     }
+   }
+   ```
+   - `mode`: `"window"`（默认，静默无焦点拉起指定独立悬浮窗，不弹出主搜索框）或 `"sidecar"`（仅后台拉起常驻 Sidecar，配合 `args` 传参）。
+   - 插件可通过 `lukit.autostart.getStatus()` 查询用户授权状态，通过 `lukit.autostart.openSettings()` 引导打开任务管理器。
+
+2. **悬浮窗位置记忆、任务栏区域探测与全屏自动隐藏**：
+   ```ts
+   // 1. 探测任务栏与托盘通知区坐标（自动适配 100%~200% DPI 缩放）
+   const tb = await lukit.screen.getTaskbarRect();
+   if (tb.found && tb.suggestedOverlayBounds) {
+     await lukit.window.setBounds(tb.suggestedOverlayBounds);
+   }
+
+   // 2. 记忆拖拽后的窗口位置（支持防抖持久化到 storage）
+   const bounds = await lukit.window.getBounds();
+   const offBounds = lukit.onBoundsChange((ev) => {
+     if (ev.reason === "moved") {
+       lukit.storage.set("overlayPos", { x: ev.x, y: ev.y });
+     }
+   });
+
+   // 3. 全屏游戏 / 视频 / PPT 自动隐藏悬浮窗
+   const fsState = await lukit.system.getFullscreenState();
+   const offFs = lukit.onFullscreenChange((ev) => {
+     if (ev.fullscreen) {
+       lukit.window.hide();
+     } else {
+       lukit.window.open({ focus: false });
+     }
+   });
+
+   // 4. 挂载插件专属托盘快捷子菜单（需声明 tray.menu 权限，最多 16 项）
+   await lukit.tray.setMenu([
+     { id: "toggle-float", label: "显示悬浮窗", checked: true },
+     { id: "lock-pos", label: "锁定位置", checked: false },
+     { id: "sep-1", separator: true },
+     { id: "open-settings", label: "打开监控设置" },
+   ]);
+   const offTray = lukit.onTrayMenuClick((ev) => {
+     if (ev.itemId === "lock-pos") {
+       // 切换鼠标穿透或锁定位置
+     }
+   });
+   ```
 
 ## 10. 打包与发布到官方插件商店
 

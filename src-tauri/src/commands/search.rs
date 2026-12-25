@@ -291,6 +291,16 @@ pub async fn execute_item(
         });
     }
 
+    if item.id == "cmd:task-manager" {
+        return Ok(ExecuteResponse {
+            item_id: item.id,
+            message: "已打开任务管理器".to_string(),
+            should_hide: false,
+            open_view: Some("task-manager".to_string()),
+            plugin_session: None,
+        });
+    }
+
     if item.id == "cmd:settings" {
         return Ok(ExecuteResponse {
             item_id: item.id,

@@ -313,3 +313,23 @@ pub fn list_sidecar_sessions(plugin_id: &str) -> Vec<SidecarSessionInfo> {
     items.sort_by_key(|i| i.started_at_ms);
     items
 }
+
+/// 列出全部插件当前活跃的流式 Sidecar 会话（供任务管理器采集进程资源使用）
+pub fn list_all_sidecar_sessions() -> Vec<(String, SidecarSessionInfo)> {
+    let Ok(guard) = sessions_map().lock() else {
+        return Vec::new();
+    };
+    guard
+        .iter()
+        .map(|(sid, e)| {
+            (
+                e.plugin_id.clone(),
+                SidecarSessionInfo {
+                    session_id: sid.clone(),
+                    pid: e.pid,
+                    started_at_ms: e.started_at_ms,
+                },
+            )
+        })
+        .collect()
+}

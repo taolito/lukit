@@ -143,6 +143,67 @@ fn emit_plugin_window_lifecycle(win: &WebviewWindow, label: &str, state: &str, r
     );
 }
 
+fn snapshot_window_bounds_json(win: &WebviewWindow, label: &str, reason: Option<&str>) -> serde_json::Value {
+    let scale = win
+        .scale_factor()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+    let pos = win.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
+    let size = win.outer_size().unwrap_or(PhysicalSize::new(0, 0));
+    let visible = win.is_visible().unwrap_or(false);
+    let mut obj = json!({
+        "protocolVersion": 2,
+        "type": "lukit:window-bounds",
+        "label": label,
+        "visible": visible,
+        "scaleFactor": scale,
+        "x": (pos.x as f64 / scale).round() as i32,
+        "y": (pos.y as f64 / scale).round() as i32,
+        "width": (size.width as f64 / scale).round() as u32,
+        "height": (size.height as f64 / scale).round() as u32,
+        "physicalX": pos.x,
+        "physicalY": pos.y,
+        "physicalWidth": size.width,
+        "physicalHeight": size.height,
+    });
+    if let Some(r) = reason {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("reason".to_string(), json!(r));
+        }
+    }
+    obj
+}
+
+fn emit_plugin_window_bounds(win: &WebviewWindow, label: &str, reason: &str) {
+    let payload = snapshot_window_bounds_json(win, label, Some(reason));
+    dispatch_plugin_window_message(win, &payload);
+}
+
+/// 读取指定插件独立窗口的实时逻辑坐标与物理坐标（支持记忆悬浮窗位置）
+pub fn get_plugin_window_bounds(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+) -> LukitResult<serde_json::Value> {
+    let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    let label = win.label().to_string();
+    Ok(snapshot_window_bounds_json(&win, &label, None))
+}
+
+/// 供任务管理器按 label 显示并聚焦指定插件独立窗口
+pub fn focus_plugin_window_by_label(app: &AppHandle, label: &str) -> LukitResult<bool> {
+    if !label.starts_with(PLUGIN_WIN_PREFIX) {
+        return Err(LukitError::InvalidPluginAction("仅允许聚焦插件独立窗口".into()));
+    }
+    let Some(win) = app.get_webview_window(label) else {
+        return Ok(false);
+    };
+    mark_plugin_window_shown(label, PLUGIN_WARM_BLUR_GRACE_MS);
+    force_activate_window(&win);
+    Ok(true)
+}
+
 /// 剪贴板新增记录后主动推送给已授权 clipboardHistory.read 的活跃插件（主界面 + 可见独立窗口）
 pub fn broadcast_clipboard_changed(app: &AppHandle, item_id: &str, kind: &str, updated_at: u64) {
     let payload = json!({
@@ -740,6 +801,12 @@ pub fn open_plugin_window(
                     });
                 });
             }
+            WindowEvent::Moved(_) => {
+                emit_plugin_window_bounds(&win_clone, &label_for_event, "moved");
+            }
+            WindowEvent::Resized(_) => {
+                emit_plugin_window_bounds(&win_clone, &label_for_event, "resized");
+            }
             WindowEvent::Destroyed => {
                 clear_plugin_window_tracking(&label_for_event);
             }
@@ -824,6 +891,7 @@ pub fn invalidate_plugin_runtime(app: &AppHandle, plugin_id: &str) {
     let _ = close_plugin_windows(app, plugin_id, None);
     let _ = crate::plugin::capture_frames::release_capture_frame(plugin_id, None);
     let _ = crate::plugin::sidecar_sessions::kill_sidecar_sessions(plugin_id, None);
+    crate::plugin::plugin_tray::clear_plugin_tray_menu(app, plugin_id);
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.emit(EVENT_PLUGIN_INVALIDATED, plugin_id);
     }

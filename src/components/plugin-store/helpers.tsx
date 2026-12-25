@@ -164,6 +164,10 @@ export const PERMISSION_DESCRIPTIONS: Record<
     title: "全屏透明覆盖层",
     desc: "创建覆盖当前显示器的无边框透明置顶遮罩（用于截图选区、屏幕取色等，Esc 强制退出）",
   },
+  "tray.menu": {
+    title: "托盘快捷子菜单",
+    desc: "在 Lukit 系统托盘右键菜单中挂载该插件的专属快捷子菜单（最多 16 项）",
+  },
   "window.hideAndPaste": {
     title: "隐藏并自动粘贴",
     desc: "隐藏主窗口或独立插件窗口并向此前焦点应用模拟发送粘贴快捷键",

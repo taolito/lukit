@@ -271,6 +271,9 @@ pub struct LukitConfig {
     /// 插件独立窗口的运行时布局覆盖：key 为 "plugin_id" 或 "plugin_id:feature_code"
     #[serde(default)]
     pub plugin_window_overrides: HashMap<String, crate::plugin::manifest::PluginWindowSpec>,
+    /// 用户显式允许随 Lukit 启动自动静默拉起的插件 ID 列表
+    #[serde(default)]
+    pub plugin_autostart: Vec<String>,
 }
 
 pub fn plugin_window_override_key(plugin_id: &str, feature_code: Option<&str>) -> String {
@@ -298,6 +301,7 @@ impl Default for LukitConfig {
             custom_apps: Vec::new(),
             custom_regex_rules: Vec::new(),
             plugin_window_overrides: HashMap::new(),
+            plugin_autostart: Vec::new(),
         }
     }
 }
