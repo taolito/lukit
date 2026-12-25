@@ -724,7 +724,15 @@ export interface LukitPluginPermissionMap {
   "window.open": { args: OpenPluginWindowOptions; result: PluginWindowInfo };
   "window.close": { args: { label?: string }; result: { ok: boolean; closed: number } };
   "window.setBounds": {
-    args: { label?: string; x?: number; y?: number; width?: number; height?: number };
+    args: {
+      label?: string;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      /** 坐标与尺寸单位：默认 "logical"（逻辑像素），传 "physical" 直接使用物理屏幕像素（适配异构 DPI 多屏贴图） */
+      unit?: "logical" | "physical";
+    };
     result: PluginWindowInfo;
   };
   "window.setIgnoreCursorEvents": {
@@ -1637,6 +1645,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         y?: number;
         width?: number;
         height?: number;
+        unit?: "logical" | "physical";
       }) => invoke("window.setBounds", bounds),
       setIgnoreCursorEvents: (ignore: boolean, label?: string) =>
         invoke("window.setIgnoreCursorEvents", label ? { ignore, label } : { ignore }),

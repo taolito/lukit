@@ -439,7 +439,7 @@ wasm-pack build --target web --out-dir dist/pkg
 
 ### 9.2 高性能截图、贴图、离线 OCR 与录屏完整接入示例
 
-结合 Lukit v0.2.13 提供的三阶段宿主原语，Rust + WASM（可选 Sidecar）插件可完整实现 PixPin 级工作流（支持 Windows UI Automation 元素级吸附、`24×24` 至 `16384×8192` 贴图/跨屏尺寸、`window.hide({ label })` 热复用隐藏、`manifest.json` `windowMode` 静态声明 `display` / `focus` / `excludeFromCapture` / `ignoreCursorEvents` / `opacity`，`fullscreen-overlay` 热复用与 `Esc` 标注防误关（双击 Esc 强制兜底），以及 `clipboard.writeImage` / `dialog.saveFile` / `window.hideAndPaste` 的 `frameId` 零拷贝直写）：
+结合 Lukit v0.2.14 提供的三阶段宿主原语，Rust + WASM（可选 Sidecar）插件可完整实现 PixPin 级工作流（支持 Windows UI Automation 元素级吸附、`24×24` 至 `16384×8192` 贴图/跨屏尺寸与 `window.setBounds({ unit: "physical" })` 异构 DPI 物理像素精准定位、`window.hide({ label })` 热复用隐藏、`manifest.json` `windowMode` 静态声明 `display` / `focus` / `excludeFromCapture` / `ignoreCursorEvents` / `opacity`，`fullscreen-overlay` 热复用与 `Esc` 标注防误关（双击 Esc 强制兜底），以及 `clipboard.writeImage` / `dialog.saveFile` / `window.hideAndPaste` 的 `frameId` 零拷贝直写）：
 
 ```ts
 // 1. 零拷贝多屏截图 + 智能窗口/元素吸附

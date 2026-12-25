@@ -843,7 +843,7 @@ pub fn hide_plugin_window(
     Ok(true)
 }
 
-/// 调整指定插件独立窗口的位置与尺寸（逻辑像素；支持小尺寸贴图 24×24 起及跨多屏大画布 16384×8192）
+/// 调整指定插件独立窗口的位置与尺寸（支持逻辑像素或物理像素 unit:"physical"，尺寸范围 24×24 至 16384×8192）
 pub fn set_plugin_window_bounds(
     app: &AppHandle,
     plugin_id: &str,
@@ -852,13 +852,17 @@ pub fn set_plugin_window_bounds(
     y: Option<f64>,
     width: Option<f64>,
     height: Option<f64>,
+    physical: bool,
 ) -> LukitResult<PluginWindowInfo> {
     let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
-    let scale = win
-        .scale_factor()
-        .ok()
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .unwrap_or(1.0);
+    let scale = if physical {
+        1.0
+    } else {
+        win.scale_factor()
+            .ok()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0)
+    };
 
     let next_size = if width.is_some() || height.is_some() {
         let cur = win.outer_size().unwrap_or(PhysicalSize::new(320, 240));

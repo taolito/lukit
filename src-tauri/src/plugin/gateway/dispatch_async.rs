@@ -192,8 +192,24 @@ pub async fn dispatch_plugin_action_async(
                 opacity,
                 max_windows: Some(max_windows),
             };
-            // 若调用方未显式传入尺寸/锚点，自动合并该插件保存的运行时布局覆盖（window.setLayout）
+            // 合并 manifest 静态声明与插件保存的运行时布局覆盖（window.setLayout）
             let mut opts = opts;
+            let mut merged_spec = declared_spec.clone();
+            if let Some(state) = app.try_state::<crate::commands::AppState>() {
+                if let Ok(cfg) = state.config.lock() {
+                    let fc_key = crate::config::plugin_window_override_key(
+                        plugin_id,
+                        opts.feature_code.as_deref(),
+                    );
+                    if let Some(ov) = cfg
+                        .plugin_window_overrides
+                        .get(&fc_key)
+                        .or_else(|| cfg.plugin_window_overrides.get(plugin_id))
+                    {
+                        merged_spec = window::merge_plugin_window_spec(&merged_spec, ov);
+                    }
+                }
+            }
             let has_explicit_geom = opts.layout.anchor.is_some()
                 || opts.layout.width.is_some()
                 || opts.layout.width_percent.is_some()
@@ -202,38 +218,50 @@ pub async fn dispatch_plugin_action_async(
                 || opts.layout.x.is_some()
                 || opts.layout.y.is_some();
             if !has_explicit_geom {
-                let mut merged_spec = declared_spec.clone();
-                if let Some(state) = app.try_state::<crate::commands::AppState>() {
-                    if let Ok(cfg) = state.config.lock() {
-                        let fc_key = crate::config::plugin_window_override_key(
-                            plugin_id,
-                            opts.feature_code.as_deref(),
-                        );
-                        if let Some(ov) = cfg
-                            .plugin_window_overrides
-                            .get(&fc_key)
-                            .or_else(|| cfg.plugin_window_overrides.get(plugin_id))
-                        {
-                            merged_spec = window::merge_plugin_window_spec(&merged_spec, ov);
-                        }
-                    }
-                }
                 opts.layout = window::WindowLayoutSpec::from_spec(&merged_spec);
-                if opts.hide_on_blur.is_none() {
-                    opts.hide_on_blur = merged_spec.hide_on_blur;
-                }
-                if opts.always_on_top.is_none() {
-                    opts.always_on_top = merged_spec.always_on_top;
-                }
-                if opts.transparent.is_none() {
-                    opts.transparent = merged_spec.transparent;
-                }
-                if opts.reusable.is_none() {
-                    opts.reusable = merged_spec.reusable;
-                }
-                if opts.shadow.is_none() {
-                    opts.shadow = merged_spec.shadow;
-                }
+            }
+            // 非几何类静态窗口属性无论是否传入自定义坐标均按需从 manifest 兜底继承
+            if opts.hide_on_blur.is_none() {
+                opts.hide_on_blur = merged_spec.hide_on_blur;
+            }
+            if opts.always_on_top.is_none() {
+                opts.always_on_top = merged_spec.always_on_top;
+            }
+            if opts.transparent.is_none() {
+                opts.transparent = merged_spec.transparent;
+            }
+            if opts.decorations.is_none() {
+                opts.decorations = merged_spec.decorations;
+            }
+            if opts.resizable.is_none() {
+                opts.resizable = merged_spec.resizable;
+            }
+            if opts.skip_taskbar.is_none() {
+                opts.skip_taskbar = merged_spec.skip_taskbar;
+            }
+            if opts.reusable.is_none() {
+                opts.reusable = merged_spec.reusable;
+            }
+            if opts.shadow.is_none() {
+                opts.shadow = merged_spec.shadow;
+            }
+            if opts.focus.is_none() {
+                opts.focus = merged_spec.focus;
+            }
+            if opts.exclude_from_capture.is_none() {
+                opts.exclude_from_capture = merged_spec.exclude_from_capture;
+            }
+            if opts.ignore_cursor_events.is_none() {
+                opts.ignore_cursor_events = merged_spec.ignore_cursor_events;
+            }
+            if opts.opacity.is_none() {
+                opts.opacity = merged_spec.opacity;
+            }
+            if opts.display_target.is_none() {
+                opts.display_target = merged_spec.display.clone();
+            }
+            if opts.exclude_from_capture == Some(true) || opts.ignore_cursor_events == Some(true) {
+                verify_plugin_permission(paths, plugin_id, "window.overlay")?;
             }
             let info = window::open_plugin_window(app, plugin_id, opts)?;
             Ok(serde_json::to_value(info)?)
@@ -364,7 +392,14 @@ pub async fn dispatch_plugin_action_async(
             let y = payload.get("y").and_then(|v| v.as_f64());
             let width = payload.get("width").and_then(|v| v.as_f64());
             let height = payload.get("height").and_then(|v| v.as_f64());
-            let info = window::set_plugin_window_bounds(app, plugin_id, label, x, y, width, height)?;
+            let physical = payload
+                .get("unit")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().eq_ignore_ascii_case("physical"))
+                .unwrap_or(false);
+            let info = window::set_plugin_window_bounds(
+                app, plugin_id, label, x, y, width, height, physical,
+            )?;
             Ok(serde_json::to_value(info)?)
         }
         "window.setIgnoreCursorEvents" => {
