@@ -191,6 +191,11 @@ pub async fn dispatch_plugin_action_async(
                 ignore_cursor_events,
                 opacity,
                 max_windows: Some(max_windows),
+                performance_profile: payload
+                    .get("performanceProfile")
+                    .and_then(|v| v.as_str())
+                    .and_then(crate::memory::WindowPerformanceProfile::normalize_str)
+                    .map(str::to_string),
             };
             // 合并 manifest 静态声明与插件保存的运行时布局覆盖（window.setLayout）
             let mut opts = opts;
@@ -259,6 +264,9 @@ pub async fn dispatch_plugin_action_async(
             }
             if opts.display_target.is_none() {
                 opts.display_target = merged_spec.display.clone();
+            }
+            if opts.performance_profile.is_none() {
+                opts.performance_profile = merged_spec.performance_profile.clone();
             }
             if opts.exclude_from_capture == Some(true) || opts.ignore_cursor_events == Some(true) {
                 verify_plugin_permission(paths, plugin_id, "window.overlay")?;
@@ -619,6 +627,11 @@ pub async fn dispatch_plugin_action_async(
                     .get("display")
                     .or_else(|| payload.get("displayId"))
                     .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                performance_profile: payload
+                    .get("performanceProfile")
+                    .and_then(|v| v.as_str())
+                    .and_then(crate::memory::WindowPerformanceProfile::normalize_str)
                     .map(str::to_string),
             };
             let key = crate::config::plugin_window_override_key(plugin_id, feature_code);

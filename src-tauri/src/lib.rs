@@ -455,7 +455,14 @@ pub fn run() {
                 if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                     let _ = main_win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
                     window::init_main_window_fixed_surface(&main_win);
-                    memory::configure_webview_low_memory(&main_win);
+                    memory::configure_webview_surface(
+                        &main_win,
+                        if silent_autostart {
+                            memory::WebviewMemoryLevel::Low
+                        } else {
+                            memory::WebviewMemoryLevel::Normal
+                        },
+                    );
                     memory::schedule_startup_convergence(app.handle());
                     if silent_autostart {
                         memory::on_main_window_hidden(app.handle());

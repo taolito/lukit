@@ -35,6 +35,8 @@ pub const PLUGIN_COLD_BLUR_GRACE_MS: u64 = 500;
 pub const PLUGIN_WARM_BLUR_GRACE_MS: u64 = 320;
 /// 独立插件窗口切换快捷键防抖窗口（毫秒）
 const PLUGIN_TOGGLE_DEBOUNCE_MS: u64 = 120;
+/// 独立插件窗口移动/缩放事件向 WebView 派发的最小节流间隔（毫秒，兼顾跟手与末帧精准落位）
+const PLUGIN_BOUNDS_EMIT_INTERVAL_MS: u64 = 32;
 
 /// 独立插件窗口失焦隐藏状态表：label -> (hide_on_blur, reusable)
 static PLUGIN_WINDOW_BLUR_STATE: OnceLock<Mutex<HashMap<String, (bool, bool)>>> = OnceLock::new();
@@ -46,9 +48,15 @@ static PLUGIN_WINDOW_TOGGLE_STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceL
 static PLUGIN_WINDOW_OWNERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 /// 记录以 transparent=true 创建的插件独立窗口（Windows DirectComposition 透明窗避免叠加 WS_EX_LAYERED+LWA_ALPHA 破坏每像素 Alpha）
 static PLUGIN_TRANSPARENT_WINDOWS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+/// 窗口位置/尺寸事件节流状态表：label -> (last_emit_ms, pending_seq)
+static PLUGIN_BOUNDS_THROTTLE: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
 
 fn plugin_transparent_set() -> &'static Mutex<std::collections::HashSet<String>> {
     PLUGIN_TRANSPARENT_WINDOWS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn plugin_bounds_throttle_map() -> &'static Mutex<HashMap<String, (u64, u64)>> {
+    PLUGIN_BOUNDS_THROTTLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(super) fn plugin_blur_map() -> &'static Mutex<HashMap<String, (bool, bool)>> {
@@ -199,6 +207,10 @@ fn clear_plugin_window_tracking(label: &str) {
     if let Ok(mut set) = plugin_transparent_set().lock() {
         set.remove(label);
     }
+    if let Ok(mut map) = plugin_bounds_throttle_map().lock() {
+        map.remove(label);
+    }
+    crate::memory::on_plugin_window_destroyed(label);
 }
 
 
@@ -268,8 +280,55 @@ fn snapshot_window_bounds_json(win: &WebviewWindow, label: &str, reason: Option<
 }
 
 fn emit_plugin_window_bounds(win: &WebviewWindow, label: &str, reason: &str) {
-    let payload = snapshot_window_bounds_json(win, label, Some(reason));
-    dispatch_plugin_window_message(win, &payload);
+    let now = now_ms();
+    let (should_emit_now, seq) = {
+        let Ok(mut map) = plugin_bounds_throttle_map().lock() else {
+            let payload = snapshot_window_bounds_json(win, label, Some(reason));
+            dispatch_plugin_window_message(win, &payload);
+            return;
+        };
+        let entry = map.entry(label.to_string()).or_insert((0, 0));
+        entry.1 = entry.1.saturating_add(1);
+        let seq = entry.1;
+        if now.saturating_sub(entry.0) >= PLUGIN_BOUNDS_EMIT_INTERVAL_MS {
+            entry.0 = now;
+            (true, seq)
+        } else {
+            (false, seq)
+        }
+    };
+    if should_emit_now {
+        let payload = snapshot_window_bounds_json(win, label, Some(reason));
+        dispatch_plugin_window_message(win, &payload);
+        return;
+    }
+    // 尾沿合并：确保拖拽/缩放停止后的最终坐标与尺寸在 1 帧后精准送达插件
+    let win_clone = win.clone();
+    let label_owned = label.to_string();
+    let reason_owned = reason.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(PLUGIN_BOUNDS_EMIT_INTERVAL_MS));
+        let is_latest = {
+            let Ok(mut map) = plugin_bounds_throttle_map().lock() else {
+                return;
+            };
+            match map.get_mut(&label_owned) {
+                Some(entry) if entry.1 == seq => {
+                    entry.0 = now_ms();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !is_latest {
+            return;
+        }
+        let app_h = win_clone.app_handle().clone();
+        let _ = app_h.run_on_main_thread(move || {
+            let payload = snapshot_window_bounds_json(&win_clone, &label_owned, Some(&reason_owned));
+            dispatch_plugin_window_message(&win_clone, &payload);
+        });
+    });
 }
 
 /// 读取指定插件独立窗口的实时逻辑坐标与物理坐标（支持记忆悬浮窗位置）
@@ -291,6 +350,7 @@ pub fn focus_plugin_window_by_label(app: &AppHandle, label: &str) -> LukitResult
     let Some(win) = app.get_webview_window(label) else {
         return Ok(false);
     };
+    crate::memory::on_plugin_window_shown(&win, label, None);
     mark_plugin_window_shown(label, PLUGIN_WARM_BLUR_GRACE_MS);
     force_activate_window(&win);
     Ok(true)
@@ -617,6 +677,10 @@ pub fn open_plugin_window(
     validate_plugin_id(plugin_id)?;
     capture_external_foreground_window();
     let mode = validate_window_mode(&opts.mode)?;
+    let perf_profile = crate::memory::WindowPerformanceProfile::resolve(
+        opts.performance_profile.as_deref(),
+        mode,
+    );
     let label = build_plugin_window_label(plugin_id, opts.label_suffix.as_deref());
     let cursor_pos = find_cursor_position_from_app(app);
     let transparent = match mode {
@@ -680,6 +744,7 @@ pub fn open_plugin_window(
         if let Some(opacity) = opts.opacity {
             let _ = apply_window_opacity(&existing, opacity);
         }
+        crate::memory::on_plugin_window_shown(&existing, &label, Some(perf_profile));
         mark_plugin_window_shown(&label, PLUGIN_WARM_BLUR_GRACE_MS);
         if opts.focus.unwrap_or(true) {
             force_activate_window(&existing);
@@ -812,7 +877,7 @@ pub fn open_plugin_window(
         .initialization_script(&init_script);
     #[cfg(target_os = "windows")]
     {
-        builder = builder.additional_browser_args(crate::memory::LOW_MEM_BROWSER_ARGS);
+        builder = builder.additional_browser_args(crate::memory::WEBVIEW_BROWSER_ARGS);
     }
     let win = builder.build()?;
     if !decorations {
@@ -821,7 +886,7 @@ pub fn open_plugin_window(
             BorderlessChromeOptions::for_window(mode == "fullscreen-overlay" || transparent),
         );
     }
-    crate::memory::configure_webview_low_memory(&win);
+    crate::memory::on_plugin_window_created(&win, &label, perf_profile);
 
     apply_window_physical_bounds(&win, x, y, width, height);
 
@@ -892,6 +957,7 @@ pub fn open_plugin_window(
                         if should_reuse {
                             emit_plugin_window_lifecycle(&win_check, &lbl_check, "hidden", "blur");
                             let _ = win_check.hide();
+                            crate::memory::on_plugin_window_hidden(win_check.app_handle(), &lbl_check);
                         } else {
                             let _ = win_check.close();
                         }
@@ -1005,6 +1071,7 @@ pub fn hide_plugin_window(
     let _ = set_plugin_window_pinned(app, plugin_id, Some(&label), false);
     emit_plugin_window_lifecycle(&win, &label, "hidden", "api");
     win.hide()?;
+    crate::memory::on_plugin_window_hidden(app, &label);
     Ok(true)
 }
 
@@ -1218,6 +1285,7 @@ pub fn toggle_plugin_window_for_manifest(
         } else {
             MAX_WINDOWS_PER_PLUGIN
         }),
+        performance_profile: spec.performance_profile.clone(),
     };
 
     open_plugin_window(app, &manifest.id, opts)?;

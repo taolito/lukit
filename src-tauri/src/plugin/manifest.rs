@@ -316,6 +316,9 @@ pub struct PluginWindowSpec {
     /// 目标显示器："cursor" | "primary" | "virtual"（跨多屏完整虚拟桌面）| 具体显示器 ID
     #[serde(default)]
     pub display: Option<String>,
+    /// 窗口性能档位："balanced"（默认，显示时 Normal / 隐藏后 Low）| "high"（常驻 Normal，fullscreen-overlay 自动默认）| "low-memory"（常驻 Low）
+    #[serde(default)]
+    pub performance_profile: Option<String>,
 }
 
 impl PluginWindowSpec {
@@ -350,6 +353,7 @@ impl PluginWindowSpec {
             ignore_cursor_events: None,
             opacity: None,
             display: None,
+            performance_profile: None,
         }
     }
 }

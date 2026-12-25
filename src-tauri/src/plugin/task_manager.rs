@@ -408,6 +408,7 @@ pub fn schedule_autostart_plugins(app: AppHandle) {
                 } else {
                     window::MAX_WINDOWS_PER_PLUGIN
                 }),
+                performance_profile: spec.performance_profile.clone(),
             };
             let _ = window::open_plugin_window(&app, &manifest.id, opts);
         }

@@ -100,6 +100,9 @@ pub fn merge_plugin_window_spec(
     if ov.display.is_some() {
         merged.display = ov.display.clone();
     }
+    if ov.performance_profile.is_some() {
+        merged.performance_profile = ov.performance_profile.clone();
+    }
     merged
 }
 
@@ -267,6 +270,8 @@ pub struct PluginWindowOptions {
     pub opacity: Option<f64>,
     /// 该插件允许同时开启的独立窗口上限（默认 MAX_WINDOWS_PER_PLUGIN）
     pub max_windows: Option<usize>,
+    /// 窗口性能档位（"balanced" | "high" | "low-memory"）
+    pub performance_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

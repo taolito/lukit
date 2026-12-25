@@ -488,6 +488,12 @@ export type PluginWindowMode =
   | "floating"
   | "custom";
 
+/** 独立窗口运行时性能与内存档位（v0.2.20+）：balanced（默认，显示时 Normal / 隐藏空闲降级 Low）、high（fullscreen-overlay 自动默认，常驻 Normal）、low-memory（常驻 Low，适合轻量常驻挂件） */
+export type PluginWindowPerformanceProfile =
+  | "balanced"
+  | "high"
+  | "low-memory";
+
 export type PluginWindowAnchor =
   | "center"
   | "cursor"
@@ -733,6 +739,8 @@ export interface OpenPluginWindowOptions {
   ignoreCursorEvents?: boolean;
   /** 窗口整体不透明度（0.05..=1.0） */
   opacity?: number;
+  /** 独立窗口性能与内存档位（v0.2.20+；省略时 fullscreen-overlay 默认 "high"，其余默认 "balanced"） */
+  performanceProfile?: PluginWindowPerformanceProfile;
 }
 
 export type ShortcutOpenMode = "window" | "main";
