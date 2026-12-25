@@ -27,6 +27,8 @@ pub struct TaskManagerSidecarEntry {
     pub memory_bytes: u64,
     pub cpu_percent: f64,
     pub started_at_ms: u64,
+    pub restart_policy: String,
+    pub restart_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -179,6 +181,8 @@ pub fn collect_task_manager_snapshot(
                 memory_bytes: mem,
                 cpu_percent: cpu,
                 started_at_ms: info.started_at_ms,
+                restart_policy: info.restart_policy,
+                restart_count: info.restart_count,
             });
     }
 
@@ -326,6 +330,9 @@ pub fn schedule_autostart_plugins(app: AppHandle) {
             if auto_spec.mode.eq_ignore_ascii_case("sidecar") {
                 if let Some(sc_spec) = manifest.sidecar.as_ref() {
                     if manifest.permissions.iter().any(|p| p == "sidecar.exec") {
+                        let policy = crate::plugin::sidecar_sessions::SidecarRestartPolicy::parse(
+                            auto_spec.restart_policy.as_deref(),
+                        );
                         let _ = crate::plugin::sidecar_sessions::spawn_sidecar_session(
                             &app,
                             &paths,
@@ -333,6 +340,7 @@ pub fn schedule_autostart_plugins(app: AppHandle) {
                             sc_spec,
                             &auto_spec.args,
                             &HashMap::new(),
+                            policy,
                         );
                     }
                 }

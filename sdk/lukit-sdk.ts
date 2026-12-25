@@ -141,6 +141,25 @@ export interface FullscreenStateInfo {
   supported: boolean;
 }
 
+export interface TaskbarAppearanceInfo {
+  supported: boolean;
+  taskbarTheme: "dark" | "light" | string;
+  appsTheme: "dark" | "light" | string;
+  transparencyEnabled: boolean;
+  accentOnTaskbar: boolean;
+  accentColor: string | null;
+}
+
+export interface DisplayChangeEvent {
+  reason: "display-change" | "dpi-change" | "setting-change" | string;
+}
+
+export interface PowerEventInfo {
+  event: "suspend" | "resume" | "power-status-change" | string;
+}
+
+export type SidecarRestartPolicy = "never" | "on-failure";
+
 export interface TaskbarRectBox {
   x: number;
   y: number;
@@ -293,21 +312,30 @@ export interface WriteAuthorizedFileResult {
 export interface SidecarSpawnOptions {
   args?: string[];
   env?: Record<string, string>;
+  /** 异常退出时的重启策略："never"（默认）| "on-failure"（指数退避 + 5 分钟 3 次熔断） */
+  restartPolicy?: SidecarRestartPolicy;
 }
 
 export interface SidecarSessionInfo {
   sessionId: string;
   pid: number;
   startedAtMs: number;
+  restartPolicy?: SidecarRestartPolicy;
+  restartCount?: number;
 }
 
 export interface SidecarStreamEvent {
   pluginId: string | null;
   sessionId: string;
-  event: "stdout" | "stderr" | "exit";
+  event: "stdout" | "stderr" | "exit" | "restarting" | "restarted";
   data?: string;
   json?: unknown;
   code?: number | null;
+  attempt?: number;
+  delayMs?: number;
+  pid?: number;
+  restartCount?: number;
+  circuitBroken?: boolean;
 }
 
 export interface AttachmentFileMeta {
@@ -940,6 +968,10 @@ export interface LukitPluginPermissionMap {
     args: Record<string, never>;
     result: FullscreenStateInfo;
   };
+  "system.getTaskbarAppearance": {
+    args: Record<string, never>;
+    result: TaskbarAppearanceInfo;
+  };
   "tray.setMenu": {
     args: { items: PluginTrayMenuItem[] };
     result: { ok: boolean; count: number };
@@ -1126,6 +1158,8 @@ export function createLukitClient(options: LukitClientOptions = {}) {
   const windowBoundsListeners = new Set<(event: WindowBoundsChangeEvent) => void>();
   const fullscreenListeners = new Set<(event: FullscreenStateInfo) => void>();
   const trayMenuClickListeners = new Set<(event: TrayMenuClickEvent) => void>();
+  const displayChangeListeners = new Set<(event: DisplayChangeEvent) => void>();
+  const powerEventListeners = new Set<(event: PowerEventInfo) => void>();
 
   const postToHost = (payload: Record<string, unknown>) => {
     window.parent.postMessage(
@@ -1276,10 +1310,20 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
         sessionId: typeof msg.sessionId === "string" ? msg.sessionId : "",
         event:
-          msg.event === "stderr" || msg.event === "exit" ? msg.event : "stdout",
+          msg.event === "stderr" ||
+          msg.event === "exit" ||
+          msg.event === "restarting" ||
+          msg.event === "restarted"
+            ? msg.event
+            : "stdout",
         data: typeof msg.data === "string" ? msg.data : undefined,
         json: msg.json,
         code: typeof msg.code === "number" ? msg.code : null,
+        attempt: typeof msg.attempt === "number" ? msg.attempt : undefined,
+        delayMs: typeof msg.delayMs === "number" ? msg.delayMs : undefined,
+        pid: typeof msg.pid === "number" ? msg.pid : undefined,
+        restartCount: typeof msg.restartCount === "number" ? msg.restartCount : undefined,
+        circuitBroken: typeof msg.circuitBroken === "boolean" ? msg.circuitBroken : undefined,
       };
       sidecarEventListeners.forEach((fn) => fn(scEvent));
       return;
@@ -1320,6 +1364,22 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         itemId: typeof msg.itemId === "string" ? msg.itemId : "",
       };
       trayMenuClickListeners.forEach((fn) => fn(trayEvent));
+      return;
+    }
+
+    if (msg.type === "lukit:display-changed") {
+      const dispEvent: DisplayChangeEvent = {
+        reason: typeof msg.reason === "string" ? msg.reason : "display-change",
+      };
+      displayChangeListeners.forEach((fn) => fn(dispEvent));
+      return;
+    }
+
+    if (msg.type === "lukit:power-event") {
+      const powerEvent: PowerEventInfo = {
+        event: typeof msg.event === "string" ? msg.event : "resume",
+      };
+      powerEventListeners.forEach((fn) => fn(powerEvent));
       return;
     }
 
@@ -1603,6 +1663,18 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       return () => trayMenuClickListeners.delete(listener);
     },
 
+    /** 订阅显示器拓扑、DPI 或系统主题设置变化事件（用于重算任务栏坐标与深浅色） */
+    onDisplayChange(listener: (event: DisplayChangeEvent) => void): () => void {
+      displayChangeListeners.add(listener);
+      return () => displayChangeListeners.delete(listener);
+    },
+
+    /** 订阅系统休眠/唤醒与电源状态变更事件（唤醒时可重置网速基线避免假峰值） */
+    onPowerEvent(listener: (event: PowerEventInfo) => void): () => void {
+      powerEventListeners.add(listener);
+      return () => powerEventListeners.delete(listener);
+    },
+
     /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
     input: {
       /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
@@ -1721,6 +1793,8 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       windowBoundsListeners.clear();
       fullscreenListeners.clear();
       trayMenuClickListeners.clear();
+      displayChangeListeners.clear();
+      powerEventListeners.clear();
     },
 
     clipboard: {
@@ -1933,6 +2007,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
 
     system: {
       getFullscreenState: () => invoke("system.getFullscreenState"),
+      getTaskbarAppearance: () => invoke("system.getTaskbarAppearance"),
     },
 
     tray: {

@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use super::system_io::{decode_png_bytes_to_rgba, rgba_to_png_bytes_with_compression, strip_base64_prefix};
 use super::ocr;
 use super::system_io::{
-    capture_screen_raw_rgba_bytes, get_fullscreen_state, get_taskbar_rect, inspect_element_at, list_authorized_dirs, list_desktop_windows,
+    capture_screen_raw_rgba_bytes, get_fullscreen_state, get_taskbar_appearance, get_taskbar_rect, inspect_element_at, list_authorized_dirs, list_desktop_windows,
     parse_capture_format, pick_directory, register_authorized_dir, revoke_authorized_dir,
     simulate_mouse_wheel, write_file_in_authorized_dir, CaptureFormat,
 };
@@ -914,6 +914,13 @@ pub async fn dispatch_plugin_action_async(
                 .map_err(|e| LukitError::InvalidPluginAction(format!("全屏状态探测异常：{e}")))?;
             Ok(serde_json::to_value(info)?)
         }
+        "system.getTaskbarAppearance" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let info = tauri::async_runtime::spawn_blocking(get_taskbar_appearance)
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("任务栏外观探测异常：{e}")))?;
+            Ok(serde_json::to_value(info)?)
+        }
         "tray.setMenu" => {
             let manifest = verify_plugin_permission(paths, plugin_id, "tray.menu")?;
             let items: Vec<crate::plugin::plugin_tray::PluginTrayMenuItem> = payload
@@ -1466,8 +1473,11 @@ pub async fn dispatch_plugin_action_async(
                         .collect()
                 })
                 .unwrap_or_default();
+            let restart_policy = crate::plugin::sidecar_sessions::SidecarRestartPolicy::parse(
+                payload.get("restartPolicy").and_then(|v| v.as_str()),
+            );
             let info = crate::plugin::sidecar_sessions::spawn_sidecar_session(
-                app, paths, plugin_id, &spec, &args, &env_map,
+                app, paths, plugin_id, &spec, &args, &env_map, restart_policy,
             )?;
             Ok(serde_json::to_value(info)?)
         }

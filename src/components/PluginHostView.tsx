@@ -752,6 +752,11 @@ export const PluginHostView = forwardRef<
       data?: string;
       json?: unknown;
       code?: number | null;
+      attempt?: number;
+      delayMs?: number;
+      pid?: number;
+      restartCount?: number;
+      circuitBroken?: boolean;
     }>("lukit://sidecar-event", (event) => {
       if (!loadedRef.current) return;
       const payload = event.payload ?? {};
@@ -764,6 +769,11 @@ export const PluginHostView = forwardRef<
         data: payload.data,
         json: payload.json,
         code: payload.code ?? null,
+        attempt: payload.attempt,
+        delayMs: payload.delayMs,
+        pid: payload.pid,
+        restartCount: payload.restartCount,
+        circuitBroken: payload.circuitBroken,
       });
     }).then((fn) => {
       if (disposed) {
@@ -813,11 +823,46 @@ export const PluginHostView = forwardRef<
       }
     });
 
+    let unlistenDisplay: (() => void) | null = null;
+    let unlistenPower: (() => void) | null = null;
+
+    listen<{ reason?: string }>("lukit://display-changed", (event) => {
+      if (!loadedRef.current) return;
+      const payload = event.payload ?? {};
+      postToSandbox({
+        type: "lukit:display-changed",
+        reason: payload.reason ?? "display-change",
+      });
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenDisplay = fn;
+      }
+    });
+
+    listen<{ event?: string }>("lukit://power-event", (event) => {
+      if (!loadedRef.current) return;
+      const payload = event.payload ?? {};
+      postToSandbox({
+        type: "lukit:power-event",
+        event: payload.event ?? "resume",
+      });
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenPower = fn;
+      }
+    });
+
     return () => {
       disposed = true;
       unlisten?.();
       unlistenTray?.();
       unlistenFullscreen?.();
+      unlistenDisplay?.();
+      unlistenPower?.();
     };
   }, [session.pluginId]);
 

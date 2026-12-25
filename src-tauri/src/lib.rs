@@ -559,6 +559,7 @@ pub fn run() {
                     spawn_background_app_scan(app.handle().clone());
                 }
                 plugin::gateway::start_fullscreen_watcher(app.handle().clone());
+                plugin::gateway::start_system_event_watchers(app.handle().clone());
                 plugin::task_manager::schedule_autostart_plugins(app.handle().clone());
                 // 后台预热最近打开的前 10 个应用图标至内存/磁盘缓存，避免首次展开主窗时图标闪烁
                 {

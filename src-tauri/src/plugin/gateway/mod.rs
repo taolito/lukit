@@ -148,4 +148,4 @@ pub(super) fn write_plugin_blob_bytes(
     Ok((bytes.len(), total))
 }
 
-pub use system_io::start_fullscreen_watcher;
+pub use system_io::{start_fullscreen_watcher, start_system_event_watchers};

@@ -13,7 +13,12 @@ interface TaskManagerSidecarEntry {
   memoryBytes: number;
   cpuPercent: number;
   startedAtMs: number;
+  restartPolicy?: string;
+  restartCount?: number;
 }
+
+const HIGH_MEMORY_THRESHOLD_BYTES = 300 * 1024 * 1024;
+const HIGH_CPU_THRESHOLD_PERCENT = 25;
 
 interface TaskManagerWindowEntry {
   label: string;
@@ -151,6 +156,16 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
     [snapshot]
   );
 
+  const warningCount = useMemo(
+    () =>
+      (snapshot?.plugins ?? []).filter(
+        (p) =>
+          p.totalMemoryBytes + p.frameBytes >= HIGH_MEMORY_THRESHOLD_BYTES ||
+          p.totalCpuPercent >= HIGH_CPU_THRESHOLD_PERCENT
+      ).length,
+    [snapshot]
+  );
+
   return (
     <div
       style={{
@@ -274,6 +289,20 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
           <span style={{ fontSize: "12px", opacity: 0.65 }}>
             共 {filteredPlugins.length} 个插件
           </span>
+          {warningCount > 0 && (
+            <span
+              style={{
+                fontSize: "11px",
+                padding: "2px 7px",
+                borderRadius: "999px",
+                background: "rgba(245, 158, 11, 0.18)",
+                color: "#fbbf24",
+                border: "1px solid rgba(245, 158, 11, 0.4)",
+              }}
+            >
+              ⚠ {warningCount} 个插件资源占用偏高
+            </span>
+          )}
         </div>
 
         <button
@@ -328,16 +357,23 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
           filteredPlugins.map((plugin) => {
             const isRunning = plugin.status === "running";
             const isBusy = busyPlugin === plugin.pluginId;
+            const highMem = plugin.totalMemoryBytes + plugin.frameBytes >= HIGH_MEMORY_THRESHOLD_BYTES;
+            const highCpu = plugin.totalCpuPercent >= HIGH_CPU_THRESHOLD_PERCENT;
+            const isWarning = highMem || highCpu;
             return (
               <div
                 key={plugin.pluginId}
                 style={{
                   padding: "10px 12px",
                   borderRadius: "8px",
-                  background: "var(--surface-subtle, rgba(255,255,255,0.035))",
-                  border: isRunning
-                    ? "1px solid rgba(52, 211, 153, 0.35)"
-                    : "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                  background: isWarning
+                    ? "rgba(245, 158, 11, 0.08)"
+                    : "var(--surface-subtle, rgba(255,255,255,0.035))",
+                  border: isWarning
+                    ? "1px solid rgba(245, 158, 11, 0.55)"
+                    : isRunning
+                      ? "1px solid rgba(52, 211, 153, 0.35)"
+                      : "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
                   display: "flex",
                   flexDirection: "column",
                   gap: "8px",
@@ -374,6 +410,24 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
                       >
                         {isRunning ? "运行中" : plugin.enabled ? "空闲" : "已停用"}
                       </span>
+                      {isWarning && (
+                        <span
+                          style={{
+                            fontSize: "11px",
+                            padding: "1px 6px",
+                            borderRadius: "999px",
+                            background: "rgba(245, 158, 11, 0.2)",
+                            color: "#fbbf24",
+                          }}
+                          title="触发任务管理器软告警阈值（内存 ≥ 300MB 或 CPU ≥ 25%），可按需强制关闭"
+                        >
+                          {highMem && highCpu
+                            ? "高 CPU & 内存"
+                            : highMem
+                              ? "高内存 >300MB"
+                              : "高 CPU >25%"}
+                        </span>
+                      )}
                     </div>
                     <div style={{ fontSize: "11px", opacity: 0.62, marginTop: "2px" }}>
                       {plugin.pluginId} · 窗口 {plugin.windows.length} · Sidecar {plugin.sidecars.length}
@@ -470,6 +524,7 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
                         }}
                       >
                         Sidecar PID {sc.pid} · CPU {formatCpu(sc.cpuPercent)} · {formatBytes(sc.memoryBytes)}
+                        {(sc.restartCount ?? 0) > 0 ? ` · 已自愈重启 ${sc.restartCount} 次` : ""}
                       </span>
                     ))}
                   </div>

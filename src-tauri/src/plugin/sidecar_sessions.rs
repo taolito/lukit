@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -16,6 +17,31 @@ use crate::plugin::manifest::PluginSidecarSpec;
 
 pub const EVENT_SIDECAR_EVENT: &str = "lukit://sidecar-event";
 const MAX_SIDECAR_SESSIONS_PER_PLUGIN: usize = 2;
+/// 5 分钟内最多自动重启 3 次，超过即熔断，防止崩溃循环占满 CPU
+const MAX_RESTARTS_PER_WINDOW: usize = 3;
+const RESTART_WINDOW_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarRestartPolicy {
+    Never,
+    OnFailure,
+}
+
+impl SidecarRestartPolicy {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).unwrap_or("") {
+            "on-failure" | "onFailure" | "always" => Self::OnFailure,
+            _ => Self::Never,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::OnFailure => "on-failure",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,12 +49,17 @@ pub struct SidecarSessionInfo {
     pub session_id: String,
     pub pid: u32,
     pub started_at_ms: u64,
+    pub restart_policy: String,
+    pub restart_count: u32,
 }
 
 struct RunningSidecarSession {
     plugin_id: String,
     pid: u32,
     started_at_ms: u64,
+    restart_policy: SidecarRestartPolicy,
+    restart_count: u32,
+    intentional_kill: Arc<AtomicBool>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Arc<Mutex<Child>>,
 }
@@ -48,11 +79,9 @@ fn now_ms() -> u64 {
 }
 
 fn emit_sidecar_event(app: &AppHandle, plugin_id: &str, payload: Value) {
-    // 1. 推送给主窗口（由 PluginHostView 转发给当前停靠 iframe）
     if let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL) {
         let _ = main.emit(EVENT_SIDECAR_EVENT, payload.clone());
     }
-    // 2. 推送给该插件打开的所有独立窗口（使用统一转义后的窗口前缀，兼容含点号的域名型 plugin_id）
     let prefix = crate::window::plugin_window_prefix(plugin_id);
     for (label, win) in app.webview_windows() {
         if label.starts_with(&prefix) {
@@ -61,7 +90,87 @@ fn emit_sidecar_event(app: &AppHandle, plugin_id: &str, payload: Value) {
     }
 }
 
-/// 启动受控的长驻流式 Sidecar 会话（用于录屏、持续键鼠监听等长生命周期任务）
+fn spawn_child_process(
+    entry_path: &PathBuf,
+    canonical_bin_dir: &PathBuf,
+    args: &[String],
+    env_map: &HashMap<String, String>,
+) -> LukitResult<Child> {
+    let mut cmd = Command::new(entry_path);
+    cmd.current_dir(canonical_bin_dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_map {
+        if !k.trim().is_empty() {
+            cmd.env(k.trim(), v);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(cmd.spawn()?)
+}
+
+fn attach_stdio_readers(
+    app: &AppHandle,
+    plugin_id: &str,
+    session_id: &str,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+) {
+    if let Some(out) = stdout {
+        let app_c = app.clone();
+        let pid_str = plugin_id.to_string();
+        let sid = session_id.to_string();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                let parsed_json = serde_json::from_str::<Value>(&line).ok();
+                emit_sidecar_event(
+                    &app_c,
+                    &pid_str,
+                    json!({
+                        "type": "lukit:sidecar-event",
+                        "pluginId": pid_str,
+                        "sessionId": sid,
+                        "event": "stdout",
+                        "data": line,
+                        "json": parsed_json,
+                    }),
+                );
+            }
+        });
+    }
+
+    if let Some(err) = stderr {
+        let app_c = app.clone();
+        let pid_str = plugin_id.to_string();
+        let sid = session_id.to_string();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(err);
+            for line in reader.lines().map_while(Result::ok) {
+                emit_sidecar_event(
+                    &app_c,
+                    &pid_str,
+                    json!({
+                        "type": "lukit:sidecar-event",
+                        "pluginId": pid_str,
+                        "sessionId": sid,
+                        "event": "stderr",
+                        "data": line,
+                    }),
+                );
+            }
+        });
+    }
+}
+
+/// 启动受控的长驻流式 Sidecar 会话（支持 on-failure 指数退避自愈与 5 分钟 3 次熔断）
 pub fn spawn_sidecar_session(
     app: &AppHandle,
     paths: &LukitPaths,
@@ -69,6 +178,7 @@ pub fn spawn_sidecar_session(
     spec: &PluginSidecarSpec,
     args: &[String],
     env_map: &HashMap<String, String>,
+    restart_policy: SidecarRestartPolicy,
 ) -> LukitResult<SidecarSessionInfo> {
     let bin_dir = paths.plugin_bin_dir(plugin_id);
     let canonical_bin_dir = fs::canonicalize(&bin_dir)
@@ -94,25 +204,7 @@ pub fn spawn_sidecar_session(
         }
     }
 
-    let mut cmd = Command::new(&entry_path);
-    cmd.current_dir(&canonical_bin_dir)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in env_map {
-        if !k.trim().is_empty() {
-            cmd.env(k.trim(), v);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_child_process(&entry_path, &canonical_bin_dir, args, env_map)?;
     let pid = child.id();
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -122,6 +214,7 @@ pub fn spawn_sidecar_session(
     let started_at_ms = now_ms();
     let child_arc = Arc::new(Mutex::new(child));
     let stdin_arc = Arc::new(Mutex::new(stdin));
+    let intentional_kill = Arc::new(AtomicBool::new(false));
 
     if let Ok(mut guard) = sessions_map().lock() {
         guard.insert(
@@ -130,90 +223,183 @@ pub fn spawn_sidecar_session(
                 plugin_id: plugin_id.to_string(),
                 pid,
                 started_at_ms,
-                stdin: stdin_arc,
+                restart_policy,
+                restart_count: 0,
+                intentional_kill: Arc::clone(&intentional_kill),
+                stdin: Arc::clone(&stdin_arc),
                 child: Arc::clone(&child_arc),
             },
         );
     }
 
-    // stdout 逐行读取并推送（自动尝试解析 JSON-Lines）
-    if let Some(out) = stdout {
-        let app_c = app.clone();
-        let pid_str = plugin_id.to_string();
-        let sid = session_id.clone();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                let parsed_json = serde_json::from_str::<Value>(&line).ok();
-                emit_sidecar_event(
-                    &app_c,
-                    &pid_str,
-                    json!({
-                        "type": "lukit:sidecar-event",
-                        "pluginId": pid_str,
-                        "sessionId": sid,
-                        "event": "stdout",
-                        "data": line,
-                        "json": parsed_json,
-                    }),
-                );
-            }
-        });
-    }
+    attach_stdio_readers(app, plugin_id, &session_id, stdout, stderr);
 
-    // stderr 逐行读取并推送
-    if let Some(err) = stderr {
-        let app_c = app.clone();
-        let pid_str = plugin_id.to_string();
-        let sid = session_id.clone();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(err);
-            for line in reader.lines().map_while(Result::ok) {
-                emit_sidecar_event(
-                    &app_c,
-                    &pid_str,
-                    json!({
-                        "type": "lukit:sidecar-event",
-                        "pluginId": pid_str,
-                        "sessionId": sid,
-                        "event": "stderr",
-                        "data": line,
-                    }),
-                );
-            }
-        });
-    }
-
-    // 退出监控线程：自动清理会话表并派发 exit 事件
+    // 退出与失败自愈监控线程
     {
         let app_c = app.clone();
         let pid_str = plugin_id.to_string();
         let sid = session_id.clone();
+        let args_owned = args.to_vec();
+        let env_owned = env_map.clone();
         std::thread::spawn(move || {
-            let exit_code = loop {
-                let maybe_status = child_arc
-                    .lock()
-                    .ok()
-                    .and_then(|mut c| c.try_wait().ok().flatten());
-                if let Some(status) = maybe_status {
-                    break status.code();
+            let mut current_child = child_arc;
+            let mut recent_restarts: Vec<Instant> = Vec::new();
+            let mut total_restarts: u32 = 0;
+
+            loop {
+                let exit_code = loop {
+                    let maybe_status = current_child
+                        .lock()
+                        .ok()
+                        .and_then(|mut c| c.try_wait().ok().flatten());
+                    if let Some(status) = maybe_status {
+                        break status.code();
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                };
+
+                let was_killed = intentional_kill.load(Ordering::Acquire);
+                let is_failure = exit_code != Some(0);
+                if was_killed || restart_policy != SidecarRestartPolicy::OnFailure || !is_failure {
+                    if let Ok(mut guard) = sessions_map().lock() {
+                        guard.remove(&sid);
+                    }
+                    emit_sidecar_event(
+                        &app_c,
+                        &pid_str,
+                        json!({
+                            "type": "lukit:sidecar-event",
+                            "pluginId": pid_str,
+                            "sessionId": sid,
+                            "event": "exit",
+                            "code": exit_code,
+                            "circuitBroken": false,
+                        }),
+                    );
+                    break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(80));
-            };
-            if let Ok(mut guard) = sessions_map().lock() {
-                guard.remove(&sid);
+
+                // 滚动窗口熔断检查（5 分钟内最多重启 3 次）
+                let now = Instant::now();
+                recent_restarts.retain(|t| now.duration_since(*t).as_secs() < RESTART_WINDOW_SECS);
+                if recent_restarts.len() >= MAX_RESTARTS_PER_WINDOW {
+                    if let Ok(mut guard) = sessions_map().lock() {
+                        guard.remove(&sid);
+                    }
+                    emit_sidecar_event(
+                        &app_c,
+                        &pid_str,
+                        json!({
+                            "type": "lukit:sidecar-event",
+                            "pluginId": pid_str,
+                            "sessionId": sid,
+                            "event": "exit",
+                            "code": exit_code,
+                            "circuitBroken": true,
+                        }),
+                    );
+                    break;
+                }
+
+                let attempt = recent_restarts.len() + 1;
+                let delay_ms = 1000u64 << recent_restarts.len(); // 1s, 2s, 4s
+                recent_restarts.push(now);
+
+                emit_sidecar_event(
+                    &app_c,
+                    &pid_str,
+                    json!({
+                        "type": "lukit:sidecar-event",
+                        "pluginId": pid_str,
+                        "sessionId": sid,
+                        "event": "restarting",
+                        "code": exit_code,
+                        "attempt": attempt,
+                        "delayMs": delay_ms,
+                    }),
+                );
+
+                // 分片等待退避时间，确保强杀时能立刻中止重启
+                let steps = (delay_ms / 100).max(1);
+                let mut aborted = false;
+                for _ in 0..steps {
+                    if intentional_kill.load(Ordering::Acquire) {
+                        aborted = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if aborted {
+                    if let Ok(mut guard) = sessions_map().lock() {
+                        guard.remove(&sid);
+                    }
+                    break;
+                }
+
+                match spawn_child_process(&entry_path, &canonical_bin_dir, &args_owned, &env_owned) {
+                    Ok(mut next_child) => {
+                        let new_pid = next_child.id();
+                        let next_stdin = next_child.stdin.take();
+                        let next_stdout = next_child.stdout.take();
+                        let next_stderr = next_child.stderr.take();
+                        let next_child_arc = Arc::new(Mutex::new(next_child));
+                        total_restarts = total_restarts.saturating_add(1);
+
+                        if let Ok(mut s_guard) = stdin_arc.lock() {
+                            *s_guard = next_stdin;
+                        }
+                        if let Ok(mut guard) = sessions_map().lock() {
+                            if let Some(entry) = guard.get_mut(&sid) {
+                                entry.pid = new_pid;
+                                entry.started_at_ms = now_ms();
+                                entry.restart_count = total_restarts;
+                                entry.child = Arc::clone(&next_child_arc);
+                            } else {
+                                // 会话在重启间隙已被强杀清理，立即终止新进程
+                                if let Ok(mut c) = next_child_arc.lock() {
+                                    let _ = c.kill();
+                                    let _ = c.wait();
+                                }
+                                break;
+                            }
+                        }
+
+                        attach_stdio_readers(&app_c, &pid_str, &sid, next_stdout, next_stderr);
+                        emit_sidecar_event(
+                            &app_c,
+                            &pid_str,
+                            json!({
+                                "type": "lukit:sidecar-event",
+                                "pluginId": pid_str,
+                                "sessionId": sid,
+                                "event": "restarted",
+                                "pid": new_pid,
+                                "restartCount": total_restarts,
+                            }),
+                        );
+                        current_child = next_child_arc;
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = sessions_map().lock() {
+                            guard.remove(&sid);
+                        }
+                        emit_sidecar_event(
+                            &app_c,
+                            &pid_str,
+                            json!({
+                                "type": "lukit:sidecar-event",
+                                "pluginId": pid_str,
+                                "sessionId": sid,
+                                "event": "exit",
+                                "code": exit_code,
+                                "data": format!("Sidecar 自动重启失败：{err}"),
+                                "circuitBroken": true,
+                            }),
+                        );
+                        break;
+                    }
+                }
             }
-            emit_sidecar_event(
-                &app_c,
-                &pid_str,
-                json!({
-                    "type": "lukit:sidecar-event",
-                    "pluginId": pid_str,
-                    "sessionId": sid,
-                    "event": "exit",
-                    "code": exit_code,
-                }),
-            );
         });
     }
 
@@ -221,6 +407,8 @@ pub fn spawn_sidecar_session(
         session_id,
         pid,
         started_at_ms,
+        restart_policy: restart_policy.as_str().to_string(),
+        restart_count: 0,
     })
 }
 
@@ -272,7 +460,10 @@ pub fn kill_sidecar_sessions(plugin_id: &str, session_id: Option<&str>) -> usize
             }
             guard
                 .remove(sid)
-                .map(|e| vec![e.child])
+                .map(|e| {
+                    e.intentional_kill.store(true, Ordering::Release);
+                    vec![e.child]
+                })
                 .unwrap_or_default()
         } else {
             let ids: Vec<String> = guard
@@ -281,7 +472,12 @@ pub fn kill_sidecar_sessions(plugin_id: &str, session_id: Option<&str>) -> usize
                 .map(|(k, _)| k.clone())
                 .collect();
             ids.into_iter()
-                .filter_map(|id| guard.remove(&id).map(|e| e.child))
+                .filter_map(|id| {
+                    guard.remove(&id).map(|e| {
+                        e.intentional_kill.store(true, Ordering::Release);
+                        e.child
+                    })
+                })
                 .collect()
         }
     };
@@ -301,20 +497,20 @@ pub fn list_sidecar_sessions(plugin_id: &str) -> Vec<SidecarSessionInfo> {
     let Ok(guard) = sessions_map().lock() else {
         return Vec::new();
     };
-    let mut items: Vec<SidecarSessionInfo> = guard
+    guard
         .iter()
         .filter(|(_, e)| e.plugin_id == plugin_id)
         .map(|(sid, e)| SidecarSessionInfo {
             session_id: sid.clone(),
             pid: e.pid,
             started_at_ms: e.started_at_ms,
+            restart_policy: e.restart_policy.as_str().to_string(),
+            restart_count: e.restart_count,
         })
-        .collect();
-    items.sort_by_key(|i| i.started_at_ms);
-    items
+        .collect()
 }
 
-/// 列出全部插件当前活跃的流式 Sidecar 会话（供任务管理器采集进程资源使用）
+/// 列出全部插件当前活跃的流式 Sidecar 会话（供任务管理器采集 PID/CPU/内存）
 pub fn list_all_sidecar_sessions() -> Vec<(String, SidecarSessionInfo)> {
     let Ok(guard) = sessions_map().lock() else {
         return Vec::new();
@@ -328,6 +524,8 @@ pub fn list_all_sidecar_sessions() -> Vec<(String, SidecarSessionInfo)> {
                     session_id: sid.clone(),
                     pid: e.pid,
                     started_at_ms: e.started_at_ms,
+                    restart_policy: e.restart_policy.as_str().to_string(),
+                    restart_count: e.restart_count,
                 },
             )
         })

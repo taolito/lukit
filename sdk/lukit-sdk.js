@@ -43,6 +43,8 @@ function createLukitClient(options = {}) {
     const windowBoundsListeners = new Set();
     const fullscreenListeners = new Set();
     const trayMenuClickListeners = new Set();
+    const displayChangeListeners = new Set();
+    const powerEventListeners = new Set();
     const postToHost = (payload) => {
         window.parent.postMessage({ protocolVersion: LUKIT_PROTOCOL_VERSION, ...payload }, "*");
     };
@@ -172,10 +174,20 @@ function createLukitClient(options = {}) {
             const scEvent = {
                 pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
                 sessionId: typeof msg.sessionId === "string" ? msg.sessionId : "",
-                event: msg.event === "stderr" || msg.event === "exit" ? msg.event : "stdout",
+                event: msg.event === "stderr" ||
+                    msg.event === "exit" ||
+                    msg.event === "restarting" ||
+                    msg.event === "restarted"
+                    ? msg.event
+                    : "stdout",
                 data: typeof msg.data === "string" ? msg.data : undefined,
                 json: msg.json,
                 code: typeof msg.code === "number" ? msg.code : null,
+                attempt: typeof msg.attempt === "number" ? msg.attempt : undefined,
+                delayMs: typeof msg.delayMs === "number" ? msg.delayMs : undefined,
+                pid: typeof msg.pid === "number" ? msg.pid : undefined,
+                restartCount: typeof msg.restartCount === "number" ? msg.restartCount : undefined,
+                circuitBroken: typeof msg.circuitBroken === "boolean" ? msg.circuitBroken : undefined,
             };
             sidecarEventListeners.forEach((fn) => fn(scEvent));
             return;
@@ -213,6 +225,20 @@ function createLukitClient(options = {}) {
                 itemId: typeof msg.itemId === "string" ? msg.itemId : "",
             };
             trayMenuClickListeners.forEach((fn) => fn(trayEvent));
+            return;
+        }
+        if (msg.type === "lukit:display-changed") {
+            const dispEvent = {
+                reason: typeof msg.reason === "string" ? msg.reason : "display-change",
+            };
+            displayChangeListeners.forEach((fn) => fn(dispEvent));
+            return;
+        }
+        if (msg.type === "lukit:power-event") {
+            const powerEvent = {
+                event: typeof msg.event === "string" ? msg.event : "resume",
+            };
+            powerEventListeners.forEach((fn) => fn(powerEvent));
             return;
         }
         if (msg.type === "lukit:input-keydown" && typeof msg.key === "string") {
@@ -443,6 +469,16 @@ function createLukitClient(options = {}) {
             trayMenuClickListeners.add(listener);
             return () => trayMenuClickListeners.delete(listener);
         },
+        /** 订阅显示器拓扑、DPI 或系统主题设置变化事件（用于重算任务栏坐标与深浅色） */
+        onDisplayChange(listener) {
+            displayChangeListeners.add(listener);
+            return () => displayChangeListeners.delete(listener);
+        },
+        /** 订阅系统休眠/唤醒与电源状态变更事件（唤醒时可重置网速基线避免假峰值） */
+        onPowerEvent(listener) {
+            powerEventListeners.add(listener);
+            return () => powerEventListeners.delete(listener);
+        },
         /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
         input: {
             /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
@@ -567,6 +603,8 @@ function createLukitClient(options = {}) {
             windowBoundsListeners.clear();
             fullscreenListeners.clear();
             trayMenuClickListeners.clear();
+            displayChangeListeners.clear();
+            powerEventListeners.clear();
         },
         clipboard: {
             read: () => invoke("clipboard.read"),
@@ -707,6 +745,7 @@ function createLukitClient(options = {}) {
         },
         system: {
             getFullscreenState: () => invoke("system.getFullscreenState"),
+            getTaskbarAppearance: () => invoke("system.getTaskbarAppearance"),
         },
         tray: {
             setMenu: (items) => invoke("tray.setMenu", { items }),

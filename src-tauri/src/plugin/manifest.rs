@@ -197,6 +197,9 @@ pub struct PluginAutostartSpec {
     /// mode="sidecar" 时的附加启动参数
     #[serde(default)]
     pub args: Vec<String>,
+    /// Sidecar 自启动失败重启策略："never"（默认）| "on-failure"（指数退避 + 5 分钟 3 次熔断）
+    #[serde(default)]
+    pub restart_policy: Option<String>,
 }
 
 fn default_window_mode() -> String {

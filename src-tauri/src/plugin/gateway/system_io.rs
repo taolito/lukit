@@ -2144,3 +2144,253 @@ pub fn get_taskbar_rect() -> TaskbarRectInfo {
         }
     }
 }
+
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskbarAppearanceInfo {
+    pub supported: bool,
+    /// 系统任务栏主题："dark" | "light"（对应 Windows SystemUsesLightTheme）
+    pub taskbar_theme: String,
+    /// 应用主题："dark" | "light"（对应 Windows AppsUseLightTheme）
+    pub apps_theme: String,
+    /// 是否开启任务栏/系统透明效果（EnableTransparency）
+    pub transparency_enabled: bool,
+    /// 是否在任务栏上显示强调色（ColorPrevalence）
+    pub accent_on_taskbar: bool,
+    /// 当前系统强调色（#RRGGBB）
+    pub accent_color: Option<String>,
+}
+
+/// 读取当前 Windows 任务栏深浅色、透明开关与系统强调色（适配 Win10/Win11 混合主题）
+pub fn get_taskbar_appearance() -> TaskbarAppearanceInfo {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Registry::{
+            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+        };
+
+        fn wide_null(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+            let sub = wide_null(subkey);
+            let val = wide_null(value_name);
+            let mut data: u32 = 0;
+            let mut size: u32 = std::mem::size_of::<u32>() as u32;
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    sub.as_ptr(),
+                    val.as_ptr(),
+                    RRF_RT_REG_DWORD,
+                    std::ptr::null_mut(),
+                    (&mut data as *mut u32).cast(),
+                    &mut size,
+                )
+            };
+            if status == 0 {
+                Some(data)
+            } else {
+                None
+            }
+        }
+
+        const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        const DWM_KEY: &str = r"Software\Microsoft\Windows\DWM";
+
+        let sys_light = read_hkcu_dword(PERSONALIZE, "SystemUsesLightTheme").unwrap_or(0) != 0;
+        let apps_light = read_hkcu_dword(PERSONALIZE, "AppsUseLightTheme").unwrap_or(0) != 0;
+        let transparency = read_hkcu_dword(PERSONALIZE, "EnableTransparency").unwrap_or(1) != 0;
+        let color_prevalence = read_hkcu_dword(PERSONALIZE, "ColorPrevalence").unwrap_or(0) != 0;
+
+        let accent_color = read_hkcu_dword(DWM_KEY, "ColorizationColor").map(|argb| {
+            let r = (argb >> 16) & 0xFF;
+            let g = (argb >> 8) & 0xFF;
+            let b = argb & 0xFF;
+            format!("#{r:02X}{g:02X}{b:02X}")
+        });
+
+        return TaskbarAppearanceInfo {
+            supported: true,
+            taskbar_theme: if sys_light { "light" } else { "dark" }.to_string(),
+            apps_theme: if apps_light { "light" } else { "dark" }.to_string(),
+            transparency_enabled: transparency,
+            accent_on_taskbar: color_prevalence,
+            accent_color,
+        };
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        TaskbarAppearanceInfo {
+            supported: false,
+            taskbar_theme: "dark".to_string(),
+            apps_theme: "dark".to_string(),
+            transparency_enabled: true,
+            accent_on_taskbar: false,
+            accent_color: None,
+        }
+    }
+}
+
+pub const EVENT_DISPLAY_CHANGED: &str = "lukit://display-changed";
+pub const EVENT_POWER_EVENT: &str = "lukit://power-event";
+
+fn broadcast_system_event(app: &tauri::AppHandle, tauri_event: &str, payload: serde_json::Value) {
+    use tauri::{Emitter, Manager};
+    if let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL) {
+        let _ = main.emit(tauri_event, payload.clone());
+    }
+    for (label, win) in app.webview_windows() {
+        if label.starts_with(crate::window::PLUGIN_WIN_PREFIX) {
+            crate::window::dispatch_plugin_window_message(&win, &payload);
+        }
+    }
+}
+
+/// 启动 Windows 系统级消息监听线程（监听休眠/唤醒 WM_POWERBROADCAST、显示器/DPI/主题变化 WM_DISPLAYCHANGE & WM_SETTINGCHANGE）
+pub fn start_system_event_watchers(app: tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+            TranslateMessage, MSG, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_POWERBROADCAST,
+            WM_SETTINGCHANGE, WNDCLASSW,
+        };
+
+        const PBT_APMSUSPEND: usize = 0x0004;
+        const PBT_APMRESUMESUSPEND: usize = 0x0007;
+        const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
+        const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+        static WATCHER_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+        let _ = WATCHER_APP.set(app);
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if let Some(app_handle) = WATCHER_APP.get() {
+                match msg {
+                    WM_POWERBROADCAST => {
+                        let ev_name = match wparam {
+                            PBT_APMSUSPEND => Some("suspend"),
+                            PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => Some("resume"),
+                            PBT_APMPOWERSTATUSCHANGE => Some("power-status-change"),
+                            _ => None,
+                        };
+                        if let Some(ev) = ev_name {
+                            broadcast_system_event(
+                                app_handle,
+                                EVENT_POWER_EVENT,
+                                serde_json::json!({
+                                    "protocolVersion": 2,
+                                    "type": "lukit:power-event",
+                                    "event": ev,
+                                }),
+                            );
+                        }
+                    }
+                    WM_DISPLAYCHANGE => {
+                        broadcast_system_event(
+                            app_handle,
+                            EVENT_DISPLAY_CHANGED,
+                            serde_json::json!({
+                                "protocolVersion": 2,
+                                "type": "lukit:display-changed",
+                                "reason": "display-change",
+                            }),
+                        );
+                    }
+                    WM_DPICHANGED => {
+                        broadcast_system_event(
+                            app_handle,
+                            EVENT_DISPLAY_CHANGED,
+                            serde_json::json!({
+                                "protocolVersion": 2,
+                                "type": "lukit:display-changed",
+                                "reason": "dpi-change",
+                            }),
+                        );
+                    }
+                    WM_SETTINGCHANGE => {
+                        broadcast_system_event(
+                            app_handle,
+                            EVENT_DISPLAY_CHANGED,
+                            serde_json::json!({
+                                "protocolVersion": 2,
+                                "type": "lukit:display-changed",
+                                "reason": "setting-change",
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let _ = std::thread::Builder::new()
+            .name("lukit-system-events".into())
+            .spawn(move || {
+                let class_name: Vec<u16> = "LukitSystemEventWatcher\0".encode_utf16().collect();
+                let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                };
+                unsafe {
+                    RegisterClassW(&wc);
+                    // 使用隐藏顶层窗口（而非 HWND_MESSAGE），以便接收系统顶层广播 WM_DISPLAYCHANGE / WM_POWERBROADCAST / WM_SETTINGCHANGE
+                    let hwnd = CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        class_name.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        hinstance,
+                        std::ptr::null(),
+                    );
+                    if !hwnd.is_null() {
+                        let mut msg: MSG = std::mem::zeroed();
+                        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                }
+            });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+    }
+}

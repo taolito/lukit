@@ -562,6 +562,12 @@ off();
    });
    ```
 
+3. **显示器/主题/休眠联动与 Sidecar 失败自动重启（`v0.2.16`）**：
+   - `lukit.system.getTaskbarAppearance()`：读取 Windows 任务栏独立深浅色（`taskbarTheme`）、应用主题（`appsTheme`）、透明开关（`transparencyEnabled`）与系统强调色（`accentColor`），适配 Win11 混合主题。
+   - `lukit.onDisplayChange((ev) => ...)`：监听显示器热插拔、分辨率/DPI 或系统主题切换，及时重算任务栏贴合坐标并夹紧越界窗口。
+   - `lukit.onPowerEvent((ev) => ...)`：监听 `suspend` / `resume` / `power-status-change`，系统唤醒时重置网速差分基线以防假峰值。
+   - **Sidecar 自愈**：在 `lukit.sidecar.spawn({ args, restartPolicy: "on-failure" })` 或 `manifest.autostart.restartPolicy` 中开启 `"on-failure"`，Sidecar 异常崩溃时自动按 `1s / 2s / 4s` 指数退避重启（5 分钟内最多 3 次，超限熔断），并推送 `restarting` / `restarted` 事件；任务管理器会在插件内存 ≥ 300MB 或 CPU ≥ 25% 时给出琥珀色软告警。
+
 ## 10. 打包与发布到官方插件商店
 
 完成本地开发与验证后，请参考 **[插件商店发布指引](store-publishing.md)**，了解如何通过 GitHub Actions 一键发布并自动注册到 `taolito/lukit-store`，或如何手动提交注册 PR。
