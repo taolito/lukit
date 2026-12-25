@@ -811,7 +811,21 @@ pub fn invalidate_plugin_runtime(app: &AppHandle, plugin_id: &str) {
     }
 }
 
-/// 调整指定插件独立窗口的位置与尺寸（逻辑像素）
+/// 隐藏指定插件的独立窗口（保留 WebView 实例以便下次瞬时热复用，严格按插件前缀隔离）
+pub fn hide_plugin_window(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+) -> LukitResult<bool> {
+    let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    let label = win.label().to_string();
+    let _ = set_plugin_window_pinned(app, plugin_id, Some(&label), false);
+    emit_plugin_window_lifecycle(&win, &label, "hidden", "api");
+    win.hide()?;
+    Ok(true)
+}
+
+/// 调整指定插件独立窗口的位置与尺寸（逻辑像素；支持小尺寸贴图 24×24 起及跨多屏大画布 16384×8192）
 pub fn set_plugin_window_bounds(
     app: &AppHandle,
     plugin_id: &str,
@@ -821,28 +835,54 @@ pub fn set_plugin_window_bounds(
     width: Option<f64>,
     height: Option<f64>,
 ) -> LukitResult<PluginWindowInfo> {
-    validate_plugin_id(plugin_id)?;
-    let prefix = plugin_window_prefix(plugin_id);
-    let target_label = match label_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) if raw.starts_with(&prefix) => raw.to_string(),
-        Some(raw) => build_plugin_window_label(plugin_id, Some(raw)),
-        None => build_plugin_window_label(plugin_id, None),
+    let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    let scale = win
+        .scale_factor()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(1.0);
+
+    let next_size = if width.is_some() || height.is_some() {
+        let cur = win.outer_size().unwrap_or(PhysicalSize::new(320, 240));
+        let pw = width
+            .filter(|v| v.is_finite())
+            .map(|w| (w.clamp(24.0, 16384.0) * scale).round() as u32)
+            .unwrap_or(cur.width);
+        let ph = height
+            .filter(|v| v.is_finite())
+            .map(|h| (h.clamp(24.0, 8192.0) * scale).round() as u32)
+            .unwrap_or(cur.height);
+        Some((pw.max(24), ph.max(24)))
+    } else {
+        None
     };
 
-    let win = app
-        .get_webview_window(&target_label)
-        .ok_or_else(|| LukitError::InvalidPluginAction(format!("未找到插件窗口：{target_label}")))?;
+    let next_pos = if x.is_some() || y.is_some() {
+        let cur = win.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
+        let px = x
+            .filter(|v| v.is_finite())
+            .map(|lx| (lx * scale).round() as i32)
+            .unwrap_or(cur.x);
+        let py = y
+            .filter(|v| v.is_finite())
+            .map(|ly| (ly * scale).round() as i32)
+            .unwrap_or(cur.y);
+        Some((px, py))
+    } else {
+        None
+    };
 
-    let scale = win.scale_factor().unwrap_or(1.0);
-    if let (Some(w), Some(h)) = (width, height) {
-        let pw = (w.clamp(160.0, 3840.0) * scale).round() as u32;
-        let ph = (h.clamp(100.0, 2160.0) * scale).round() as u32;
-        win.set_size(Size::Physical(PhysicalSize::new(pw, ph)))?;
-    }
-    if let (Some(lx), Some(ly)) = (x, y) {
-        let px = (lx * scale).round() as i32;
-        let py = (ly * scale).round() as i32;
-        win.set_position(Position::Physical(PhysicalPosition::new(px, py)))?;
+    match (next_pos, next_size) {
+        (Some((px, py)), Some((pw, ph))) => {
+            apply_window_physical_bounds(&win, px, py, pw, ph);
+        }
+        (None, Some((pw, ph))) => {
+            win.set_size(Size::Physical(PhysicalSize::new(pw, ph)))?;
+        }
+        (Some((px, py)), None) => {
+            win.set_position(Position::Physical(PhysicalPosition::new(px, py)))?;
+        }
+        (None, None) => {}
     }
 
     Ok(snapshot_window_info(&win, "custom"))
@@ -922,8 +962,21 @@ pub fn toggle_plugin_window_for_manifest(
             );
             apply_window_physical_bounds(&existing, x, y, width, height);
         }
+        if let Some(exclude) = spec.exclude_from_capture {
+            let _ = apply_window_exclude_from_capture(&existing, exclude);
+        }
+        if let Some(ignore) = spec.ignore_cursor_events {
+            let _ = existing.set_ignore_cursor_events(ignore);
+        }
+        if let Some(opacity) = spec.opacity {
+            let _ = apply_window_opacity(&existing, opacity);
+        }
         mark_plugin_window_shown(&target_label, PLUGIN_WARM_BLUR_GRACE_MS);
-        force_activate_window(&existing);
+        if spec.focus.unwrap_or(true) {
+            force_activate_window(&existing);
+        } else {
+            show_window_no_activate(&existing);
+        }
         let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
         emit_plugin_window_lifecycle(&existing, &target_label, "shown", "toggle");
         return Ok(true);
@@ -969,10 +1022,10 @@ pub fn toggle_plugin_window_for_manifest(
         skip_taskbar: spec.skip_taskbar,
         reusable: spec.reusable,
         shadow: spec.shadow,
-        focus: None,
-        exclude_from_capture: None,
-        ignore_cursor_events: None,
-        opacity: None,
+        focus: spec.focus,
+        exclude_from_capture: spec.exclude_from_capture,
+        ignore_cursor_events: spec.ignore_cursor_events,
+        opacity: spec.opacity,
         max_windows: None,
     };
 

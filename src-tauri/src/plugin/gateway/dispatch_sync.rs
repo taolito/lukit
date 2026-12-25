@@ -22,9 +22,10 @@ use crate::sync::{
 };
 
 use super::system_io::{
-    attach_encoded_image, decode_image_base64_to_rgba, open_external_url,
+    attach_encoded_image, decode_image_base64_to_rgba, decode_png_bytes_to_rgba, open_external_url,
     parse_filters, parse_image_encoding, pick_open_file, pick_save_file, reveal_in_explorer,
-    strip_base64_prefix, write_bytes_atomic, ImageEncoding,
+    rgba_to_png_bytes_with_compression, strip_base64_prefix, write_bytes_atomic, ImageEncoding,
+    PngCompression,
 };
 use super::attachment::{
     handle_attachment_list_files, handle_attachment_read_file, handle_attachment_stat,
@@ -143,16 +144,35 @@ pub fn dispatch_plugin_action(
         }
         "clipboard.writeImage" => {
             verify_plugin_permission(paths, plugin_id, "clipboard.writeImage")?;
-            let raw = payload
-                .get("dataUrl")
-                .or_else(|| payload.get("base64"))
+            let (width, height, rgba) = if let Some(frame_id) = payload
+                .get("frameId")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    LukitError::InvalidPluginAction(
-                        "clipboard.writeImage 缺少 base64 或 dataUrl 参数".into(),
-                    )
-                })?;
-            let (width, height, rgba) = decode_image_base64_to_rgba(raw)?;
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
+                    .ok_or_else(|| {
+                        LukitError::InvalidPluginAction(format!(
+                            "未找到或已过期的截屏帧：{frame_id}"
+                        ))
+                    })?;
+                if frame.format == "raw_rgba" {
+                    (frame.width, frame.height, frame.bytes)
+                } else {
+                    decode_png_bytes_to_rgba(&frame.bytes)?
+                }
+            } else {
+                let raw = payload
+                    .get("dataUrl")
+                    .or_else(|| payload.get("base64"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        LukitError::InvalidPluginAction(
+                            "clipboard.writeImage 缺少 frameId、base64 或 dataUrl 参数".into(),
+                        )
+                    })?;
+                decode_image_base64_to_rgba(raw)?
+            };
             let mut clipboard =
                 arboard::Clipboard::new().map_err(|e| LukitError::Clipboard(e.to_string()))?;
             clipboard
@@ -204,11 +224,42 @@ pub fn dispatch_plugin_action(
             let title = payload.get("title").and_then(|v| v.as_str());
             let default_name = payload.get("defaultName").and_then(|v| v.as_str());
             let filters = parse_filters(&payload);
+            // 若传入 frameId，先在弹窗前校验帧存在性，避免用户选完路径才报错
+            let frame_opt = if let Some(frame_id) = payload
+                .get("frameId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(
+                    crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
+                        .ok_or_else(|| {
+                            LukitError::InvalidPluginAction(format!(
+                                "未找到或已过期的截屏帧：{frame_id}"
+                            ))
+                        })?,
+                )
+            } else {
+                None
+            };
             let Some(path) = pick_save_file(title, default_name, &filters)? else {
                 return Ok(json!({ "canceled": true }));
             };
             let mut written_bytes: usize = 0;
-            if let Some(b64_raw) = payload
+            if let Some(frame) = frame_opt {
+                let bytes = if frame.format == "raw_rgba" {
+                    rgba_to_png_bytes_with_compression(
+                        frame.width,
+                        frame.height,
+                        &frame.bytes,
+                        PngCompression::Balanced,
+                    )?
+                } else {
+                    frame.bytes
+                };
+                write_bytes_atomic(&path, &bytes)?;
+                written_bytes = bytes.len();
+            } else if let Some(b64_raw) = payload
                 .get("base64")
                 .or_else(|| payload.get("dataUrl"))
                 .and_then(|v| v.as_str())

@@ -439,7 +439,7 @@ wasm-pack build --target web --out-dir dist/pkg
 
 ### 9.2 高性能截图、贴图、离线 OCR 与录屏完整接入示例
 
-结合 Lukit v0.2.11 提供的三阶段宿主原语，Rust + WASM（可选 Sidecar）插件可完整实现 PixPin 级工作流：
+结合 Lukit v0.2.12 提供的三阶段宿主原语，Rust + WASM（可选 Sidecar）插件可完整实现 PixPin 级工作流（支持 Windows UI Automation 元素级吸附、`24×24` 至 `16384×8192` 贴图/跨屏尺寸、`window.hide({ label })` 热复用隐藏、`manifest.json` `windowMode` 静态声明 `focus` / `excludeFromCapture` / `ignoreCursorEvents` / `opacity`，以及 `clipboard.writeImage` / `dialog.saveFile` 的 `frameId` 零拷贝直写）：
 
 ```ts
 // 1. 零拷贝多屏截图 + 智能窗口/元素吸附
@@ -449,7 +449,12 @@ const [cap, winList] = await Promise.all([
 ]);
 // WASM 直接 fetch(cap.frameUrl) 获取原始 RGBA 像素上屏，0 Base64 往返
 const rawBuf = await (await fetch(cap.frameUrl!)).arrayBuffer();
-const elem = await lukit.screen.inspectElementAt(cursorX, cursorY);
+const elem = await lukit.screen.inspectElementAt(cursorX, cursorY); // elem.source === "uia" | "win32"
+// 若未编辑直接复制原图或另存为，也可直接传 frameId 零拷贝直写：
+// await lukit.clipboard.writeImage({ frameId: cap.frameId });
+// await lukit.dialog.saveFile({ defaultName: "capture.png", frameId: cap.frameId });
+// 截图完成后原地隐藏可复用遮罩窗，保留 WebView2 热态供下次秒开：
+// await lukit.window.hide({ label: "overlay" });
 
 // 2. 多开无焦点贴图窗（最多 16 个，截屏自动排除，支持原生拖拽与鼠标穿透）
 const pinWin = await lukit.window.open({

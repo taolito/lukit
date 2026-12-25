@@ -252,6 +252,18 @@ pub struct PluginWindowSpec {
     /// 是否启用原生窗口阴影（默认：非全屏且非透明窗口为 true，透明无边框窗口为 false 以避免 Windows 11 四角白边）
     #[serde(default)]
     pub shadow: Option<bool>,
+    /// 打开或唤起窗口时是否抢占系统焦点（默认 true；false 时无焦点弹出，适合贴图与取色器）
+    #[serde(default)]
+    pub focus: Option<bool>,
+    /// 是否将该窗口从系统截屏/录屏画面中排除（Windows SetWindowDisplayAffinity）
+    #[serde(default)]
+    pub exclude_from_capture: Option<bool>,
+    /// 是否启用鼠标事件穿透（点击/滚轮直达底层窗口）
+    #[serde(default)]
+    pub ignore_cursor_events: Option<bool>,
+    /// 窗口整体不透明度（0.05..=1.0）
+    #[serde(default)]
+    pub opacity: Option<f64>,
 }
 
 impl PluginWindowSpec {
@@ -281,6 +293,10 @@ impl PluginWindowSpec {
             skip_taskbar: None,
             reusable: None,
             shadow: None,
+            focus: None,
+            exclude_from_capture: None,
+            ignore_cursor_events: None,
+            opacity: None,
         }
     }
 }

@@ -188,6 +188,14 @@ export const PERMISSION_DESCRIPTIONS: Record<
     title: "屏幕截图",
     desc: "截取当前屏幕或指定区域图像用于扫码、识别或标注",
   },
+  "ocr.read": {
+    title: "本地离线 OCR 文字识别",
+    desc: "调用操作系统内置离线 OCR 引擎识别截图或图像中的文字与词级坐标（不上传云端）",
+  },
+  "input.simulate": {
+    title: "模拟受控滚轮输入（高权限）",
+    desc: "在长截图等场景下向指定光标位置发送受控鼠标滚轮事件以自动滚动页面",
+  },
   "notification.send": {
     title: "发送系统通知",
     desc: "通过操作系统通知中心向桌面推送原生系统通知",

@@ -1006,6 +1006,8 @@ pub(super) struct ElementRectInfo {
     pub process_name: String,
     pub bounds: window::DisplayRect,
     pub window_bounds: window::DisplayRect,
+    /// 探测来源："uia"（Windows UI Automation）或 "win32"（HWND 子控件回退）
+    pub source: String,
 }
 
 #[cfg(target_os = "windows")]
@@ -1183,7 +1185,102 @@ pub(super) fn list_desktop_windows(include_minimized: bool) -> Vec<DesktopWindow
     }
 }
 
-/// 探测指定物理屏幕坐标下的最深层可见子控件与所属顶层窗口矩形，供截图元素吸附使用
+#[cfg(target_os = "windows")]
+fn win_inspect_element_uia(
+    x: i32,
+    y: i32,
+    fallback_root_hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Option<ElementRectInfo> {
+    use windows::Win32::Foundation::POINT as WinPoint;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _guard = ComGuard(hr.is_ok());
+
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let elem = uia.ElementFromPoint(WinPoint { x, y }).ok()?;
+        let rect = elem.CurrentBoundingRectangle().ok()?;
+        let ew = rect.right.saturating_sub(rect.left);
+        let eh = rect.bottom.saturating_sub(rect.top);
+        if ew <= 0 || eh <= 0 {
+            return None;
+        }
+
+        let pid = elem
+            .CurrentProcessId()
+            .ok()
+            .filter(|p| *p > 0)
+            .map(|p| p as u32)
+            .unwrap_or(0);
+
+        let native_hwnd = elem
+            .CurrentNativeWindowHandle()
+            .ok()
+            .map(|h| h.0 as windows_sys::Win32::Foundation::HWND)
+            .filter(|h| !h.is_null());
+        let root_hwnd = if let Some(nh) = native_hwnd {
+            let root = GetAncestor(nh, GA_ROOT);
+            if root.is_null() { nh } else { root }
+        } else {
+            fallback_root_hwnd
+        };
+
+        let bounds = window::DisplayRect {
+            x: rect.left,
+            y: rect.top,
+            width: ew as u32,
+            height: eh as u32,
+        };
+        let window_bounds = if !root_hwnd.is_null() {
+            win_visible_rect(root_hwnd).unwrap_or(bounds)
+        } else {
+            bounds
+        };
+
+        let mut title = elem
+            .CurrentName()
+            .ok()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if title.is_empty() && !root_hwnd.is_null() {
+            title = win_read_window_text(root_hwnd);
+        }
+        let class_name = elem
+            .CurrentClassName()
+            .ok()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let hwnd_val = native_hwnd.unwrap_or(root_hwnd);
+
+        Some(ElementRectInfo {
+            hwnd: format!("0x{:x}", hwnd_val as usize),
+            title,
+            class_name,
+            process_name: win_read_process_name(pid),
+            bounds,
+            window_bounds,
+            source: "uia".to_string(),
+        })
+    }
+}
+
+/// 探测指定物理屏幕坐标下的最深层可见 UI 元素与所属顶层窗口矩形（Windows 优先 UI Automation，回退 Win32 子控件）
 pub(super) fn inspect_element_at(x: i32, y: i32) -> Option<ElementRectInfo> {
     #[cfg(target_os = "windows")]
     {
@@ -1197,13 +1294,23 @@ pub(super) fn inspect_element_at(x: i32, y: i32) -> Option<ElementRectInfo> {
         unsafe {
             let pt = POINT { x, y };
             let mut target = WindowFromPoint(pt);
+            let root_hwnd = if target.is_null() {
+                std::ptr::null_mut()
+            } else {
+                let root = GetAncestor(target, GA_ROOT);
+                if root.is_null() { target } else { root }
+            };
+
+            // 优先尝试 Windows UI Automation（支持 Chrome/Edge/Electron/VS Code/WebView2/WPF/UWP 元素级吸附）
+            if let Some(uia_info) = win_inspect_element_uia(x, y, root_hwnd) {
+                return Some(uia_info);
+            }
+
             if target.is_null() {
                 return None;
             }
-            let root = GetAncestor(target, GA_ROOT);
-            let root_hwnd = if root.is_null() { target } else { root };
 
-            // 向下探测最深层子控件
+            // 回退至 Win32 向下探测最深层子控件
             for _ in 0..8 {
                 let mut client_pt = pt;
                 if ScreenToClient(target, &mut client_pt) == 0 {
@@ -1245,6 +1352,7 @@ pub(super) fn inspect_element_at(x: i32, y: i32) -> Option<ElementRectInfo> {
                 process_name: win_read_process_name(pid),
                 bounds,
                 window_bounds,
+                source: "win32".to_string(),
             });
         }
     }

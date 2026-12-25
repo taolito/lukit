@@ -568,7 +568,9 @@ function createLukitClient(options = {}) {
                 from: from ?? getStandaloneBridge()?.__LUKIT_STANDALONE__?.label,
             }),
             list: () => invoke("window.list"),
-            hide: () => invoke("window.hide"),
+            hide: (opts) => invoke("window.hide", typeof opts === "string"
+                ? { label: opts, target: "plugin" }
+                : opts ?? {}),
             hideAndPaste: (payload) => invoke("window.hideAndPaste", payload),
             /** 动态调整当前停靠插件的宿主窗口高度（独立窗口模式下自动安全静默跳过） */
             setHeight(height, options) {

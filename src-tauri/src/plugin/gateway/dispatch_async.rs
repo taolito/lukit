@@ -448,8 +448,22 @@ pub async fn dispatch_plugin_action_async(
         }
         "window.hide" => {
             load_enabled_manifest(paths, plugin_id)?;
-            window::hide_launcher(app)?;
-            Ok(json!({ "ok": true }))
+            let label = payload
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target = payload
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| if label.is_some() { "plugin" } else { "main" });
+            if target == "plugin" {
+                window::hide_plugin_window(app, plugin_id, label)?;
+                Ok(json!({ "ok": true, "target": "plugin", "label": label }))
+            } else {
+                window::hide_launcher(app)?;
+                Ok(json!({ "ok": true, "target": "main" }))
+            }
         }
         "window.setPinned" => {
             load_enabled_manifest(paths, plugin_id)?;
@@ -524,6 +538,10 @@ pub async fn dispatch_plugin_action_async(
                 skip_taskbar: payload.get("skipTaskbar").and_then(|v| v.as_bool()),
                 reusable: payload.get("reusable").and_then(|v| v.as_bool()),
                 shadow: payload.get("shadow").and_then(|v| v.as_bool()),
+                focus: payload.get("focus").and_then(|v| v.as_bool()),
+                exclude_from_capture: payload.get("excludeFromCapture").and_then(|v| v.as_bool()),
+                ignore_cursor_events: payload.get("ignoreCursorEvents").and_then(|v| v.as_bool()),
+                opacity: payload.get("opacity").and_then(|v| v.as_f64()),
             };
             let key = crate::config::plugin_window_override_key(plugin_id, feature_code);
             let base_spec = feature_code

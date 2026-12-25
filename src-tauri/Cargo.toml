@@ -1,6 +1,6 @@
 [package]
 name = "lukit"
-version = "0.2.11"
+version = "0.2.12"
 description = "Lukit - Local-First Cross-Platform Launcher & Toolbox"
 edition = "2021"
 
@@ -54,6 +54,7 @@ windows = { version = "0.62.2", features = [
   "Win32_Graphics_Gdi",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
+  "Win32_UI_Accessibility",
   "Win32_UI_Shell",
   "Win32_UI_Shell_PropertiesSystem",
 ] }

@@ -148,6 +148,8 @@ export interface ElementRectInfo {
   processName: string;
   bounds: DisplayRect;
   windowBounds: DisplayRect;
+  /** 探测来源："uia"（Windows UI Automation）或 "win32"（HWND 子控件回退） */
+  source?: "uia" | "win32" | string;
 }
 
 export interface PluginWindowMessageEvent {
@@ -296,6 +298,8 @@ export interface SaveFileDialogOptions {
   title?: string;
   defaultName?: string;
   filters?: FileDialogFilter[];
+  /** 零拷贝截屏帧 ID（来自 screen.capture encoding:"frame"，若为 raw_rgba 宿主将自动编码为 PNG 写入） */
+  frameId?: string;
   /** 二进制数据（支持纯 Base64 或 data:*;base64, 前缀），由宿主原子写入 */
   base64?: string;
   dataUrl?: string;
@@ -674,7 +678,7 @@ export interface LukitPluginPermissionMap {
     result: ClipboardImageResult;
   };
   "clipboard.writeImage": {
-    args: { base64?: string; dataUrl?: string };
+    args: { frameId?: string; base64?: string; dataUrl?: string };
     result: { ok: boolean; width: number; height: number };
   };
   "clipboard.readFiles": {
@@ -748,7 +752,10 @@ export interface LukitPluginPermissionMap {
     result: { ok: boolean; targetLabel: string };
   };
   "window.list": { args: Record<string, never>; result: { items: PluginWindowInfo[] } };
-  "window.hide": { args: Record<string, never>; result: { ok: boolean } };
+  "window.hide": {
+    args: { label?: string; target?: "main" | "plugin" };
+    result: { ok: boolean; target?: "main" | "plugin"; label?: string | null };
+  };
   "window.hideAndPaste": {
     args: { text?: string; base64?: string; dataUrl?: string; delayMs?: number };
     result: { ok: boolean };
@@ -1549,7 +1556,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       read: () => invoke("clipboard.read"),
       write: (text: string) => invoke("clipboard.write", { text }),
       readImage: (opts?: ImageTransferOptions) => invoke("clipboard.readImage", opts),
-      writeImage: (payload: { base64?: string; dataUrl?: string }) =>
+      writeImage: (payload: { frameId?: string; base64?: string; dataUrl?: string }) =>
         invoke("clipboard.writeImage", payload),
       readFiles: () => invoke("clipboard.readFiles"),
       writeFiles: (paths: string[]) => invoke("clipboard.writeFiles", { paths }),
@@ -1641,7 +1648,13 @@ export function createLukitClient(options: LukitClientOptions = {}) {
           from: from ?? getStandaloneBridge()?.__LUKIT_STANDALONE__?.label,
         }),
       list: () => invoke("window.list"),
-      hide: () => invoke("window.hide"),
+      hide: (opts?: string | { label?: string; target?: "main" | "plugin" }) =>
+        invoke(
+          "window.hide",
+          typeof opts === "string"
+            ? { label: opts, target: "plugin" }
+            : opts ?? {}
+        ),
       hideAndPaste: (payload: {
         text?: string;
         base64?: string;

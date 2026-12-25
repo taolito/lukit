@@ -85,6 +85,18 @@ pub fn merge_plugin_window_spec(
     if ov.shadow.is_some() {
         merged.shadow = ov.shadow;
     }
+    if ov.focus.is_some() {
+        merged.focus = ov.focus;
+    }
+    if ov.exclude_from_capture.is_some() {
+        merged.exclude_from_capture = ov.exclude_from_capture;
+    }
+    if ov.ignore_cursor_events.is_some() {
+        merged.ignore_cursor_events = ov.ignore_cursor_events;
+    }
+    if ov.opacity.is_some() {
+        merged.opacity = ov.opacity;
+    }
     merged
 }
 
@@ -622,7 +634,7 @@ pub fn compute_plugin_window_rect_with_layout(
     let raw_w = if let Some(wp) = layout.width_percent.filter(|v| v.is_finite()) {
         ((safe_work_w as f64) * (wp.clamp(5.0, 100.0) / 100.0)).round() as u32
     } else if let Some(lw) = layout.width.filter(|v| v.is_finite()) {
-        (lw.clamp(160.0, 4096.0) * safe_scale).round() as u32
+        (lw.clamp(24.0, 16384.0) * safe_scale).round() as u32
     } else {
         default_w
     };
@@ -630,15 +642,29 @@ pub fn compute_plugin_window_rect_with_layout(
     let raw_h = if let Some(hp) = layout.height_percent.filter(|v| v.is_finite()) {
         ((safe_work_h as f64) * (hp.clamp(5.0, 100.0) / 100.0)).round() as u32
     } else if let Some(lh) = layout.height.filter(|v| v.is_finite()) {
-        (lh.clamp(100.0, 2160.0) * safe_scale).round() as u32
+        (lh.clamp(24.0, 8192.0) * safe_scale).round() as u32
     } else {
         default_h
     };
 
-    let max_w = if mode == "fullscreen-overlay" { mon_w.max(320) } else { safe_work_w };
-    let max_h = if mode == "fullscreen-overlay" { mon_h.max(240) } else { safe_work_h };
-    let w = raw_w.clamp(160, max_w);
-    let h = raw_h.clamp(100, max_h);
+    let min_w = (24.0 * safe_scale).round().max(24.0) as u32;
+    let min_h = (24.0 * safe_scale).round().max(24.0) as u32;
+    let max_w = if layout.width.is_some() {
+        (16384.0 * safe_scale).round() as u32
+    } else if mode == "fullscreen-overlay" {
+        mon_w.max(320)
+    } else {
+        safe_work_w
+    };
+    let max_h = if layout.height.is_some() {
+        (8192.0 * safe_scale).round() as u32
+    } else if mode == "fullscreen-overlay" {
+        mon_h.max(240)
+    } else {
+        safe_work_h
+    };
+    let w = raw_w.clamp(min_w, max_w.max(min_w));
+    let h = raw_h.clamp(min_h, max_h.max(min_h));
 
     let margin_px = (layout.margin.unwrap_or(0.0).clamp(0.0, 200.0) * safe_scale).round() as i32;
     let avail_w = (safe_work_w as i32 - w as i32).max(0);

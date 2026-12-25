@@ -39,6 +39,10 @@ export interface PluginWindowSpec {
   skipTaskbar?: boolean | null;
   reusable?: boolean | null;
   shadow?: boolean | null;
+  focus?: boolean | null;
+  excludeFromCapture?: boolean | null;
+  ignoreCursorEvents?: boolean | null;
+  opacity?: number | null;
 }
 
 export interface PluginSettingOption {
