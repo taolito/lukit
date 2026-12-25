@@ -1,3 +1,5 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+use crate::paths::LukitPaths;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -1252,4 +1254,346 @@ pub(super) fn inspect_element_at(x: i32, y: i32) -> Option<ElementRectInfo> {
         let _ = (x, y);
         None
     }
+}
+
+
+/// 跨平台模拟受控鼠标滚轮事件（供长截图自动滚动使用，需 input.simulate 权限）
+pub(super) fn simulate_mouse_wheel(
+    x: Option<i32>,
+    y: Option<i32>,
+    delta_y: i32,
+    delta_x: i32,
+) -> LukitResult<()> {
+    let dy = delta_y.clamp(-2400, 2400);
+    let dx = delta_x.clamp(-2400, 2400);
+    if dy == 0 && dx == 0 {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
+            MOUSEINPUT,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
+        unsafe {
+            if let (Some(px), Some(py)) = (x, y) {
+                let _ = SetCursorPos(px, py);
+            }
+            let mut inputs: Vec<INPUT> = Vec::with_capacity(2);
+            if dy != 0 {
+                inputs.push(INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: dy as u32,
+                            dwFlags: MOUSEEVENTF_WHEEL,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            if dx != 0 {
+                inputs.push(INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: dx as u32,
+                            dwFlags: MOUSEEVENTF_HWHEEL,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            let sent = SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+            if sent != inputs.len() as u32 {
+                return Err(LukitError::InvalidPluginAction(
+                    "模拟鼠标滚轮事件未能完整发送".into(),
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y, dy, dx);
+        Err(LukitError::InvalidPluginAction(
+            "当前平台暂不支持模拟鼠标滚轮注入".into(),
+        ))
+    }
+}
+
+/// 弹出原生系统文件夹选择框（用于授权目录静默保存）
+pub(super) fn pick_directory(title: Option<&str>) -> LukitResult<Option<PathBuf>> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+            FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        };
+
+        let _modal_guard = crate::window::enter_modal_dialog();
+        unsafe {
+            let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let need_uninit = co_hr.is_ok();
+            let result = (|| -> LukitResult<Option<PathBuf>> {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(|e| {
+                        LukitError::InvalidPluginAction(format!("创建系统目录选择框失败：{e}"))
+                    })?;
+                let opts = dialog.GetOptions().map_err(|e| {
+                    LukitError::InvalidPluginAction(format!("读取目录选择框选项失败：{e}"))
+                })?;
+                dialog
+                    .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                    .map_err(|e| {
+                        LukitError::InvalidPluginAction(format!("设置目录选择框选项失败：{e}"))
+                    })?;
+                if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+                    let _ = dialog.SetTitle(&HSTRING::from(t));
+                }
+                let owner = HWND(crate::window::active_dialog_owner_hwnd() as _);
+                if dialog.Show(Some(owner)).is_err() {
+                    return Ok(None);
+                }
+                let item = dialog.GetResult().map_err(|e| {
+                    LukitError::InvalidPluginAction(format!("读取所选目录失败：{e}"))
+                })?;
+                let raw = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(|e| {
+                    LukitError::InvalidPluginAction(format!("读取所选目录路径失败：{e}"))
+                })?;
+                let path_str = raw.to_string().unwrap_or_default();
+                windows::Win32::System::Com::CoTaskMemFree(Some(raw.0 as *const _));
+                if path_str.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(path_str)))
+                }
+            })();
+            if need_uninit {
+                CoUninitialize();
+            }
+            return result;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _modal_guard = crate::window::enter_modal_dialog();
+        let prompt = title.unwrap_or("选择保存目录").replace('"', "\\\"");
+        let script = format!("POSIX path of (choose folder with prompt \"{prompt}\")");
+        let out = Command::new("osascript").args(["-e", &script]).output()?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _modal_guard = crate::window::enter_modal_dialog();
+        let mut cmd = Command::new("zenity");
+        cmd.args(["--file-selection", "--directory"]);
+        if let Some(t) = title {
+            cmd.arg(format!("--title={t}"));
+        }
+        let out = cmd.output().map_err(|_| {
+            LukitError::InvalidPluginAction("Linux 目录选择框需要安装 zenity".into())
+        })?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
+    }
+
+    #[allow(unreachable_code)]
+    Ok(None)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AuthorizedDirEntry {
+    pub dir_id: String,
+    pub path: String,
+    pub name: String,
+    pub created_at: u64,
+}
+
+fn authorized_dirs_file(paths: &LukitPaths, plugin_id: &str) -> PathBuf {
+    paths.plugin_dir(plugin_id).join("authorized-dirs.json")
+}
+
+pub(super) fn list_authorized_dirs(
+    paths: &LukitPaths,
+    plugin_id: &str,
+) -> LukitResult<Vec<AuthorizedDirEntry>> {
+    let f = authorized_dirs_file(paths, plugin_id);
+    if !f.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&f)?;
+    let items: Vec<AuthorizedDirEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(items)
+}
+
+fn save_authorized_dirs(
+    paths: &LukitPaths,
+    plugin_id: &str,
+    items: &[AuthorizedDirEntry],
+) -> LukitResult<()> {
+    let f = authorized_dirs_file(paths, plugin_id);
+    let bytes = serde_json::to_vec_pretty(items)?;
+    write_bytes_atomic(&f, &bytes)
+}
+
+pub(super) fn register_authorized_dir(
+    paths: &LukitPaths,
+    plugin_id: &str,
+    dir: &Path,
+) -> LukitResult<AuthorizedDirEntry> {
+    let canonical = fs::canonicalize(dir).map_err(|e| {
+        LukitError::InvalidPluginAction(format!("授权目录无效或不存在：{e}"))
+    })?;
+    if !canonical.is_dir() {
+        return Err(LukitError::InvalidPluginAction("所选路径不是有效文件夹".into()));
+    }
+    let path_str = canonical.to_string_lossy().to_string();
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&path_str)
+        .to_string();
+    let mut items = list_authorized_dirs(paths, plugin_id)?;
+    if let Some(existing) = items.iter().find(|i| i.path == path_str) {
+        return Ok(existing.clone());
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let entry = AuthorizedDirEntry {
+        dir_id: format!("d{ts}"),
+        path: path_str,
+        name,
+        created_at: ts,
+    };
+    items.push(entry.clone());
+    if items.len() > 16 {
+        let excess = items.len() - 16;
+        items.drain(0..excess);
+    }
+    save_authorized_dirs(paths, plugin_id, &items)?;
+    Ok(entry)
+}
+
+pub(super) fn revoke_authorized_dir(
+    paths: &LukitPaths,
+    plugin_id: &str,
+    dir_id: &str,
+) -> LukitResult<bool> {
+    let mut items = list_authorized_dirs(paths, plugin_id)?;
+    let before = items.len();
+    items.retain(|i| i.dir_id != dir_id);
+    let removed = items.len() < before;
+    if removed {
+        save_authorized_dirs(paths, plugin_id, &items)?;
+    }
+    Ok(removed)
+}
+
+fn sanitize_single_file_name(raw: &str) -> LukitResult<String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.len() > 200
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(LukitError::InvalidPluginAction(
+            "文件名不合法：必须是单个安全文件名且不含路径分隔符".into(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+pub(super) fn write_file_in_authorized_dir(
+    paths: &LukitPaths,
+    plugin_id: &str,
+    dir_id: &str,
+    raw_file_name: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> LukitResult<(PathBuf, String, usize)> {
+    const MAX_WRITE_BYTES: usize = 50 * 1024 * 1024;
+    if bytes.len() > MAX_WRITE_BYTES {
+        return Err(LukitError::InvalidPluginAction(
+            "单次写入文件超过 50 MB 上限".into(),
+        ));
+    }
+    let items = list_authorized_dirs(paths, plugin_id)?;
+    let entry = items
+        .into_iter()
+        .find(|i| i.dir_id == dir_id)
+        .ok_or_else(|| {
+            LukitError::PermissionDenied {
+                plugin_id: plugin_id.to_string(),
+                permission: format!("fs.writeAuthorizedFile(unregistered dirId: {dir_id})"),
+            }
+        })?;
+    let dir_path = fs::canonicalize(&entry.path).map_err(|_| {
+        LukitError::InvalidPluginAction("已授权的保存目录已失效，请重新选择".into())
+    })?;
+    if !dir_path.is_dir() {
+        return Err(LukitError::InvalidPluginAction("已授权路径不是文件夹".into()));
+    }
+
+    let safe_name = sanitize_single_file_name(raw_file_name)?;
+    let mut final_name = safe_name.clone();
+    let mut target = dir_path.join(&final_name);
+    if !overwrite && target.exists() {
+        let stem = Path::new(&safe_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let ext = Path::new(&safe_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        for idx in 1..=999 {
+            let candidate_name = format!("{stem}_{idx}{ext}");
+            let candidate = dir_path.join(&candidate_name);
+            if !candidate.exists() {
+                final_name = candidate_name;
+                target = candidate;
+                break;
+            }
+        }
+    }
+    write_bytes_atomic(&target, bytes)?;
+    Ok((target, final_name, bytes.len()))
 }

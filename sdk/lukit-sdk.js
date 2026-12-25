@@ -39,6 +39,7 @@ function createLukitClient(options = {}) {
     const pinnedListeners = new Set();
     const clipboardChangedListeners = new Set();
     const windowMessageListeners = new Set();
+    const sidecarEventListeners = new Set();
     const postToHost = (payload) => {
         window.parent.postMessage({ protocolVersion: LUKIT_PROTOCOL_VERSION, ...payload }, "*");
     };
@@ -162,6 +163,18 @@ function createLukitClient(options = {}) {
                 payload: msg.payload,
             };
             windowMessageListeners.forEach((fn) => fn(wmEvent));
+            return;
+        }
+        if (msg.type === "lukit:sidecar-event") {
+            const scEvent = {
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+                sessionId: typeof msg.sessionId === "string" ? msg.sessionId : "",
+                event: msg.event === "stderr" || msg.event === "exit" ? msg.event : "stdout",
+                data: typeof msg.data === "string" ? msg.data : undefined,
+                json: msg.json,
+                code: typeof msg.code === "number" ? msg.code : null,
+            };
+            sidecarEventListeners.forEach((fn) => fn(scEvent));
             return;
         }
         if (msg.type === "lukit:input-keydown" && typeof msg.key === "string") {
@@ -372,6 +385,11 @@ function createLukitClient(options = {}) {
             windowMessageListeners.add(listener);
             return () => windowMessageListeners.delete(listener);
         },
+        /** 订阅流式长驻 Sidecar 进程推送的 stdout / stderr / exit 事件 */
+        onSidecarEvent(listener) {
+            sidecarEventListeners.add(listener);
+            return () => sidecarEventListeners.delete(listener);
+        },
         /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
         input: {
             /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
@@ -492,6 +510,7 @@ function createLukitClient(options = {}) {
             pinnedListeners.clear();
             clipboardChangedListeners.clear();
             windowMessageListeners.clear();
+            sidecarEventListeners.clear();
         },
         clipboard: {
             read: () => invoke("clipboard.read"),
@@ -637,12 +656,28 @@ function createLukitClient(options = {}) {
             delete: (key) => invoke("secrets.delete", { key }),
             get: (key) => invoke("secrets.get", { key }),
         },
+        ocr: {
+            recognize: (opts) => invoke("ocr.recognize", opts),
+        },
+        mouse: {
+            sendWheel: (opts) => invoke("input.sendWheel", opts),
+        },
         sidecar: {
             invoke: (method, params) => invoke("sidecar.invoke", { method, params }),
+            spawn: (opts) => invoke("sidecar.spawn", opts ?? {}),
+            send: (sessionId, payload) => invoke("sidecar.send", typeof payload === "string"
+                ? { sessionId, data: payload }
+                : { sessionId, json: payload }),
+            kill: (sessionId) => invoke("sidecar.kill", sessionId ? { sessionId } : {}),
+            list: () => invoke("sidecar.list"),
         },
         fs: {
             read: () => invoke("fs.read"),
             write: (data) => invoke("fs.write", { data }),
+            pickDirectory: (title) => invoke("fs.pickDirectory", title ? { title } : {}),
+            listAuthorizedDirs: () => invoke("fs.listAuthorizedDirs"),
+            revokeDirectory: (dirId) => invoke("fs.revokeDirectory", { dirId }),
+            writeAuthorizedFile: (opts) => invoke("fs.writeAuthorizedFile", opts),
         },
         sync: {
             read: () => invoke("sync.read"),

@@ -1,4 +1,12 @@
-use super::system_io::{capture_screen_raw_rgba_bytes, inspect_element_at, list_desktop_windows, parse_capture_format, CaptureFormat};
+use std::fs;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+use super::system_io::{decode_png_bytes_to_rgba, rgba_to_png_bytes_with_compression, strip_base64_prefix};
+use super::ocr;
+use super::system_io::{
+    capture_screen_raw_rgba_bytes, inspect_element_at, list_authorized_dirs, list_desktop_windows,
+    parse_capture_format, pick_directory, register_authorized_dir, revoke_authorized_dir,
+    simulate_mouse_wheel, write_file_in_authorized_dir, CaptureFormat,
+};
 use std::borrow::Cow;
 use std::time::Duration;
 
@@ -1074,6 +1082,276 @@ pub async fn dispatch_plugin_action_async(
                 .await
                 .map_err(|e| LukitError::InvalidPluginAction(format!("元素探测任务异常：{e}")))?;
             Ok(json!({ "element": element }))
+        }
+        "ocr.recognize" => {
+            verify_plugin_permission(paths, plugin_id, "ocr.read")?;
+            let lang = payload
+                .get("lang")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            // 支持四种输入来源：零拷贝 frameId | 私有 Blob blobKey | base64 | dataUrl
+            let (width, height, rgba) = if let Some(frame_id) = payload
+                .get("frameId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
+                    .ok_or_else(|| {
+                        LukitError::InvalidPluginAction(format!(
+                            "未找到或已过期的截屏帧：{frame_id}"
+                        ))
+                    })?;
+                if frame.format == "raw_rgba" {
+                    (frame.width, frame.height, frame.bytes)
+                } else {
+                    decode_png_bytes_to_rgba(&frame.bytes)?
+                }
+            } else if let Some(blob_key) = payload
+                .get("blobKey")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                verify_plugin_permission(paths, plugin_id, "storage.read")?;
+                validate_blob_key(blob_key)?;
+                let blob_path = paths.plugin_blobs_dir(plugin_id).join(blob_key);
+                let bytes = fs::read(&blob_path).map_err(|_| {
+                    LukitError::InvalidPluginAction(format!("未找到指定 Blob：{blob_key}"))
+                })?;
+                decode_png_bytes_to_rgba(&bytes)?
+            } else if let Some(raw_b64) = payload
+                .get("dataUrl")
+                .or_else(|| payload.get("base64"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                let clean = strip_base64_prefix(raw_b64);
+                let bytes = BASE64_STANDARD.decode(clean).map_err(|e| {
+                    LukitError::InvalidPluginAction(format!("OCR 图片 Base64 解码失败：{e}"))
+                })?;
+                decode_png_bytes_to_rgba(&bytes)?
+            } else {
+                return Err(LukitError::InvalidPluginAction(
+                    "ocr.recognize 必须传入 frameId、blobKey、base64 或 dataUrl 之一".into(),
+                ));
+            };
+
+            let res = tauri::async_runtime::spawn_blocking(move || {
+                ocr::recognize_rgba(width, height, &rgba, lang.as_deref())
+            })
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("OCR 后台任务异常：{e}")))??;
+            Ok(serde_json::to_value(res)?)
+        }
+        "input.sendWheel" => {
+            verify_plugin_permission(paths, plugin_id, "input.simulate")?;
+            let x = payload.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
+            let y = payload.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+            let delta_y = payload
+                .get("deltaY")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let delta_x = payload
+                .get("deltaX")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            tauri::async_runtime::spawn_blocking(move || simulate_mouse_wheel(x, y, delta_y, delta_x))
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("滚轮注入任务异常：{e}")))??;
+            Ok(json!({ "ok": true, "deltaY": delta_y, "deltaX": delta_x }))
+        }
+        "fs.pickDirectory" => {
+            let manifest = load_enabled_manifest(paths, plugin_id)?;
+            let allowed = manifest
+                .permissions
+                .iter()
+                .any(|p| p == "dialog.saveFile" || p == "fs.write");
+            if !allowed {
+                return Err(LukitError::PermissionDenied {
+                    plugin_id: plugin_id.to_string(),
+                    permission: "fs.write".to_string(),
+                });
+            }
+            let title = payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let picked = tauri::async_runtime::spawn_blocking(move || pick_directory(title.as_deref()))
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("目录选择框异常：{e}")))??;
+            match picked {
+                Some(dir) => {
+                    let entry = register_authorized_dir(paths, plugin_id, &dir)?;
+                    Ok(json!({
+                        "canceled": false,
+                        "dirId": entry.dir_id,
+                        "path": entry.path,
+                        "name": entry.name,
+                        "createdAt": entry.created_at,
+                    }))
+                }
+                None => Ok(json!({ "canceled": true })),
+            }
+        }
+        "fs.listAuthorizedDirs" => {
+            let manifest = load_enabled_manifest(paths, plugin_id)?;
+            let allowed = manifest
+                .permissions
+                .iter()
+                .any(|p| p == "fs.read" || p == "fs.write");
+            if !allowed {
+                return Err(LukitError::PermissionDenied {
+                    plugin_id: plugin_id.to_string(),
+                    permission: "fs.read".to_string(),
+                });
+            }
+            let items = list_authorized_dirs(paths, plugin_id)?;
+            Ok(json!({ "items": items }))
+        }
+        "fs.revokeDirectory" => {
+            verify_plugin_permission(paths, plugin_id, "fs.write")?;
+            let dir_id = payload
+                .get("dirId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| LukitError::InvalidPluginAction("fs.revokeDirectory 缺少 dirId".into()))?;
+            let revoked = revoke_authorized_dir(paths, plugin_id, dir_id)?;
+            Ok(json!({ "ok": true, "revoked": revoked }))
+        }
+        "fs.writeAuthorizedFile" => {
+            verify_plugin_permission(paths, plugin_id, "fs.write")?;
+            let dir_id = payload
+                .get("dirId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| LukitError::InvalidPluginAction("fs.writeAuthorizedFile 缺少 dirId".into()))?;
+            let file_name = payload
+                .get("fileName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| LukitError::InvalidPluginAction("fs.writeAuthorizedFile 缺少 fileName".into()))?;
+            let overwrite = payload
+                .get("overwrite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let bytes: Vec<u8> = if let Some(frame_id) = payload
+                .get("frameId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
+                    .ok_or_else(|| {
+                        LukitError::InvalidPluginAction(format!("未找到或已过期的截屏帧：{frame_id}"))
+                    })?;
+                if frame.format == "raw_rgba" {
+                    rgba_to_png_bytes_with_compression(
+                        frame.width,
+                        frame.height,
+                        &frame.bytes,
+                        PngCompression::Balanced,
+                    )?
+                } else {
+                    frame.bytes
+                }
+            } else if let Some(raw_b64) = payload
+                .get("dataUrl")
+                .or_else(|| payload.get("base64"))
+                .and_then(|v| v.as_str())
+            {
+                let clean = strip_base64_prefix(raw_b64);
+                BASE64_STANDARD.decode(clean).map_err(|e| {
+                    LukitError::InvalidPluginAction(format!("Base64 解码失败：{e}"))
+                })?
+            } else if let Some(text) = payload.get("text").and_then(|v| v.as_str()) {
+                text.as_bytes().to_vec()
+            } else {
+                return Err(LukitError::InvalidPluginAction(
+                    "fs.writeAuthorizedFile 必须传入 frameId、base64、dataUrl 或 text".into(),
+                ));
+            };
+
+            let (path, final_name, written) = write_file_in_authorized_dir(
+                paths,
+                plugin_id,
+                dir_id,
+                file_name,
+                &bytes,
+                overwrite,
+            )?;
+            Ok(json!({
+                "ok": true,
+                "path": path.to_string_lossy(),
+                "fileName": final_name,
+                "bytesWritten": written,
+            }))
+        }
+        "sidecar.spawn" => {
+            let manifest = verify_plugin_permission(paths, plugin_id, "sidecar.exec")?;
+            let spec = manifest.sidecar.ok_or_else(|| {
+                LukitError::InvalidPluginAction("该插件未在 manifest.json 中声明 sidecar".into())
+            })?;
+            let args: Vec<String> = payload
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env_map: std::collections::HashMap<String, String> = payload
+                .get("env")
+                .and_then(|v| v.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let info = crate::plugin::sidecar_sessions::spawn_sidecar_session(
+                app, paths, plugin_id, &spec, &args, &env_map,
+            )?;
+            Ok(serde_json::to_value(info)?)
+        }
+        "sidecar.send" => {
+            verify_plugin_permission(paths, plugin_id, "sidecar.exec")?;
+            let session_id = payload
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| LukitError::InvalidPluginAction("sidecar.send 缺少 sessionId".into()))?;
+            let line = if let Some(s) = payload.get("data").and_then(|v| v.as_str()) {
+                s.to_string()
+            } else if let Some(j) = payload.get("json") {
+                serde_json::to_string(j)?
+            } else {
+                return Err(LukitError::InvalidPluginAction(
+                    "sidecar.send 必须传入 data 或 json".into(),
+                ));
+            };
+            crate::plugin::sidecar_sessions::send_sidecar_session(plugin_id, session_id, &line)?;
+            Ok(json!({ "ok": true, "sessionId": session_id }))
+        }
+        "sidecar.kill" => {
+            verify_plugin_permission(paths, plugin_id, "sidecar.exec")?;
+            let session_id = payload.get("sessionId").and_then(|v| v.as_str());
+            let killed = crate::plugin::sidecar_sessions::kill_sidecar_sessions(plugin_id, session_id);
+            Ok(json!({ "ok": true, "killed": killed }))
+        }
+        "sidecar.list" => {
+            verify_plugin_permission(paths, plugin_id, "sidecar.exec")?;
+            let items = crate::plugin::sidecar_sessions::list_sidecar_sessions(plugin_id);
+            Ok(json!({ "items": items }))
         }
         _ => dispatch_plugin_action(paths, plugin_id, action, payload),
     }

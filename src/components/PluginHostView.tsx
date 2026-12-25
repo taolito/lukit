@@ -742,6 +742,44 @@ export const PluginHostView = forwardRef<
   }, [canReadClipboardHistory]);
 
   useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    listen<{
+      pluginId?: string;
+      sessionId?: string;
+      event?: string;
+      data?: string;
+      json?: unknown;
+      code?: number | null;
+    }>("lukit://sidecar-event", (event) => {
+      if (!loadedRef.current) return;
+      const payload = event.payload ?? {};
+      if (payload.pluginId && payload.pluginId !== session.pluginId) return;
+      postToSandbox({
+        type: "lukit:sidecar-event",
+        pluginId: payload.pluginId ?? session.pluginId,
+        sessionId: payload.sessionId ?? "",
+        event: payload.event ?? "stdout",
+        data: payload.data,
+        json: payload.json,
+        code: payload.code ?? null,
+      });
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [session.pluginId]);
+
+  useEffect(() => {
     if (!loadedRef.current) return;
     postToSandbox({ type: "lukit:theme", ...getThemeInfo() });
   }, [resolvedTheme, material]);

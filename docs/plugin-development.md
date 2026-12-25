@@ -387,12 +387,14 @@ await lukit.window.open({
 | `dialog.openFile` / `dialog.saveFile` | `lukit.dialog.openFile / saveFile` | 调用系统原生打开/保存文件对话框 |
 | `shell.openExternal` / `shell.revealInExplorer` | `lukit.shell.openExternal / revealInExplorer` | 打开外部链接或在文件管理器中定位文件 |
 | `http.fetch:<domain>` | `lukit.http.fetch` | 经由宿主向白名单域名发起受控 HTTP 请求（绕过 CORS） |
-| `fs.read` / `fs.write` | `lukit.fs.read / write` | 读写本插件目录内 `data.json` |
+| `fs.read` / `fs.write` | `lukit.fs.read / write / pickDirectory / listAuthorizedDirs / revokeDirectory / writeAuthorizedFile` | 读写本插件 `data.json`，以及向用户一次性授权的本地目录静默原子写入文件（支持 `frameId` 直落盘） |
+| `ocr.read` | `lukit.ocr.recognize` | 调用系统原生离线 OCR 引擎（Windows 10/11 `Windows.Media.Ocr`），支持 `frameId` 零拷贝输入并返回行/词级像素坐标框 |
+| `input.simulate` | `lukit.mouse.sendWheel` | 向指定物理坐标注入受控鼠标滚轮事件（单次上限 ±2400，供长截图自动滚动使用） |
 | `storage.read` / `storage.write` | `lukit.storage.writeBlob / readBlob / deleteBlob / listBlobs` | 存取本插件二进制 Blob（限 50 MB） |
 | `sync.read` / `sync.write` | `lukit.sync.read / write / delete / quota` | 读写参与 WebDAV 三方合并同步的 `sync-data.json` |
 | `secrets.use` / `secrets.manage` / `secrets.read` | `lukit.secrets.requestInput / list / get / delete` | 使用宿主隔离加密凭证库保存 API Key 等敏感信息 |
 | `crypto.encrypt` / `crypto.decrypt` | `lukit.crypto.encrypt / decrypt` | 使用用户主密钥执行 AES-256-GCM 加解密 |
-| `sidecar.exec` | `lukit.sidecar.invoke` | 调用 `bin/` 下声明的原生 Sidecar 扩展 |
+| `sidecar.exec` | `lukit.sidecar.invoke / spawn / send / kill / list` + `lukit.onSidecarEvent` | 单次 JSON-RPC 调用或长驻流式双向 JSON-Lines 会话（单插件最多 2 个活跃进程，插件卸载/停用自动终止） |
 | `notification.send` | `lukit.notification.send` | 向操作系统通知中心推送原生系统通知（支持 `title` / `body` / `subtitle` / `silent` / `tag` / `group` / `level`，内置防刷屏限流） |
 | `theme.get` / `ui.notify` | `lukit.theme.get` / `lukit.ui.notify` | 获取当前主题与材质信息；`ui.notify` 作为兼容别名自动转发至操作系统原生通知 |
 
@@ -434,6 +436,64 @@ wasm-pack build --target web --out-dir dist/pkg
 ```
 
 > 若使用 Leptos、Dioxus、Yew 等纯 Rust 前端框架，通过 Trunk 构建为静态产物（`index.html` + `.js` + `.wasm`）放入插件包根目录即可直接运行；如需调用宿主 SDK，可通过 `wasm-bindgen` 绑定 `window.LukitSDK`。
+
+### 9.2 高性能截图、贴图、离线 OCR 与录屏完整接入示例
+
+结合 Lukit v0.2.11 提供的三阶段宿主原语，Rust + WASM（可选 Sidecar）插件可完整实现 PixPin 级工作流：
+
+```ts
+// 1. 零拷贝多屏截图 + 智能窗口/元素吸附
+const [cap, winList] = await Promise.all([
+  lukit.screen.capture({ target: "virtual", format: "raw_rgba", encoding: "frame" }),
+  lukit.screen.listWindows(),
+]);
+// WASM 直接 fetch(cap.frameUrl) 获取原始 RGBA 像素上屏，0 Base64 往返
+const rawBuf = await (await fetch(cap.frameUrl!)).arrayBuffer();
+const elem = await lukit.screen.inspectElementAt(cursorX, cursorY);
+
+// 2. 多开无焦点贴图窗（最多 16 个，截屏自动排除，支持原生拖拽与鼠标穿透）
+const pinWin = await lukit.window.open({
+  pageId: "pin",
+  instanceId: `pin-${Date.now()}`,
+  mode: "custom",
+  transparent: true,
+  decorations: false,
+  alwaysOnTop: true,
+  focus: false,
+  excludeFromCapture: true,
+  x: 200,
+  y: 160,
+  width: 480,
+  height: 320,
+});
+await lukit.window.postMessage(pinWin.label, { frameId: cap.frameId, frameUrl: cap.frameUrl });
+
+// 3. 离线 OCR（直接复用 frameId，返回带词级坐标框的结构化结果供贴图划词）
+const ocr = await lukit.ocr.recognize({ frameId: cap.frameId });
+
+// 4. 授权目录一键静默保存（用户只需选一次目录，后续免弹窗直接落盘）
+const picked = await lukit.fs.pickDirectory("选择截图默认保存目录");
+if (!picked.canceled && picked.dirId) {
+  await lukit.fs.writeAuthorizedFile({
+    dirId: picked.dirId,
+    fileName: `Lukit_${Date.now()}.png`,
+    frameId: cap.frameId,
+  });
+}
+
+// 5. 长驻流式 Sidecar（用于 MP4/GIF/WebP 区域录屏等长生命周期任务）
+const off = lukit.onSidecarEvent((ev) => {
+  if (ev.event === "stdout" && ev.json) {
+    console.log("recorder status:", ev.json);
+  }
+});
+const { sessionId } = await lukit.sidecar.spawn({ args: ["--mode", "record"] });
+await lukit.sidecar.send(sessionId, { cmd: "start", fps: 30, region: { x: 0, y: 0, width: 1280, height: 720 } });
+// 停止录制并回收资源
+await lukit.sidecar.send(sessionId, { cmd: "stop" });
+await lukit.screen.releaseFrame({ frameId: cap.frameId });
+off();
+```
 
 ## 10. 打包与发布到官方插件商店
 

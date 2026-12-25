@@ -1,6 +1,6 @@
 [package]
 name = "lukit"
-version = "0.2.10"
+version = "0.2.11"
 description = "Lukit - Local-First Cross-Platform Launcher & Toolbox"
 edition = "2021"
 
@@ -44,6 +44,11 @@ plist = "1"
 webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = [
   "Data_Xml_Dom",
+  "Foundation",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
   "UI_Notifications",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

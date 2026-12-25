@@ -157,6 +157,91 @@ export interface PluginWindowMessageEvent {
   payload: unknown;
 }
 
+export interface OcrWord {
+  text: string;
+  bounds: DisplayRect;
+}
+
+export interface OcrLine {
+  text: string;
+  bounds: DisplayRect;
+  words: OcrWord[];
+}
+
+export interface OcrRecognizeOptions {
+  /** 来自 screen.capture({ encoding: "frame" }) 的零拷贝帧 ID（推荐） */
+  frameId?: string;
+  /** 来自插件私有 Blob 存储的键名（需同时声明 storage.read） */
+  blobKey?: string;
+  base64?: string;
+  dataUrl?: string;
+  /** 可选 BCP-47 语言标签（如 "zh-Hans-CN"、"en-US"、"ja"），默认使用系统语言列表 */
+  lang?: string;
+}
+
+export interface OcrResult {
+  text: string;
+  language: string;
+  textAngle: number | null;
+  width: number;
+  height: number;
+  lines: OcrLine[];
+}
+
+export interface AuthorizedDirEntry {
+  dirId: string;
+  path: string;
+  name: string;
+  createdAt: number;
+}
+
+export interface PickDirectoryResult {
+  canceled: boolean;
+  dirId?: string;
+  path?: string;
+  name?: string;
+  createdAt?: number;
+}
+
+export interface WriteAuthorizedFileOptions {
+  dirId: string;
+  fileName: string;
+  /** 直接将零拷贝截屏帧编码/落盘（推荐） */
+  frameId?: string;
+  base64?: string;
+  dataUrl?: string;
+  text?: string;
+  /** 同名文件是否覆盖（默认 false，自动追加 _1/_2 后缀防覆盖） */
+  overwrite?: boolean;
+}
+
+export interface WriteAuthorizedFileResult {
+  ok: boolean;
+  path: string;
+  fileName: string;
+  bytesWritten: number;
+}
+
+export interface SidecarSpawnOptions {
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+export interface SidecarSessionInfo {
+  sessionId: string;
+  pid: number;
+  startedAtMs: number;
+}
+
+export interface SidecarStreamEvent {
+  pluginId: string | null;
+  sessionId: string;
+  event: "stdout" | "stderr" | "exit";
+  data?: string;
+  json?: unknown;
+  code?: number | null;
+}
+
 export interface AttachmentFileMeta {
   index: number;
   path: string;
@@ -805,6 +890,46 @@ export interface LukitPluginPermissionMap {
     args: SidecarInvokeOptions;
     result: unknown;
   };
+  "sidecar.spawn": {
+    args: SidecarSpawnOptions;
+    result: SidecarSessionInfo;
+  };
+  "sidecar.send": {
+    args: { sessionId: string; data?: string; json?: unknown };
+    result: { ok: boolean; sessionId: string };
+  };
+  "sidecar.kill": {
+    args: { sessionId?: string };
+    result: { ok: boolean; killed: number };
+  };
+  "sidecar.list": {
+    args: Record<string, never>;
+    result: { items: SidecarSessionInfo[] };
+  };
+  "ocr.recognize": {
+    args: OcrRecognizeOptions;
+    result: OcrResult;
+  };
+  "input.sendWheel": {
+    args: { x?: number; y?: number; deltaY: number; deltaX?: number };
+    result: { ok: boolean; deltaY: number; deltaX: number };
+  };
+  "fs.pickDirectory": {
+    args: { title?: string };
+    result: PickDirectoryResult;
+  };
+  "fs.listAuthorizedDirs": {
+    args: Record<string, never>;
+    result: { items: AuthorizedDirEntry[] };
+  };
+  "fs.revokeDirectory": {
+    args: { dirId: string };
+    result: { ok: boolean; revoked: boolean };
+  };
+  "fs.writeAuthorizedFile": {
+    args: WriteAuthorizedFileOptions;
+    result: WriteAuthorizedFileResult;
+  };
 
   // === 配置、同步与加密 ===
   "fs.read": { args: Record<string, never>; result: Record<string, unknown> };
@@ -881,6 +1006,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
   const pinnedListeners = new Set<(event: HostPinnedChangedEvent) => void>();
   const clipboardChangedListeners = new Set<(event: HostClipboardChangedEvent) => void>();
   const windowMessageListeners = new Set<(event: PluginWindowMessageEvent) => void>();
+  const sidecarEventListeners = new Set<(event: SidecarStreamEvent) => void>();
 
   const postToHost = (payload: Record<string, unknown>) => {
     window.parent.postMessage(
@@ -1023,6 +1149,20 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         payload: msg.payload,
       };
       windowMessageListeners.forEach((fn) => fn(wmEvent));
+      return;
+    }
+
+    if (msg.type === "lukit:sidecar-event") {
+      const scEvent: SidecarStreamEvent = {
+        pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
+        sessionId: typeof msg.sessionId === "string" ? msg.sessionId : "",
+        event:
+          msg.event === "stderr" || msg.event === "exit" ? msg.event : "stdout",
+        data: typeof msg.data === "string" ? msg.data : undefined,
+        json: msg.json,
+        code: typeof msg.code === "number" ? msg.code : null,
+      };
+      sidecarEventListeners.forEach((fn) => fn(scEvent));
       return;
     }
 
@@ -1282,6 +1422,12 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       return () => windowMessageListeners.delete(listener);
     },
 
+    /** 订阅流式长驻 Sidecar 进程推送的 stdout / stderr / exit 事件 */
+    onSidecarEvent(listener: (event: SidecarStreamEvent) => void): () => void {
+      sidecarEventListeners.add(listener);
+      return () => sidecarEventListeners.delete(listener);
+    },
+
     /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
     input: {
       /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
@@ -1396,6 +1542,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       pinnedListeners.clear();
       clipboardChangedListeners.clear();
       windowMessageListeners.clear();
+      sidecarEventListeners.clear();
     },
 
     clipboard: {
@@ -1611,14 +1758,45 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       get: (key: string) => invoke("secrets.get", { key }),
     },
 
+    ocr: {
+      recognize: (opts: OcrRecognizeOptions) => invoke("ocr.recognize", opts),
+    },
+
+    mouse: {
+      sendWheel: (opts: {
+        x?: number;
+        y?: number;
+        deltaY: number;
+        deltaX?: number;
+      }) => invoke("input.sendWheel", opts),
+    },
+
     sidecar: {
       invoke: <T = unknown>(method: string, params?: Record<string, unknown>) =>
         invoke("sidecar.invoke", { method, params }) as Promise<T>,
+      spawn: (opts?: SidecarSpawnOptions) => invoke("sidecar.spawn", opts ?? {}),
+      send: (sessionId: string, payload: string | Record<string, unknown>) =>
+        invoke(
+          "sidecar.send",
+          typeof payload === "string"
+            ? { sessionId, data: payload }
+            : { sessionId, json: payload }
+        ),
+      kill: (sessionId?: string) =>
+        invoke("sidecar.kill", sessionId ? { sessionId } : {}),
+      list: () => invoke("sidecar.list"),
     },
 
     fs: {
       read: () => invoke("fs.read"),
       write: (data: Record<string, unknown>) => invoke("fs.write", { data }),
+      pickDirectory: (title?: string) =>
+        invoke("fs.pickDirectory", title ? { title } : {}),
+      listAuthorizedDirs: () => invoke("fs.listAuthorizedDirs"),
+      revokeDirectory: (dirId: string) =>
+        invoke("fs.revokeDirectory", { dirId }),
+      writeAuthorizedFile: (opts: WriteAuthorizedFileOptions) =>
+        invoke("fs.writeAuthorizedFile", opts),
     },
 
     sync: {

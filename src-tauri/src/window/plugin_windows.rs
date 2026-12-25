@@ -804,6 +804,8 @@ pub fn close_plugin_windows(
 /// 插件安装、覆盖升级、停用或卸载时，销毁该插件已复用的独立窗口并通知主窗口清理 LRU 保活池
 pub fn invalidate_plugin_runtime(app: &AppHandle, plugin_id: &str) {
     let _ = close_plugin_windows(app, plugin_id, None);
+    let _ = crate::plugin::capture_frames::release_capture_frame(plugin_id, None);
+    let _ = crate::plugin::sidecar_sessions::kill_sidecar_sessions(plugin_id, None);
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.emit(EVENT_PLUGIN_INVALIDATED, plugin_id);
     }
