@@ -183,8 +183,15 @@ pub fn spawn_sidecar_session(
     let bin_dir = paths.plugin_bin_dir(plugin_id);
     let canonical_bin_dir = fs::canonicalize(&bin_dir)
         .map_err(|_| LukitError::InvalidPluginAction("插件 bin 目录不存在".into()))?;
-    let entry_path = fs::canonicalize(bin_dir.join(&spec.entry)).map_err(|_| {
-        LukitError::InvalidPluginAction(format!("Sidecar 可执行文件不存在：{}", spec.entry))
+    let resolved_entry = spec.resolve_entry().ok_or_else(|| {
+        LukitError::InvalidPluginAction(format!(
+            "当前平台（{}-{}）未配置可用的 Sidecar 入口文件",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    })?;
+    let entry_path = fs::canonicalize(bin_dir.join(resolved_entry)).map_err(|_| {
+        LukitError::InvalidPluginAction(format!("Sidecar 可执行文件不存在：{resolved_entry}"))
     })?;
     if !entry_path.starts_with(&canonical_bin_dir) {
         return Err(LukitError::InvalidPluginAction(

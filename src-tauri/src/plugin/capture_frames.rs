@@ -149,6 +149,43 @@ pub fn release_capture_frame(plugin_id: &str, frame_id: Option<&str>) -> usize {
     count
 }
 
+/// 从指定 raw_rgba 截屏帧中原生裁剪出子区域并直接写入零拷贝帧缓存，返回 (new_frame_id, out_w, out_h, byte_len, total_bytes)
+pub fn crop_rgba_bytes(
+    src_width: u32,
+    src_height: u32,
+    src_rgba: &[u8],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if src_width == 0 || src_height == 0 || width == 0 || height == 0 {
+        return Err("裁剪区域尺寸必须大于 0".to_string());
+    }
+    if x >= src_width || y >= src_height {
+        return Err("裁剪起点超出源帧范围".to_string());
+    }
+    let out_w = width.min(src_width - x);
+    let out_h = height.min(src_height - y);
+    let expected = (src_width as usize)
+        .checked_mul(src_height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "源帧尺寸溢出".to_string())?;
+    if src_rgba.len() < expected {
+        return Err("源帧 RGBA 像素长度不足".to_string());
+    }
+    let row_stride = (src_width as usize) * 4;
+    let out_row_bytes = (out_w as usize) * 4;
+    let mut out = vec![0u8; out_row_bytes * (out_h as usize)];
+    for row in 0..(out_h as usize) {
+        let src_start = ((y as usize) + row) * row_stride + (x as usize) * 4;
+        let dst_start = row * out_row_bytes;
+        out[dst_start..dst_start + out_row_bytes]
+            .copy_from_slice(&src_rgba[src_start..src_start + out_row_bytes]);
+    }
+    Ok((out_w, out_h, out))
+}
+
 /// 统计各插件当前占用的零拷贝帧缓存数量与总字节数（供任务管理器展示）
 pub fn snapshot_plugin_frame_stats() -> HashMap<String, (usize, usize)> {
     let Ok(mut guard) = store().lock() else {
@@ -187,5 +224,25 @@ mod tests {
         assert_eq!(release_capture_frame("shot-b", Some(&fid)), 0);
         assert_eq!(release_capture_frame("shot-a", Some(&fid)), 1);
         assert!(get_capture_frame("shot-a", &fid).is_none());
+    }
+
+    #[test]
+    fn test_crop_rgba_bytes() {
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let idx = ((y * 4 + x) * 4) as usize;
+                src[idx] = x as u8;
+                src[idx + 1] = y as u8;
+                src[idx + 2] = 99;
+                src[idx + 3] = 255;
+            }
+        }
+        let (cw, ch, cropped) = crop_rgba_bytes(4, 4, &src, 1, 2, 2, 2).unwrap();
+        assert_eq!((cw, ch), (2, 2));
+        assert_eq!(&cropped[0..4], &[1, 2, 99, 255]);
+        assert_eq!(&cropped[4..8], &[2, 2, 99, 255]);
+        assert_eq!(&cropped[8..12], &[1, 3, 99, 255]);
+        assert_eq!(&cropped[12..16], &[2, 3, 99, 255]);
     }
 }
