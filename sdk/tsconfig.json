@@ -13,5 +13,5 @@
     "skipLibCheck": true,
     "isolatedModules": true
   },
-  "include": ["lukit-sdk.ts"]
+  "include": ["lukit-sdk.ts", "src/**/*.ts"]
 }

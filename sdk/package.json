@@ -21,6 +21,7 @@
   },
   "files": [
     "dist/",
+    "src/",
     "bin/",
     "lukit-sdk.js",
     "lukit-sdk.ts",
