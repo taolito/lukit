@@ -20,7 +20,7 @@ use super::focus::{
 };
 use super::layout::{
     apply_window_physical_bounds, build_plugin_window_label,
-    compute_plugin_window_rect_with_layout, find_cursor_monitor_from_app,
+    compute_plugin_window_rect_with_layout,
     find_cursor_position_from_app, plugin_window_prefix, validate_window_mode, PluginWindowInfo,
     PluginWindowOptions, WindowLayoutSpec,
 };
@@ -276,12 +276,14 @@ fn build_standalone_init_script(
     feature_code: Option<&str>,
     theme: &str,
     material: &str,
+    reusable: bool,
 ) -> String {
     let ctx = json!({
         "pluginId": plugin_id,
         "label": label,
         "mode": mode,
         "featureCode": feature_code,
+        "reusable": reusable,
     });
     let initial_theme = json!({
         "theme": theme,
@@ -289,13 +291,25 @@ fn build_standalone_init_script(
     });
     let esc_guard = if mode == "fullscreen-overlay" {
         r#"
+  var lastEscAt = 0;
   window.addEventListener("keydown", function(e) {
-    if (e.key === "Escape") {
-      try {
-        window.__lukitNativeInvoke("window.close", { label: ctx.label });
-      } catch (_) {}
+    if (e.key !== "Escape") return;
+    var now = Date.now();
+    // 若插件已调用 preventDefault()（例如退出当前标注工具/文本框），放行一次；
+    // 但若 600ms 内连续双击 Esc，则强制执行防卡死退出兜底。
+    if (e.defaultPrevented && now - lastEscAt > 600) {
+      lastEscAt = now;
+      return;
     }
-  }, true);
+    lastEscAt = 0;
+    try {
+      if (ctx.reusable) {
+        window.__lukitNativeInvoke("window.hide", { label: ctx.label, target: "plugin" });
+      } else {
+        window.__lukitNativeInvoke("window.close", { label: ctx.label });
+      }
+    } catch (_) {}
+  }, false);
 "#
     } else {
         ""
@@ -614,6 +628,9 @@ pub fn open_plugin_window(
         .try_state::<crate::commands::AppState>()
         .and_then(|s| s.config.lock().ok().map(|c| (c.theme.clone(), c.material.clone())))
         .unwrap_or_else(|| ("dark".to_string(), "mica".to_string()));
+    let reusable_flag = opts
+        .reusable
+        .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
     let init_script = build_standalone_init_script(
         plugin_id,
         &label,
@@ -621,6 +638,7 @@ pub fn open_plugin_window(
         opts.feature_code.as_deref(),
         &cur_theme,
         &cur_material,
+        reusable_flag,
     );
 
     #[allow(unused_mut)]
@@ -942,21 +960,21 @@ pub fn toggle_plugin_window_for_manifest(
             let _ = hide_launcher(app);
         }
         let cursor_pos = find_cursor_position_from_app(app);
-        if let Some(mon) = find_cursor_monitor_from_app(app) {
-            let pos = mon.position();
-            let size = mon.size();
-            let work = mon.work_area();
+        let snapshot = super::layout::list_displays_snapshot(app);
+        if let Some(target) =
+            super::layout::resolve_display_target(&snapshot, spec.display.as_deref())
+        {
             let (x, y, width, height) = compute_plugin_window_rect_with_layout(
                 mode,
-                pos.x,
-                pos.y,
-                size.width,
-                size.height,
-                work.position.x,
-                work.position.y,
-                work.size.width,
-                work.size.height,
-                mon.scale_factor(),
+                target.bounds.x,
+                target.bounds.y,
+                target.bounds.width,
+                target.bounds.height,
+                target.work_area.x,
+                target.work_area.y,
+                target.work_area.width,
+                target.work_area.height,
+                target.scale_factor,
                 &layout,
                 cursor_pos,
             );
@@ -1012,7 +1030,7 @@ pub fn toggle_plugin_window_for_manifest(
         feature_code: clean_feature.map(str::to_string),
         title: Some(feature_title),
         layout,
-        display_target: None,
+        display_target: spec.display.clone(),
         transparent: spec.transparent,
         always_on_top: spec.always_on_top,
         hide_on_blur: spec.hide_on_blur,

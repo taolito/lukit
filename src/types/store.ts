@@ -43,6 +43,7 @@ export interface PluginWindowSpec {
   excludeFromCapture?: boolean | null;
   ignoreCursorEvents?: boolean | null;
   opacity?: number | null;
+  display?: string | null;
 }
 
 export interface PluginSettingOption {

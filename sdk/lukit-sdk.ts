@@ -757,7 +757,14 @@ export interface LukitPluginPermissionMap {
     result: { ok: boolean; target?: "main" | "plugin"; label?: string | null };
   };
   "window.hideAndPaste": {
-    args: { text?: string; base64?: string; dataUrl?: string; delayMs?: number };
+    args: {
+      text?: string;
+      frameId?: string;
+      base64?: string;
+      dataUrl?: string;
+      delayMs?: number;
+      keepOpen?: boolean;
+    };
     result: { ok: boolean };
   };
   "shortcuts.list": {
@@ -1657,9 +1664,11 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         ),
       hideAndPaste: (payload: {
         text?: string;
+        frameId?: string;
         base64?: string;
         dataUrl?: string;
         delayMs?: number;
+        keepOpen?: boolean;
       }) => invoke("window.hideAndPaste", payload),
       /** 动态调整当前停靠插件的宿主窗口高度（独立窗口模式下自动安全静默跳过） */
       setHeight(height: number, options?: SetHostHeightOptions): void {

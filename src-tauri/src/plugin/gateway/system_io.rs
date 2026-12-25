@@ -1186,17 +1186,93 @@ pub(super) fn list_desktop_windows(include_minimized: bool) -> Vec<DesktopWindow
 }
 
 #[cfg(target_os = "windows")]
+fn win_is_cloaked(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut cloaked: u32 = 0;
+    unsafe {
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    cloaked != 0
+}
+
+#[cfg(target_os = "windows")]
+fn win_find_external_window_at(
+    x: i32,
+    y: i32,
+    self_pid: u32,
+) -> Option<(windows_sys::Win32::Foundation::HWND, u32)> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    };
+
+    struct FindCtx {
+        x: i32,
+        y: i32,
+        self_pid: u32,
+        found: Option<(HWND, u32)>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = &mut *(lparam as *mut FindCtx);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || win_is_cloaked(hwnd) {
+            return 1;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == ctx.self_pid {
+            return 1;
+        }
+        if let Some(r) = win_visible_rect(hwnd) {
+            if ctx.x >= r.x
+                && ctx.x < r.x.saturating_add(r.width as i32)
+                && ctx.y >= r.y
+                && ctx.y < r.y.saturating_add(r.height as i32)
+            {
+                ctx.found = Some((hwnd, pid));
+                return 0;
+            }
+        }
+        1
+    }
+
+    let mut ctx = FindCtx {
+        x,
+        y,
+        self_pid,
+        found: None,
+    };
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut ctx as *mut FindCtx as LPARAM);
+    }
+    ctx.found
+}
+
+#[cfg(target_os = "windows")]
 fn win_inspect_element_uia(
     x: i32,
     y: i32,
+    self_pid: u32,
     fallback_root_hwnd: windows_sys::Win32::Foundation::HWND,
 ) -> Option<ElementRectInfo> {
-    use windows::Win32::Foundation::POINT as WinPoint;
+    use windows::Win32::Foundation::{HWND as WinHwnd, POINT as WinPoint};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
-    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
 
     struct ComGuard(bool);
@@ -1214,20 +1290,70 @@ fn win_inspect_element_uia(
 
         let uia: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let elem = uia.ElementFromPoint(WinPoint { x, y }).ok()?;
+        let mut elem: IUIAutomationElement = uia.ElementFromPoint(WinPoint { x, y }).ok()?;
+        let mut pid = elem
+            .CurrentProcessId()
+            .ok()
+            .filter(|p| *p > 0)
+            .map(|p| p as u32)
+            .unwrap_or(0);
+
+        // 若全屏截图遮罩处于前台导致 ElementFromPoint 命中 Lukit 自身进程，
+        // 则按 Z-Order 穿透找到下方第一个外部窗口，并沿 UIA ControlViewWalker 向下定位最深层包含 (x, y) 的控件
+        let mut resolved_root = fallback_root_hwnd;
+        if pid == self_pid {
+            let (ext_hwnd, ext_pid) = win_find_external_window_at(x, y, self_pid)?;
+            resolved_root = ext_hwnd;
+            pid = ext_pid;
+            elem = uia.ElementFromHandle(WinHwnd(ext_hwnd as _)).ok()?;
+            if let Ok(walker) = uia.ControlViewWalker() {
+                for _ in 0..10 {
+                    let Ok(mut child) = walker.GetFirstChildElement(&elem) else {
+                        break;
+                    };
+                    let mut best_child: Option<(IUIAutomationElement, i64)> = None;
+                    let mut scanned = 0usize;
+                    loop {
+                        if let Ok(r) = child.CurrentBoundingRectangle() {
+                            let cw = r.right.saturating_sub(r.left);
+                            let ch = r.bottom.saturating_sub(r.top);
+                            if cw > 0
+                                && ch > 0
+                                && x >= r.left
+                                && x < r.right
+                                && y >= r.top
+                                && y < r.bottom
+                            {
+                                let area = (cw as i64) * (ch as i64);
+                                if best_child.as_ref().map(|(_, a)| area < *a).unwrap_or(true) {
+                                    best_child = Some((child.clone(), area));
+                                }
+                            }
+                        }
+                        scanned += 1;
+                        if scanned >= 96 {
+                            break;
+                        }
+                        match walker.GetNextSiblingElement(&child) {
+                            Ok(next) => child = next,
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some((next_elem, _)) = best_child {
+                        elem = next_elem;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
         let rect = elem.CurrentBoundingRectangle().ok()?;
         let ew = rect.right.saturating_sub(rect.left);
         let eh = rect.bottom.saturating_sub(rect.top);
         if ew <= 0 || eh <= 0 {
             return None;
         }
-
-        let pid = elem
-            .CurrentProcessId()
-            .ok()
-            .filter(|p| *p > 0)
-            .map(|p| p as u32)
-            .unwrap_or(0);
 
         let native_hwnd = elem
             .CurrentNativeWindowHandle()
@@ -1238,7 +1364,7 @@ fn win_inspect_element_uia(
             let root = GetAncestor(nh, GA_ROOT);
             if root.is_null() { nh } else { root }
         } else {
-            fallback_root_hwnd
+            resolved_root
         };
 
         let bounds = window::DisplayRect {
@@ -1280,7 +1406,7 @@ fn win_inspect_element_uia(
     }
 }
 
-/// 探测指定物理屏幕坐标下的最深层可见 UI 元素与所属顶层窗口矩形（Windows 优先 UI Automation，回退 Win32 子控件）
+/// 探测指定物理屏幕坐标下的最深层可见 UI 元素与所属顶层窗口矩形（Windows 优先 UI Automation 且自动穿透 Lukit 自身遮罩，回退 Win32 子控件）
 pub(super) fn inspect_element_at(x: i32, y: i32) -> Option<ElementRectInfo> {
     #[cfg(target_os = "windows")]
     {
@@ -1292,17 +1418,32 @@ pub(super) fn inspect_element_at(x: i32, y: i32) -> Option<ElementRectInfo> {
         };
 
         unsafe {
+            let self_pid = std::process::id();
             let pt = POINT { x, y };
             let mut target = WindowFromPoint(pt);
-            let root_hwnd = if target.is_null() {
+            let mut root_hwnd = if target.is_null() {
                 std::ptr::null_mut()
             } else {
                 let root = GetAncestor(target, GA_ROOT);
                 if root.is_null() { target } else { root }
             };
 
-            // 优先尝试 Windows UI Automation（支持 Chrome/Edge/Electron/VS Code/WebView2/WPF/UWP 元素级吸附）
-            if let Some(uia_info) = win_inspect_element_uia(x, y, root_hwnd) {
+            if !root_hwnd.is_null() {
+                let mut hit_pid = 0u32;
+                GetWindowThreadProcessId(root_hwnd, &mut hit_pid);
+                if hit_pid == self_pid {
+                    if let Some((ext_hwnd, _)) = win_find_external_window_at(x, y, self_pid) {
+                        target = ext_hwnd;
+                        root_hwnd = ext_hwnd;
+                    } else {
+                        target = std::ptr::null_mut();
+                        root_hwnd = std::ptr::null_mut();
+                    }
+                }
+            }
+
+            // 优先尝试 Windows UI Automation（支持 Chrome/Edge/Electron/VS Code/WebView2/WPF/UWP 元素级吸附，并自动穿透自身遮罩）
+            if let Some(uia_info) = win_inspect_element_uia(x, y, self_pid, root_hwnd) {
                 return Some(uia_info);
             }
 

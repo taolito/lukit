@@ -542,6 +542,11 @@ pub async fn dispatch_plugin_action_async(
                 exclude_from_capture: payload.get("excludeFromCapture").and_then(|v| v.as_bool()),
                 ignore_cursor_events: payload.get("ignoreCursorEvents").and_then(|v| v.as_bool()),
                 opacity: payload.get("opacity").and_then(|v| v.as_f64()),
+                display: payload
+                    .get("display")
+                    .or_else(|| payload.get("displayId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
             };
             let key = crate::config::plugin_window_override_key(plugin_id, feature_code);
             let base_spec = feature_code
@@ -629,6 +634,32 @@ pub async fn dispatch_plugin_action_async(
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
                 clipboard
                     .set_text(text.to_string())
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+            } else if let Some(frame_id) = payload
+                .get("frameId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
+                    .ok_or_else(|| {
+                        LukitError::InvalidPluginAction(format!(
+                            "未找到或已过期的截屏帧：{frame_id}"
+                        ))
+                    })?;
+                let (w, h, rgba) = if frame.format == "raw_rgba" {
+                    (frame.width, frame.height, frame.bytes)
+                } else {
+                    super::system_io::decode_png_bytes_to_rgba(&frame.bytes)?
+                };
+                let mut clipboard = arboard::Clipboard::new()
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+                clipboard
+                    .set_image(arboard::ImageData {
+                        width: w as usize,
+                        height: h as usize,
+                        bytes: Cow::Owned(rgba),
+                    })
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
             } else if let Some(img_raw) = payload
                 .get("dataUrl")

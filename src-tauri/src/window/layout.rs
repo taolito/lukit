@@ -97,6 +97,9 @@ pub fn merge_plugin_window_spec(
     if ov.opacity.is_some() {
         merged.opacity = ov.opacity;
     }
+    if ov.display.is_some() {
+        merged.display = ov.display.clone();
+    }
     merged
 }
 

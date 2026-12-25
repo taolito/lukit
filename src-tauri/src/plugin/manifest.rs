@@ -264,6 +264,9 @@ pub struct PluginWindowSpec {
     /// 窗口整体不透明度（0.05..=1.0）
     #[serde(default)]
     pub opacity: Option<f64>,
+    /// 目标显示器："cursor" | "primary" | "virtual"（跨多屏完整虚拟桌面）| 具体显示器 ID
+    #[serde(default)]
+    pub display: Option<String>,
 }
 
 impl PluginWindowSpec {
@@ -297,6 +300,7 @@ impl PluginWindowSpec {
             exclude_from_capture: None,
             ignore_cursor_events: None,
             opacity: None,
+            display: None,
         }
     }
 }

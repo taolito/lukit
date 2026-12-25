@@ -52,8 +52,8 @@ fn emit_sidecar_event(app: &AppHandle, plugin_id: &str, payload: Value) {
     if let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL) {
         let _ = main.emit(EVENT_SIDECAR_EVENT, payload.clone());
     }
-    // 2. 推送给该插件打开的所有独立窗口
-    let prefix = format!("{}{}-", crate::window::PLUGIN_WIN_PREFIX, plugin_id);
+    // 2. 推送给该插件打开的所有独立窗口（使用统一转义后的窗口前缀，兼容含点号的域名型 plugin_id）
+    let prefix = crate::window::plugin_window_prefix(plugin_id);
     for (label, win) in app.webview_windows() {
         if label.starts_with(&prefix) {
             crate::window::dispatch_plugin_window_message(&win, &payload);
