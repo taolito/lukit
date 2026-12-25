@@ -707,6 +707,31 @@ export function App() {
         setMainWindowVisible(true);
         if (!event.payload?.pluginId) return;
         const { pluginId, featureCode, route, params } = event.payload;
+        if (featureCode === "__settings__") {
+          invoke<PluginSession>("open_plugin_settings_page", { pluginId })
+            .then((session) => {
+              const nextSession: PluginSession = {
+                ...session,
+                enterSeq: ++pluginEnterSeqRef.current,
+              };
+              pluginReturnModeRef.current = "search";
+              setActivePlugin(nextSession);
+              setMountedPlugins((prev) => {
+                const key = `${nextSession.pluginId}::${nextSession.entryUrl}`;
+                const filtered = prev.filter(
+                  (p) => `${p.pluginId}::${p.entryUrl}` !== key
+                );
+                return [nextSession, ...filtered].slice(0, 3);
+              });
+              setPluginInputImmediate("");
+              setMode("plugin");
+              syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+            })
+            .catch(() => {
+              executeItemRef.current(`plugin:${pluginId}:default`);
+            });
+          return;
+        }
         const feature = featureCode || "default";
         executeItemRef.current(`plugin:${pluginId}:${feature}`).then(() => {
           if (route || params !== undefined) {

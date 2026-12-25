@@ -760,6 +760,7 @@ function createLukitClient(options = {}) {
         system: {
             getFullscreenState: () => invoke("system.getFullscreenState"),
             getTaskbarAppearance: () => invoke("system.getTaskbarAppearance"),
+            getPrivilegeStatus: () => invoke("system.getPrivilegeStatus"),
         },
         tray: {
             setMenu: (items) => invoke("tray.setMenu", { items }),
@@ -789,6 +790,7 @@ function createLukitClient(options = {}) {
         sidecar: {
             invoke: (method, params) => invoke("sidecar.invoke", { method, params }),
             spawn: (opts) => invoke("sidecar.spawn", opts ?? {}),
+            ensure: (opts) => invoke("sidecar.ensure", opts ?? {}),
             send: (sessionId, payload) => invoke("sidecar.send", typeof payload === "string"
                 ? { sessionId, data: payload }
                 : { sessionId, json: payload }),

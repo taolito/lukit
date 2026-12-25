@@ -478,6 +478,11 @@ pub fn broadcast_theme_changed(app: &AppHandle, theme: &str, material: &str) {
             let _ = win.eval(&eval_js);
         }
     }
+    crate::plugin::sidecar_sessions::broadcast_host_event_to_sidecars(
+        None,
+        "theme-changed",
+        payload,
+    );
 }
 
 

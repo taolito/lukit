@@ -585,3 +585,14 @@ off();
 ## 10. 打包与发布到官方插件商店
 
 完成本地开发与验证后，请参考 **[插件商店发布指引](store-publishing.md)**，了解如何通过 GitHub Actions 一键发布并自动注册到 `taolito/lukit-store`，或如何手动提交注册 PR。
+
+### 9.3 无头常驻 Sidecar 原生渲染与双向协议（v0.2.21+）
+
+面向性能监视器、桌面歌词、番茄钟、状态栏监控等需要**极致低内存（0 WebView 常驻）**的插件，Lukit `v0.2.21` 提供完整的通用 Sidecar 生命周期与双向通信原语：
+
+1. **单实例幂等复用（`singleton` / `lukit.sidecar.ensure()`）**：在 `manifest.json` 的 `sidecar` 中声明 `"singleton": true`，或在主面板打开时调用 `await lukit.sidecar.ensure()`，宿主通过串行锁原子复用已运行的活跃会话（返回 `reused: true`），彻底避免自启动与手动打开竞态双开。
+2. **优雅退出与防孤儿进程**：宿主退出（托盘退出 / `RunEvent::Exit`）或停用插件时，会并行向所有活跃 Sidecar 的 `stdin` 发送 `{"protocolVersion":2,"type":"lukit:shutdown","reason":"..."}` 并关闭 `stdin` 触发 EOF，等待最多 `300ms` 供 Sidecar 落盘/清理托盘图标后再兜底强杀；Windows 上同时绑定进程级 `Job Object (KILL_ON_JOB_CLOSE)`，即使宿主异常崩溃也不会残留孤儿进程。
+3. **标准上下文环境变量注入**：每次拉起或自动重启 Sidecar 时，宿主自动注入 `LUKIT_PLUGIN_ID`、`LUKIT_PLUGIN_DIR`、`LUKIT_PLUGIN_DATA_DIR`、`LUKIT_THEME`、`LUKIT_MATERIAL`、`LUKIT_ACCENT`、`LUKIT_ELEVATED`（`0`/`1`）及 `LUKIT_SIDECAR_PROTOCOL=2`。
+4. **宿主事件直推（`stdin`）**：在 `manifest.sidecar.events`（或 `sidecar.spawn/ensure` 的 `events`）中声明 `["*"]` 或按需订阅 `["theme-changed", "power-event", "display-changed", "fullscreen-changed", "tray-menu-click"]` 后，宿主会将系统事件以 `{"protocolVersion":2,"type":"lukit:host-event","event":"...","payload":{...}}` 推送到 Sidecar `stdin`（未声明时不写入任何额外数据，100% 兼容旧版 Sidecar）。
+5. **Sidecar → 宿主反向控制帧（`stdout`）**：即使处于 0-WebView 无头态，Sidecar 也可向 `stdout` 写入 `{"type":"lukit:host-call","requestId":"1","action":"host.openPlugin","payload":{"route":"/details"}}` 或 `action: "host.openSettings"`，以及任何已授权的标准网关动作（如 `notification.send`、`tray.setMenu`、`system.getPrivilegeStatus`），宿主鉴权执行后通过 `stdin` 回写 `lukit:host-reply`。
+6. **权限状态查询**：前端可调用 `await lukit.system.getPrivilegeStatus()`（返回 `{ elevated, platform, canReadHardwareSensors }`），Sidecar 可直接读取 `LUKIT_ELEVATED`。

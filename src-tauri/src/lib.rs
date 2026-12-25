@@ -513,6 +513,7 @@ pub fn run() {
                                             spawn_background_app_scan(app.clone());
                                         }
                                         "tray_quit" => {
+                                            plugin::sidecar_sessions::kill_all_sidecar_sessions("tray-quit");
                                             app.exit(0);
                                         }
                                         _ => {
@@ -612,7 +613,16 @@ pub fn run() {
             });
     }
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("error while running Lukit application: {err}");
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|_app_handle, event| {
+                if let tauri::RunEvent::Exit = event {
+                    plugin::sidecar_sessions::kill_all_sidecar_sessions("host-exit");
+                }
+            });
+        }
+        Err(err) => {
+            eprintln!("error while building Lukit application: {err}");
+        }
     }
 }

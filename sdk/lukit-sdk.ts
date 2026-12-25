@@ -313,11 +313,67 @@ export interface WriteAuthorizedFileResult {
   bytesWritten: number;
 }
 
+/** Sidecar 可订阅的宿主系统事件名称（v0.2.21+） */
+export type SidecarHostEventName =
+  | "*"
+  | "theme-changed"
+  | "power-event"
+  | "display-changed"
+  | "fullscreen-changed"
+  | "tray-menu-click";
+
+/** 宿主通过 stdin 向订阅事件的长驻 Sidecar 推送的标准 JSON-Line 帧 */
+export interface SidecarHostEventMessage {
+  protocolVersion: 2;
+  type: "lukit:host-event";
+  event: Exclude<SidecarHostEventName, "*">;
+  payload: Record<string, unknown>;
+}
+
+/** 宿主在优雅退出 Sidecar 前通过 stdin 发送的退出通知帧（随后关闭 stdin 触发 EOF） */
+export interface SidecarShutdownMessage {
+  protocolVersion: 2;
+  type: "lukit:shutdown";
+  reason: string;
+}
+
+/** Sidecar 在无头（0-WebView）或常驻态通过 stdout 主动调用宿主能力的反向控制帧 */
+export interface SidecarHostCallRequest {
+  type: "lukit:host-call";
+  requestId?: string | number;
+  /** 支持 "host.openPlugin" | "host.openSettings" 以及大多数已授权的标准网关 action（如 "notification.send"、"tray.setMenu"） */
+  action: string;
+  payload?: Record<string, unknown>;
+}
+
+/** 宿主对 Sidecar `lukit:host-call` 通过 stdin 回写的标准响应帧 */
+export interface SidecarHostCallReply {
+  protocolVersion: 2;
+  type: "lukit:host-reply";
+  requestId?: string | number | null;
+  action: string;
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+}
+
+/** 宿主进程权限状态（v0.2.21+） */
+export interface SystemPrivilegeStatus {
+  /** 当前 Lukit 宿主进程是否以管理员 / root 权限运行 */
+  elevated: boolean;
+  /** 当前操作系统："windows" | "macos" | "linux" 等 */
+  platform: string;
+  /** 当前权限下是否具备读取底层硬件传感器（如 Windows CPU 核心温度/风扇）的常规条件 */
+  canReadHardwareSensors: boolean;
+}
+
 export interface SidecarSpawnOptions {
   args?: string[];
   env?: Record<string, string>;
   /** 异常退出时的重启策略："never"（默认）| "on-failure"（指数退避 + 5 分钟 3 次熔断） */
   restartPolicy?: SidecarRestartPolicy;
+  /** 运行时额外订阅的宿主系统事件列表（与 manifest.sidecar.events 合并） */
+  events?: SidecarHostEventName[];
 }
 
 export interface SidecarSessionInfo {
@@ -326,6 +382,8 @@ export interface SidecarSessionInfo {
   startedAtMs: number;
   restartPolicy?: SidecarRestartPolicy;
   restartCount?: number;
+  /** 为 true 表示本次调用幂等复用了已存在的活跃会话（singleton 或 sidecar.ensure） */
+  reused?: boolean;
 }
 
 export interface SidecarStreamEvent {
@@ -999,6 +1057,10 @@ export interface LukitPluginPermissionMap {
     args: Record<string, never>;
     result: TaskbarAppearanceInfo;
   };
+  "system.getPrivilegeStatus": {
+    args: Record<string, never>;
+    result: SystemPrivilegeStatus;
+  };
   "tray.setMenu": {
     args: { items: PluginTrayMenuItem[] };
     result: { ok: boolean; count: number };
@@ -1083,6 +1145,10 @@ export interface LukitPluginPermissionMap {
     result: unknown;
   };
   "sidecar.spawn": {
+    args: SidecarSpawnOptions;
+    result: SidecarSessionInfo;
+  };
+  "sidecar.ensure": {
     args: SidecarSpawnOptions;
     result: SidecarSessionInfo;
   };
@@ -2077,6 +2143,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     system: {
       getFullscreenState: () => invoke("system.getFullscreenState"),
       getTaskbarAppearance: () => invoke("system.getTaskbarAppearance"),
+      getPrivilegeStatus: () => invoke("system.getPrivilegeStatus"),
     },
 
     tray: {
@@ -2122,6 +2189,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       invoke: <T = unknown>(method: string, params?: Record<string, unknown>) =>
         invoke("sidecar.invoke", { method, params }) as Promise<T>,
       spawn: (opts?: SidecarSpawnOptions) => invoke("sidecar.spawn", opts ?? {}),
+      ensure: (opts?: SidecarSpawnOptions) => invoke("sidecar.ensure", opts ?? {}),
       send: (sessionId: string, payload: string | Record<string, unknown>) =>
         invoke(
           "sidecar.send",

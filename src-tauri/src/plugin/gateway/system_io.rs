@@ -1937,6 +1937,15 @@ pub fn start_fullscreen_watcher(app: tauri::AppHandle) {
                             crate::window::dispatch_plugin_window_message(&win, &payload);
                         }
                     }
+                    crate::plugin::sidecar_sessions::broadcast_host_event_to_sidecars(
+                        None,
+                        "fullscreen-changed",
+                        serde_json::json!({
+                            "fullscreen": cur.fullscreen,
+                            "state": cur.state,
+                            "supported": cur.supported,
+                        }),
+                    );
                 }
             }
         });
@@ -2247,6 +2256,14 @@ fn broadcast_system_event(app: &tauri::AppHandle, tauri_event: &str, payload: se
         if label.starts_with(crate::window::PLUGIN_WIN_PREFIX) {
             crate::window::dispatch_plugin_window_message(&win, &payload);
         }
+    }
+    let sidecar_ev = match tauri_event {
+        EVENT_POWER_EVENT => Some("power-event"),
+        EVENT_DISPLAY_CHANGED => Some("display-changed"),
+        _ => None,
+    };
+    if let Some(ev_name) = sidecar_ev {
+        crate::plugin::sidecar_sessions::broadcast_host_event_to_sidecars(None, ev_name, payload);
     }
 }
 

@@ -967,6 +967,17 @@ pub async fn dispatch_plugin_action_async(
                 .map_err(|e| LukitError::InvalidPluginAction(format!("任务栏外观探测异常：{e}")))?;
             Ok(serde_json::to_value(info)?)
         }
+        "system.getPrivilegeStatus" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let elevated = crate::plugin::sidecar_sessions::is_process_elevated();
+            let platform = std::env::consts::OS;
+            let can_read_hardware_sensors = if platform == "windows" { elevated } else { true };
+            Ok(json!({
+                "elevated": elevated,
+                "platform": platform,
+                "canReadHardwareSensors": can_read_hardware_sensors,
+            }))
+        }
         "tray.setMenu" => {
             let manifest = verify_plugin_permission(paths, plugin_id, "tray.menu")?;
             let items: Vec<crate::plugin::plugin_tray::PluginTrayMenuItem> = payload
@@ -1564,7 +1575,7 @@ pub async fn dispatch_plugin_action_async(
                 "bytesWritten": written,
             }))
         }
-        "sidecar.spawn" => {
+        "sidecar.spawn" | "sidecar.ensure" => {
             let manifest = verify_plugin_permission(paths, plugin_id, "sidecar.exec")?;
             let spec = manifest.sidecar.ok_or_else(|| {
                 LukitError::InvalidPluginAction("该插件未在 manifest.json 中声明 sidecar".into())
@@ -1587,12 +1598,41 @@ pub async fn dispatch_plugin_action_async(
                         .collect()
                 })
                 .unwrap_or_default();
+            let runtime_events: Vec<String> = payload
+                .get("events")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
             let restart_policy = crate::plugin::sidecar_sessions::SidecarRestartPolicy::parse(
                 payload.get("restartPolicy").and_then(|v| v.as_str()),
             );
-            let info = crate::plugin::sidecar_sessions::spawn_sidecar_session(
-                app, paths, plugin_id, &spec, &args, &env_map, restart_policy,
-            )?;
+            let info = if action == "sidecar.ensure" {
+                crate::plugin::sidecar_sessions::ensure_sidecar_session(
+                    app,
+                    paths,
+                    plugin_id,
+                    &spec,
+                    &args,
+                    &env_map,
+                    restart_policy,
+                    &runtime_events,
+                )?
+            } else {
+                crate::plugin::sidecar_sessions::spawn_sidecar_session_with_events(
+                    app,
+                    paths,
+                    plugin_id,
+                    &spec,
+                    &args,
+                    &env_map,
+                    restart_policy,
+                    &runtime_events,
+                )?
+            };
             Ok(serde_json::to_value(info)?)
         }
         "sidecar.send" => {

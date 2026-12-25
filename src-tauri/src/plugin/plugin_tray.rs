@@ -181,6 +181,14 @@ pub fn handle_tray_menu_event(app: &AppHandle, event_id: &str) -> bool {
             crate::window::dispatch_plugin_window_message(&win, &payload);
         }
     }
+    crate::plugin::sidecar_sessions::broadcast_host_event_to_sidecars(
+        Some(plugin_id),
+        "tray-menu-click",
+        json!({
+            "pluginId": plugin_id,
+            "itemId": item_id,
+        }),
+    );
     true
 }
 

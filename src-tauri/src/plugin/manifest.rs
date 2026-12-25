@@ -177,6 +177,12 @@ pub struct PluginSidecarSpec {
     pub entries: HashMap<String, String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// 为 true 时全局单实例运行（autostart / sidecar.spawn / sidecar.ensure 均原子复用已有活跃会话）
+    #[serde(default)]
+    pub singleton: bool,
+    /// Sidecar 订阅的宿主事件列表（支持 "*" 或 "theme-changed" / "power-event" / "display-changed" / "fullscreen-changed" / "tray-menu-click"）
+    #[serde(default)]
+    pub events: Vec<String>,
 }
 
 impl PluginSidecarSpec {
