@@ -183,3 +183,175 @@ pub fn handle_tray_menu_event(app: &AppHandle, event_id: &str) -> bool {
     }
     true
 }
+
+
+const CTX_MENU_ID_PREFIX: &str = "plugin-ctx::";
+const MAX_CTX_MENU_ITEMS: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginContextMenuItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub checked: Option<bool>,
+    #[serde(default)]
+    pub separator: bool,
+    #[serde(default)]
+    pub submenu: Vec<PluginContextMenuItem>,
+}
+
+static CTX_MENU_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static CTX_MENU_RESULTS: OnceLock<Mutex<BTreeMap<u64, String>>> = OnceLock::new();
+
+fn ctx_results() -> &'static Mutex<BTreeMap<u64, String>> {
+    CTX_MENU_RESULTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// 处理来自 Tauri app.on_menu_event 的插件原生右键菜单点击事件
+pub fn handle_context_menu_event(_app: &AppHandle, event_id: &str) -> bool {
+    let Some(rest) = event_id.strip_prefix(CTX_MENU_ID_PREFIX) else {
+        return false;
+    };
+    let Some((seq_str, item_id)) = rest.split_once("::") else {
+        return false;
+    };
+    let Ok(seq) = seq_str.parse::<u64>() else {
+        return false;
+    };
+    if let Ok(mut guard) = ctx_results().lock() {
+        guard.insert(seq, item_id.to_string());
+    }
+    true
+}
+
+fn append_ctx_items_to_submenu(
+    app: &AppHandle,
+    sub: &Submenu<tauri::Wry>,
+    seq: u64,
+    items: &[PluginContextMenuItem],
+) {
+    for item in items.iter().take(MAX_CTX_MENU_ITEMS) {
+        if item.separator {
+            if let Ok(s) = PredefinedMenuItem::separator(app) {
+                let _ = sub.append(&s);
+            }
+            continue;
+        }
+        let full_id = format!("{CTX_MENU_ID_PREFIX}{seq}::{}", item.id);
+        if let Some(checked) = item.checked {
+            if let Ok(mi) =
+                CheckMenuItem::with_id(app, &full_id, &item.label, item.enabled, checked, None::<&str>)
+            {
+                let _ = sub.append(&mi);
+            }
+        } else if let Ok(mi) =
+            MenuItem::with_id(app, &full_id, &item.label, item.enabled, None::<&str>)
+        {
+            let _ = sub.append(&mi);
+        }
+    }
+}
+
+/// 在指定插件独立窗口（或主窗口）的光标处弹出原生系统右键菜单（突破小尺寸悬浮窗边界裁切），返回用户选中的 item.id 或 None
+pub async fn show_plugin_context_menu(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+    items: Vec<PluginContextMenuItem>,
+    x_opt: Option<f64>,
+    y_opt: Option<f64>,
+) -> LukitResult<Option<String>> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let target_win = match crate::window::resolve_owned_plugin_window(app, plugin_id, label_opt) {
+        Ok(w) => w,
+        Err(_) => app
+            .get_webview_window(crate::window::MAIN_WINDOW_LABEL)
+            .ok_or_else(|| LukitError::InvalidPluginAction("未找到可弹出右键菜单的目标窗口".into()))?,
+    };
+
+    let seq = CTX_MENU_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let app_clone = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<LukitResult<()>>();
+
+    app.run_on_main_thread(move || {
+        let res = (|| -> LukitResult<()> {
+            let menu = Menu::new(&app_clone)
+                .map_err(|e| LukitError::InvalidPluginAction(e.to_string()))?;
+            for item in items.iter().take(MAX_CTX_MENU_ITEMS) {
+                if item.separator {
+                    if let Ok(s) = PredefinedMenuItem::separator(&app_clone) {
+                        let _ = menu.append(&s);
+                    }
+                    continue;
+                }
+                if !item.submenu.is_empty() {
+                    if let Ok(sub) = Submenu::new(&app_clone, &item.label, item.enabled) {
+                        append_ctx_items_to_submenu(&app_clone, &sub, seq, &item.submenu);
+                        let _ = menu.append(&sub);
+                    }
+                    continue;
+                }
+                let full_id = format!("{CTX_MENU_ID_PREFIX}{seq}::{}", item.id);
+                if let Some(checked) = item.checked {
+                    if let Ok(mi) = CheckMenuItem::with_id(
+                        &app_clone,
+                        &full_id,
+                        &item.label,
+                        item.enabled,
+                        checked,
+                        None::<&str>,
+                    ) {
+                        let _ = menu.append(&mi);
+                    }
+                } else if let Ok(mi) = MenuItem::with_id(
+                    &app_clone,
+                    &full_id,
+                    &item.label,
+                    item.enabled,
+                    None::<&str>,
+                ) {
+                    let _ = menu.append(&mi);
+                }
+            }
+
+            if let (Some(x), Some(y)) = (x_opt, y_opt) {
+                target_win
+                    .popup_menu_at(&menu, tauri::LogicalPosition::new(x, y))
+                    .map_err(|e| LukitError::InvalidPluginAction(e.to_string()))?;
+            } else {
+                target_win
+                    .popup_menu(&menu)
+                    .map_err(|e| LukitError::InvalidPluginAction(e.to_string()))?;
+            }
+            Ok(())
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| LukitError::InvalidPluginAction(e.to_string()))?;
+
+    let selected = tauri::async_runtime::spawn_blocking(move || -> LukitResult<Option<String>> {
+        let popup_res = rx
+            .recv()
+            .map_err(|_| LukitError::InvalidPluginAction("原生右键菜单通道异常".into()))?;
+        popup_res?;
+        for _ in 0..5 {
+            if let Ok(mut guard) = ctx_results().lock() {
+                if let Some(selected) = guard.remove(&seq) {
+                    return Ok(Some(selected));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| LukitError::InvalidPluginAction(format!("原生右键菜单任务异常：{e}")))??;
+    Ok(selected)
+}

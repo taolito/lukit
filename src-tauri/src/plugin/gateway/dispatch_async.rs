@@ -263,7 +263,14 @@ pub async fn dispatch_plugin_action_async(
             if opts.exclude_from_capture == Some(true) || opts.ignore_cursor_events == Some(true) {
                 verify_plugin_permission(paths, plugin_id, "window.overlay")?;
             }
+            let above_taskbar = payload
+                .get("aboveTaskbar")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let info = window::open_plugin_window(app, plugin_id, opts)?;
+            if above_taskbar {
+                let _ = window::set_plugin_window_above_taskbar(app, plugin_id, Some(&info.label), true);
+            }
             Ok(serde_json::to_value(info)?)
         }
         "shortcuts.list" => {
@@ -431,9 +438,35 @@ pub async fn dispatch_plugin_action_async(
                 .get("alwaysOnTop")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let applied =
-                window::set_plugin_window_always_on_top(app, plugin_id, label, always_on_top)?;
-            Ok(json!({ "ok": true, "alwaysOnTop": applied }))
+            let above_taskbar = payload.get("aboveTaskbar").and_then(|v| v.as_bool());
+            let applied = window::set_plugin_window_always_on_top(
+                app, plugin_id, label, always_on_top, above_taskbar,
+            )?;
+            Ok(json!({
+                "ok": true,
+                "alwaysOnTop": applied,
+                "aboveTaskbar": above_taskbar.unwrap_or(false) && applied,
+            }))
+        }
+        "window.showContextMenu" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let x = payload.get("x").and_then(|v| v.as_f64());
+            let y = payload.get("y").and_then(|v| v.as_f64());
+            let items: Vec<crate::plugin::plugin_tray::PluginContextMenuItem> = payload
+                .get("items")
+                .cloned()
+                .ok_or_else(|| LukitError::InvalidPluginAction("window.showContextMenu 缺少 items 数组".into()))
+                .and_then(|v| {
+                    serde_json::from_value(v).map_err(|e| {
+                        LukitError::InvalidPluginAction(format!("window.showContextMenu items 格式无效：{e}"))
+                    })
+                })?;
+            let selected_id = crate::plugin::plugin_tray::show_plugin_context_menu(
+                app, plugin_id, label, items, x, y,
+            )
+            .await?;
+            Ok(json!({ "selectedId": selected_id }))
         }
         "window.setExcludeFromCapture" => {
             verify_plugin_permission(paths, plugin_id, "window.overlay")?;

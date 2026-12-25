@@ -654,7 +654,16 @@ function createLukitClient(options = {}) {
             getBounds: (label) => invoke("window.getBounds", label ? { label } : {}),
             setIgnoreCursorEvents: (ignore, label) => invoke("window.setIgnoreCursorEvents", label ? { ignore, label } : { ignore }),
             startDragging: (label) => invoke("window.startDragging", label ? { label } : {}),
-            setAlwaysOnTop: (alwaysOnTop, label) => invoke("window.setAlwaysOnTop", label ? { alwaysOnTop, label } : { alwaysOnTop }),
+            setAlwaysOnTop: (alwaysOnTop, labelOrOpts) => {
+                if (typeof labelOrOpts === "string") {
+                    return invoke("window.setAlwaysOnTop", { alwaysOnTop, label: labelOrOpts });
+                }
+                return invoke("window.setAlwaysOnTop", {
+                    alwaysOnTop,
+                    ...(labelOrOpts ?? {}),
+                });
+            },
+            showContextMenu: (items, opts) => invoke("window.showContextMenu", { items, ...(opts ?? {}) }),
             setExcludeFromCapture: (exclude, label) => invoke("window.setExcludeFromCapture", label ? { exclude, label } : { exclude }),
             setOpacity: (opacity, label) => invoke("window.setOpacity", label ? { opacity, label } : { opacity }),
             postMessage: (targetLabel, payload, from) => invoke("window.postMessage", {

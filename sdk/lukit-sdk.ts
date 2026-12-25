@@ -188,6 +188,10 @@ export interface PluginTrayMenuItem {
   separator?: boolean;
 }
 
+export interface PluginContextMenuItem extends PluginTrayMenuItem {
+  submenu?: PluginTrayMenuItem[];
+}
+
 export interface TrayMenuClickEvent {
   pluginId: string | null;
   itemId: string;
@@ -707,6 +711,8 @@ export interface OpenPluginWindowOptions {
   margin?: number;
   transparent?: boolean;
   alwaysOnTop?: boolean;
+  /** 是否启用任务栏之上置顶保活（防 Win+D 或点击任务栏时被系统任务栏盖住） */
+  aboveTaskbar?: boolean;
   hideOnBlur?: boolean;
   hideMainWindow?: boolean;
   decorations?: boolean;
@@ -842,8 +848,17 @@ export interface LukitPluginPermissionMap {
     result: { ok: boolean };
   };
   "window.setAlwaysOnTop": {
-    args: { label?: string; alwaysOnTop: boolean };
-    result: { ok: boolean; alwaysOnTop: boolean };
+    args: { label?: string; alwaysOnTop: boolean; aboveTaskbar?: boolean };
+    result: { ok: boolean; alwaysOnTop: boolean; aboveTaskbar?: boolean };
+  };
+  "window.showContextMenu": {
+    args: {
+      items: PluginContextMenuItem[];
+      label?: string;
+      x?: number;
+      y?: number;
+    };
+    result: { selectedId: string | null };
   };
   "window.setExcludeFromCapture": {
     args: { label?: string; exclude: boolean };
@@ -1882,8 +1897,22 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         invoke("window.setIgnoreCursorEvents", label ? { ignore, label } : { ignore }),
       startDragging: (label?: string) =>
         invoke("window.startDragging", label ? { label } : {}),
-      setAlwaysOnTop: (alwaysOnTop: boolean, label?: string) =>
-        invoke("window.setAlwaysOnTop", label ? { alwaysOnTop, label } : { alwaysOnTop }),
+      setAlwaysOnTop: (
+        alwaysOnTop: boolean,
+        labelOrOpts?: string | { label?: string; aboveTaskbar?: boolean }
+      ) => {
+        if (typeof labelOrOpts === "string") {
+          return invoke("window.setAlwaysOnTop", { alwaysOnTop, label: labelOrOpts });
+        }
+        return invoke("window.setAlwaysOnTop", {
+          alwaysOnTop,
+          ...(labelOrOpts ?? {}),
+        });
+      },
+      showContextMenu: (
+        items: PluginContextMenuItem[],
+        opts?: { label?: string; x?: number; y?: number }
+      ) => invoke("window.showContextMenu", { items, ...(opts ?? {}) }),
       setExcludeFromCapture: (exclude: boolean, label?: string) =>
         invoke("window.setExcludeFromCapture", label ? { exclude, label } : { exclude }),
       setOpacity: (opacity: number, label?: string) =>

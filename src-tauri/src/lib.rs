@@ -192,6 +192,9 @@ pub fn run() {
             hotkey_recording_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             hotkey_shortcuts_paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+        .on_menu_event(|app, event| {
+            let _ = plugin::plugin_tray::handle_context_menu_event(app, event.id().as_ref());
+        })
         .invoke_handler(tauri::generate_handler![
             commands::search_items,
             commands::consume_new_clipboard_attachment,

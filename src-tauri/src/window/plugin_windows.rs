@@ -91,7 +91,90 @@ fn should_debounce_plugin_toggle(label: &str) -> bool {
     false
 }
 
+static ABOVE_TASKBAR_WINDOWS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+static ABOVE_TASKBAR_WATCHER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn above_taskbar_set() -> &'static Mutex<std::collections::HashSet<String>> {
+    ABOVE_TASKBAR_WINDOWS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn ensure_above_taskbar_watcher(app: &AppHandle) {
+    if ABOVE_TASKBAR_WATCHER_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let app_clone = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("lukit-above-taskbar".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let labels: Vec<String> = above_taskbar_set()
+                .lock()
+                .ok()
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            if labels.is_empty() {
+                continue;
+            }
+            for lbl in labels {
+                let Some(win) = app_clone.get_webview_window(&lbl) else {
+                    if let Ok(mut s) = above_taskbar_set().lock() {
+                        s.remove(&lbl);
+                    }
+                    continue;
+                };
+                if !win.is_visible().unwrap_or(false) {
+                    continue;
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if let Ok(hwnd) = win.hwnd() {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::{
+                            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+                            SWP_NOOWNERZORDER, SWP_NOSIZE,
+                        };
+                        unsafe {
+                            SetWindowPos(
+                                hwnd.0 as _,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+}
+
+/// 开启或关闭指定插件独立窗口的“任务栏之上置顶保活”（防 Win+D 或点击任务栏时被盖住）
+pub fn set_plugin_window_above_taskbar(
+    app: &AppHandle,
+    plugin_id: &str,
+    label_opt: Option<&str>,
+    enabled: bool,
+) -> LukitResult<bool> {
+    let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    let label = win.label().to_string();
+    if enabled {
+        win.set_always_on_top(true)?;
+        if let Ok(mut s) = above_taskbar_set().lock() {
+            s.insert(label);
+        }
+        ensure_above_taskbar_watcher(app);
+    } else if let Ok(mut s) = above_taskbar_set().lock() {
+        s.remove(&label);
+    }
+    Ok(enabled)
+}
+
 fn clear_plugin_window_tracking(label: &str) {
+    if let Ok(mut s) = above_taskbar_set().lock() {
+        s.remove(label);
+    }
     if let Ok(mut map) = plugin_blur_map().lock() {
         map.remove(label);
     }
@@ -1125,7 +1208,7 @@ pub fn toggle_plugin_window_for_manifest(
 
 
 
-fn resolve_owned_plugin_window(
+pub(crate) fn resolve_owned_plugin_window(
     app: &AppHandle,
     plugin_id: &str,
     label_opt: Option<&str>,
@@ -1237,9 +1320,18 @@ pub fn set_plugin_window_always_on_top(
     plugin_id: &str,
     label_opt: Option<&str>,
     always_on_top: bool,
+    above_taskbar: Option<bool>,
 ) -> LukitResult<bool> {
     let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
+    let label = win.label().to_string();
     win.set_always_on_top(always_on_top)?;
+    if !always_on_top {
+        if let Ok(mut s) = above_taskbar_set().lock() {
+            s.remove(&label);
+        }
+    } else if let Some(keep) = above_taskbar {
+        set_plugin_window_above_taskbar(app, plugin_id, Some(&label), keep)?;
+    }
     Ok(always_on_top)
 }
 

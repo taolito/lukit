@@ -568,6 +568,10 @@ off();
    - `lukit.onPowerEvent((ev) => ...)`：监听 `suspend` / `resume` / `power-status-change`，系统唤醒时重置网速差分基线以防假峰值。
    - **Sidecar 自愈**：在 `lukit.sidecar.spawn({ args, restartPolicy: "on-failure" })` 或 `manifest.autostart.restartPolicy` 中开启 `"on-failure"`，Sidecar 异常崩溃时自动按 `1s / 2s / 4s` 指数退避重启（5 分钟内最多 3 次，超限熔断），并推送 `restarting` / `restarted` 事件；任务管理器会在插件内存 ≥ 300MB 或 CPU ≥ 25% 时给出琥珀色软告警。
 
+4. **原生系统右键菜单与任务栏置顶保活（`v0.2.17`）**：
+   - `lukit.window.showContextMenu(items, { label?, x?, y? })`：调用操作系统原生 `TrackPopupMenu` 在光标处（或指定逻辑坐标）弹出右键菜单，**彻底突破 `180×32` 等迷你悬浮窗的边界裁切限制**，支持勾选态、分隔线与二级子菜单，直接 `await` 返回 `{ selectedId: string | null }`。
+   - `aboveTaskbar: true`：在 `lukit.window.open({ aboveTaskbar: true })` 或 `lukit.window.setAlwaysOnTop(true, { aboveTaskbar: true })` 中开启，宿主会以非抢焦点的 `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` 轻量保活，防止按 `Win+D` 或点击任务栏时悬浮条被任务栏盖住。
+
 ## 10. 打包与发布到官方插件商店
 
 完成本地开发与验证后，请参考 **[插件商店发布指引](store-publishing.md)**，了解如何通过 GitHub Actions 一键发布并自动注册到 `taolito/lukit-store`，或如何手动提交注册 PR。
