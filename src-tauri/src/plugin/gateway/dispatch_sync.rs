@@ -106,6 +106,106 @@ pub fn dispatch_plugin_action(
             crate::clipboard_history::write_clipboard_files_native(&file_paths)?;
             Ok(json!({ "ok": true, "count": file_paths.len() }))
         }
+        "clipboard.writeImageFile" => {
+            verify_plugin_permission(paths, plugin_id, "clipboard.write")?;
+            let raw_name = payload
+                .get("fileName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let safe_name = match raw_name {
+                Some(n)
+                    if n.len() <= 160
+                        && !n.contains('/')
+                        && !n.contains('\\')
+                        && !n.contains("..")
+                        && !n.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) =>
+                {
+                    n.to_string()
+                }
+                _ => format!("lukit_capture_{ts}.png"),
+            };
+
+            let bytes: Vec<u8> = if let Some(frame_id) = payload
+                .get("frameId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
+                    .ok_or_else(|| {
+                        LukitError::InvalidPluginAction(format!(
+                            "未找到或已过期的截屏帧：{frame_id}"
+                        ))
+                    })?;
+                if frame.format == "raw_rgba" {
+                    rgba_to_png_bytes_with_compression(
+                        frame.width,
+                        frame.height,
+                        &frame.bytes,
+                        PngCompression::Balanced,
+                    )?
+                } else {
+                    frame.bytes
+                }
+            } else if let Some(raw_b64) = payload
+                .get("dataUrl")
+                .or_else(|| payload.get("base64"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                BASE64_STANDARD
+                    .decode(strip_base64_prefix(raw_b64))
+                    .map_err(|e| LukitError::InvalidPluginAction(format!("图片 Base64 解码失败：{e}")))?
+            } else {
+                return Err(LukitError::InvalidPluginAction(
+                    "clipboard.writeImageFile 必须传入 frameId、base64 或 dataUrl".into(),
+                ));
+            };
+
+            if bytes.len() > 50 * 1024 * 1024 {
+                return Err(LukitError::InvalidPluginAction(
+                    "剪贴板临时图片文件不能超过 50 MB".into(),
+                ));
+            }
+            let tmp_dir = paths.plugin_dir(plugin_id).join(".clipboard-tmp");
+            fs::create_dir_all(&tmp_dir)?;
+            // 仅保留最近 20 个临时文件，防止磁盘膨胀
+            if let Ok(entries) = fs::read_dir(&tmp_dir) {
+                let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let m = e.metadata().ok()?;
+                        if m.is_file() {
+                            Some((p, m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if files.len() >= 20 {
+                    files.sort_by_key(|(_, t)| *t);
+                    for (old_path, _) in files.iter().take(files.len() - 19) {
+                        let _ = fs::remove_file(old_path);
+                    }
+                }
+            }
+            let target_path = tmp_dir.join(&safe_name);
+            write_bytes_atomic(&target_path, &bytes)?;
+            let path_str = target_path.to_string_lossy().to_string();
+            crate::clipboard_history::write_clipboard_files_native(&[path_str.clone()])?;
+            Ok(json!({
+                "ok": true,
+                "path": path_str,
+                "fileName": safe_name,
+                "bytesWritten": bytes.len(),
+            }))
+        }
         "clipboard.readImage" => {
             verify_plugin_permission(paths, plugin_id, "clipboard.readImage")?;
             let save_to_blob = payload
@@ -567,8 +667,15 @@ pub fn dispatch_plugin_action(
             let canonical_bin_dir = fs::canonicalize(&bin_dir).map_err(|_| {
                 LukitError::InvalidPluginAction("插件 bin 目录不存在".into())
             })?;
-            let entry_path = fs::canonicalize(bin_dir.join(&spec.entry)).map_err(|_| {
-                LukitError::InvalidPluginAction(format!("Sidecar 可执行文件不存在：{}", spec.entry))
+            let resolved_entry = spec.resolve_entry().ok_or_else(|| {
+                LukitError::InvalidPluginAction(format!(
+                    "当前平台（{}-{}）未配置可用的 Sidecar 入口文件",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ))
+            })?;
+            let entry_path = fs::canonicalize(bin_dir.join(resolved_entry)).map_err(|_| {
+                LukitError::InvalidPluginAction(format!("Sidecar 可执行文件不存在：{resolved_entry}"))
             })?;
             if !entry_path.starts_with(&canonical_bin_dir) {
                 return Err(LukitError::InvalidPluginAction(
@@ -592,8 +699,7 @@ pub fn dispatch_plugin_action(
             if let Some(mut stdin) = child.stdin.take() {
                 let req_bytes = serde_json::to_vec(&rpc_req)?;
                 stdin.write_all(&req_bytes)?;
-                stdin.write_all(b"
-")?;
+                stdin.write_all(b"\n")?;
             }
 
             let timeout_ms = spec.timeout_ms.unwrap_or(15_000).clamp(1_000, 60_000);
@@ -642,4 +748,3 @@ pub fn dispatch_plugin_action(
         other => Err(LukitError::InvalidPluginAction(other.to_string())),
     }
 }
-
