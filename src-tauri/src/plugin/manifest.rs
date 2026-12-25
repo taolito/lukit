@@ -166,13 +166,35 @@ pub struct PluginSettingField {
     pub sync: bool,
 }
 
-/// 参考 DBX Sidecar 协议的原生扩展声明（二进制必须位于 plugins/<id>/bin/ 内）
+/// 参考 DBX Sidecar 协议的原生扩展声明（二进制必须位于 plugins/<id>/bin/ 内；支持多平台 entries 自动解析）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginSidecarSpec {
+    #[serde(default)]
     pub entry: String,
+    /// 可选多平台二进制映射（优先匹配 "{os}-{arch}" 如 "windows-x86_64" / "macos-aarch64"，再匹配 "{os}"，最后回退 entry）
+    #[serde(default)]
+    pub entries: HashMap<String, String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+impl PluginSidecarSpec {
+    pub fn resolve_entry(&self) -> Option<&str> {
+        let os_arch = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        if let Some(v) = self.entries.get(&os_arch).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(v);
+        }
+        if let Some(v) = self.entries.get(std::env::consts::OS).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(v);
+        }
+        let fallback = self.entry.trim();
+        if fallback.is_empty() {
+            None
+        } else {
+            Some(fallback)
+        }
+    }
 }
 
 fn default_autostart_mode() -> String {
