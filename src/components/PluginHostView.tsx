@@ -5,6 +5,23 @@ import { KeyRound, ShieldCheck, X } from "lucide-react";
 import type { ClipboardAttachment, PluginSession } from "../types/search";
 import { LUKIT_PROTOCOL_VERSION, type HostInputSource } from "../types/plugin-protocol";
 
+function isForegroundOnlyInvoke(
+  action: string,
+  payload?: Record<string, unknown>
+): boolean {
+  if (action === "secrets.requestInput") return true;
+  if (action === "window.open") {
+    return payload?.silentPrewarm !== true;
+  }
+  if (action === "window.hide" || action === "window.setPinned") {
+    const label = typeof payload?.label === "string" ? payload.label.trim() : "";
+    const target = typeof payload?.target === "string" ? payload.target.trim() : "";
+    const effectiveTarget = target || (label ? "plugin" : "main");
+    return effectiveTarget === "main";
+  }
+  return false;
+}
+
 function extractAttachmentFilePaths(
   attachment?: ClipboardAttachment | null
 ): string[] {
@@ -495,6 +512,17 @@ export const PluginHostView = forwardRef<
       }
 
       if (data.type === "lukit:invoke") {
+        // 后台保活中的非激活插件禁止抢占前台窗口（打开独立窗、隐藏/钉住主窗、弹窗采集凭证）
+        if (!activeRef.current && isForegroundOnlyInvoke(data.action, data.payload)) {
+          postToSandbox({
+            type: "lukit:response",
+            reqId: data.reqId,
+            ok: false,
+            error: `Action '${data.action}' is blocked while plugin '${session.pluginId}' is inactive`,
+          });
+          return;
+        }
+
         // 宿主前端直接处理的轻量 UI 能力（ui.notify / notification.send 统一交由 Rust 网关对接操作系统原生通知）
         if (data.action === "theme.get") {
           postToSandbox({
@@ -644,6 +672,7 @@ export const PluginHostView = forwardRef<
   useEffect(() => {
     if (
       !loadedRef.current ||
+      !active ||
       !session.routeSeq ||
       lastEmittedRouteSeqRef.current === session.routeSeq
     ) {
@@ -658,7 +687,7 @@ export const PluginHostView = forwardRef<
       featureCode: sessionRef.current.featureCode,
       pluginId: sessionRef.current.pluginId,
     });
-  }, [session.routeSeq, session.route, session.routeParams]);
+  }, [session.routeSeq, session.route, session.routeParams, active]);
 
   useEffect(() => {
     if (!loadedRef.current || !active) return;
@@ -933,7 +962,11 @@ export const PluginHostView = forwardRef<
         sandbox="allow-scripts allow-forms allow-same-origin allow-downloads"
         onLoad={() => {
           loadedRef.current = true;
-          emitEnterSnapshot(pluginInputRef.current);
+          if (activeRef.current) {
+            emitEnterSnapshot(pluginInputRef.current);
+          } else {
+            lastEmittedVisibleRef.current = false;
+          }
         }}
       />
     </div>

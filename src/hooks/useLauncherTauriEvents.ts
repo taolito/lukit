@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { trimIconCache } from "../components/CompactTileGrid";
 import type { LukitConfig } from "../types/config";
 import type { ClipboardAttachment, PluginSession, SearchResult } from "../types/search";
+import { upsertMountedPlugin, type MountedPluginEntry } from "../utils/pluginPool";
 import {
   computeExpandedHeight,
   type ActiveMode,
@@ -35,7 +36,7 @@ export interface UseLauncherTauriEventsParams {
   setMenuOpen: Dispatch<SetStateAction<boolean>>;
   setMode: Dispatch<SetStateAction<ActiveMode>>;
   setActivePlugin: Dispatch<SetStateAction<PluginSession | null>>;
-  setMountedPlugins: Dispatch<SetStateAction<PluginSession[]>>;
+  setMountedPlugins: Dispatch<SetStateAction<MountedPluginEntry[]>>;
   setPluginHeights: Dispatch<SetStateAction<Record<string, number>>>;
   setPluginInputConfigs: Dispatch<SetStateAction<Record<string, PluginInputConfig>>>;
   setQuery: Dispatch<SetStateAction<string>>;
@@ -202,25 +203,42 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
       route?: string | null;
       params?: unknown;
     }>("lukit://open-plugin", (event) => {
-      setMainWindowVisible(true);
-      if (!event.payload?.pluginId) return;
+      if (!event.payload?.pluginId) {
+        setMainWindowVisible(true);
+        return;
+      }
       const { pluginId, featureCode, route, params } = event.payload;
+      const targetFeature = featureCode || "default";
+      const currentActive = activePluginRef.current;
+      // 同步清理非目标插件的激活态，防止 setMainWindowVisible(true) 与异步切换之间误向旧插件派发 shown 生命周期事件
+      if (
+        currentActive &&
+        (currentActive.pluginId !== pluginId ||
+          featureCode === "__settings__" ||
+          currentActive.featureCode !== targetFeature)
+      ) {
+        setActivePlugin(null);
+        setMode("search");
+        setMenuOpen(false);
+        setPluginInputImmediate("");
+      } else if (modeRef.current !== "plugin" && modeRef.current !== "search") {
+        setMode("search");
+        setMenuOpen(false);
+      }
+      setMainWindowVisible(true);
       if (featureCode === "__settings__") {
         invoke<PluginSession>("open_plugin_settings_page", { pluginId })
           .then((session) => {
+            const enterSeq = ++pluginEnterSeqRef.current;
             const nextSession: PluginSession = {
               ...session,
-              enterSeq: ++pluginEnterSeqRef.current,
+              enterSeq,
             };
             pluginReturnModeRef.current = "search";
             setActivePlugin(nextSession);
-            setMountedPlugins((prev) => {
-              const key = `${nextSession.pluginId}::${nextSession.entryUrl}`;
-              const filtered = prev.filter(
-                (item) => `${item.pluginId}::${item.entryUrl}` !== key
-              );
-              return [nextSession, ...filtered].slice(0, 3);
-            });
+            setMountedPlugins((prev) =>
+              upsertMountedPlugin(prev, nextSession, enterSeq)
+            );
             setPluginInputImmediate("");
             setMode("plugin");
             syncWindowHeight(windowMetricsRef.current.defaultExpandedHeight, true);
@@ -240,10 +258,18 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
               : prev
           );
           setMountedPlugins((prev) =>
-            prev.map((item) =>
-              item.pluginId === pluginId
-                ? { ...item, route: route ?? null, routeParams: params, routeSeq: seq }
-                : item
+            prev.map((entry) =>
+              entry.session.pluginId === pluginId
+                ? {
+                    ...entry,
+                    session: {
+                      ...entry.session,
+                      route: route ?? null,
+                      routeParams: params,
+                      routeSeq: seq,
+                    },
+                  }
+                : entry
             )
           );
         }
@@ -278,7 +304,7 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
       const targetId = event.payload;
       if (!targetId) return;
       const prefix = `${targetId}::`;
-      setMountedPlugins((prev) => prev.filter((item) => item.pluginId !== targetId));
+      setMountedPlugins((prev) => prev.filter((entry) => entry.session.pluginId !== targetId));
       setPluginHeights((prev) => {
         const next = { ...prev };
         let changed = false;

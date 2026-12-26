@@ -55,6 +55,10 @@ import {
   type PluginInputConfig,
 } from "./utils/launcherLayout";
 import { useLauncherTauriEvents } from "./hooks/useLauncherTauriEvents";
+import {
+  upsertMountedPlugin,
+  type MountedPluginEntry,
+} from "./utils/pluginPool";
 import { useLauncherKeyboard } from "./hooks/useLauncherKeyboard";
 
 
@@ -64,7 +68,7 @@ export function App() {
   const [mainWindowVisible, setMainWindowVisible] = useState<boolean>(true);
   const pluginReturnModeRef = useRef<"search" | "store">("search");
   const pluginEnterSeqRef = useRef(0);
-  const [mountedPlugins, setMountedPlugins] = useState<PluginSession[]>([]);
+  const [mountedPlugins, setMountedPlugins] = useState<MountedPluginEntry[]>([]);
   const [config, setConfig] = useState<LukitConfig>(DEFAULT_CONFIG);
   const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">("dark");
 
@@ -646,9 +650,7 @@ export function App() {
           ) {
             return prev;
           }
-          return prev.filter(
-            (p) => `${p.pluginId}::${p.entryUrl}` !== exitingKey
-          );
+          return prev.filter((entry) => entry.key !== exitingKey);
         });
       })
       .catch(() => {});
@@ -758,13 +760,9 @@ export function App() {
                 enterSeq,
               };
           setActivePlugin(nextSession);
-          setMountedPlugins((prev) => {
-            const key = `${nextSession.pluginId}::${nextSession.entryUrl}`;
-            const filtered = prev.filter(
-              (p) => `${p.pluginId}::${p.entryUrl}` !== key
-            );
-            return [nextSession, ...filtered].slice(0, 3);
-          });
+          setMountedPlugins((prev) =>
+            upsertMountedPlugin(prev, nextSession, enterSeq)
+          );
           setMode("plugin");
           setQuery("");
           setCommittedQuery("");
@@ -979,19 +977,16 @@ export function App() {
                   "open_plugin_settings_page",
                   { pluginId }
                 );
+                const enterSeq = ++pluginEnterSeqRef.current;
                 const nextSession: PluginSession = {
                   ...session,
-                  enterSeq: ++pluginEnterSeqRef.current,
+                  enterSeq,
                 };
                 pluginReturnModeRef.current = "store";
                 setActivePlugin(nextSession);
-                setMountedPlugins((prev) => {
-                  const key = `${nextSession.pluginId}::${nextSession.entryUrl}`;
-                  const filtered = prev.filter(
-                    (p) => `${p.pluginId}::${p.entryUrl}` !== key
-                  );
-                  return [nextSession, ...filtered].slice(0, 3);
-                });
+                setMountedPlugins((prev) =>
+                  upsertMountedPlugin(prev, nextSession, enterSeq)
+                );
                 setPluginInputImmediate("");
                 setMode("plugin");
                 syncWindowHeight(windowMetricsRef.current.defaultExpandedHeight, true);
@@ -1017,13 +1012,12 @@ export function App() {
           )}
         </>
       )}
-      {/* LRU 内嵌插件保活池（最多保留 3 个高频插件实例，切回 0ms 瞬开并保留草稿状态） */}
-      {mountedPlugins.map((session) => {
-        const sessionKey = `${session.pluginId}::${session.entryUrl}`;
+      {/* LRU 内嵌插件保活池（稳定 DOM 顺序，最多保留 3 个高频插件实例，切回 0ms 瞬开且绝不移动 iframe） */}
+      {mountedPlugins.map(({ key: sessionKey, session }) => {
         const isCurrent =
           mode === "plugin" &&
-          activePlugin?.pluginId === session.pluginId &&
-          activePlugin?.entryUrl === session.entryUrl;
+          activePlugin !== null &&
+          getPluginSessionKey(activePlugin) === sessionKey;
         return (
           <div
             key={sessionKey}
