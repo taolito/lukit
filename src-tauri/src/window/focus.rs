@@ -968,7 +968,7 @@ pub(crate) fn ensure_pinned_foreground_tracker() {
                                         app_for_main.get_webview_window(MAIN_WINDOW_LABEL)
                                     {
                                         force_activate_window(&win);
-                                        let _ = win.emit(EVENT_EXIT_PLUGIN, ());
+                                        let _ = win.emit_to(win.label(), EVENT_EXIT_PLUGIN, ());
                                     }
                                 });
                             }
@@ -998,7 +998,7 @@ fn notify_main_window_pinned_changed(pinned: bool) {
             if pinned {
                 let _ = win.set_always_on_top(true);
             }
-            let _ = win.emit(EVENT_MAIN_PINNED_CHANGED, pinned);
+            let _ = win.emit_to(win.label(), EVENT_MAIN_PINNED_CHANGED, pinned);
         }
     }
 }
