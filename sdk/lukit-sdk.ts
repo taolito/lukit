@@ -406,6 +406,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       featureCode?: string;
       label?: string;
       mode?: PluginWindowMode;
+      params?: unknown;
     };
     __lukitNativeInvoke?: (action: string, payload: unknown) => Promise<unknown>;
   };
@@ -495,6 +496,10 @@ export function createLukitClient(options: LukitClientOptions = {}) {
           featureCode: bridge.__LUKIT_STANDALONE__.featureCode,
           label: bridge.__LUKIT_STANDALONE__.label,
           mode: bridge.__LUKIT_STANDALONE__.mode,
+          params:
+            bridge.__LUKIT_STANDALONE__.params !== undefined
+              ? bridge.__LUKIT_STANDALONE__.params
+              : lastEnterEvent?.params ?? null,
         };
       }
       return { standalone: false };
