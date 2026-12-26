@@ -347,7 +347,7 @@ pub fn broadcast_clipboard_changed(app: &AppHandle, item_id: &str, kind: &str, u
         "updatedAt": updated_at,
     });
     if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = main_win.emit(EVENT_CLIPBOARD_CHANGED, payload.clone());
+        let _ = main_win.emit_to(main_win.label(), EVENT_CLIPBOARD_CHANGED, payload.clone());
     }
     let Some(state) = app.try_state::<crate::commands::AppState>() else {
         return;
@@ -375,4 +375,3 @@ pub fn broadcast_clipboard_changed(app: &AppHandle, item_id: &str, kind: &str, u
         }
     }
 }
-

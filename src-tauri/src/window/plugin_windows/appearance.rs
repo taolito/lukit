@@ -91,7 +91,7 @@ pub fn broadcast_theme_changed(app: &AppHandle, theme: &str, material: &str) {
     );
     for (label, win) in app.webview_windows() {
         if label.starts_with(PLUGIN_WIN_PREFIX) {
-            let _ = win.emit(EVENT_THEME_CHANGED, payload.clone());
+            let _ = win.emit_to(&label, EVENT_THEME_CHANGED, payload.clone());
             let _ = win.eval(&eval_js);
         }
     }

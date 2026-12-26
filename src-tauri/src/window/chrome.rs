@@ -11,15 +11,16 @@ use super::focus::{
 };
 use super::layout::find_cursor_monitor;
 use super::{
-    current_main_show_gen, elapsed_since_hidden_ms, mark_window_hidden, now_ms,
+    compute_adaptive_window_metrics, current_main_show_gen, current_main_window_metrics,
+    elapsed_since_hidden_ms, mark_window_hidden, now_ms, update_main_window_metrics,
     EVENT_INDEX_UPDATED, EVENT_OPEN_PLUGIN, EVENT_OPEN_VIEW, EVENT_WINDOW_HIDDEN,
-    EVENT_WINDOW_SHOWN, LAST_MAIN_LOGICAL_HEIGHT_BITS, LAST_TOGGLE_MS, MAIN_APP_HANDLE,
-    MAIN_WINDOW_FIXED_HEIGHT, MAIN_WINDOW_LABEL, TOGGLE_DEBOUNCE_MS, WINDOW_LOGICAL_WIDTH,
+    EVENT_WINDOW_METRICS, EVENT_WINDOW_SHOWN, LAST_MAIN_LOGICAL_HEIGHT_BITS, LAST_TOGGLE_MS,
+    MAIN_APP_HANDLE, MAIN_WINDOW_LABEL, TOGGLE_DEBOUNCE_MS,
 };
 #[cfg(target_os = "windows")]
 use super::LAST_MAIN_RGN_PACKED;
 
-/// 将主窗口定位到当前鼠标所在屏幕的水平居中、垂直靠上（顶部 20%）位置
+/// 将主窗口按当前鼠标所在屏幕分辨率自适应调整外框尺寸，并将默认展开面板中心锚定在屏幕垂直 46% 视觉重心
 pub fn position_on_cursor_monitor(window: &WebviewWindow) {
     let target_monitor = find_cursor_monitor(window);
 
@@ -28,28 +29,72 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow) {
         return;
     };
 
-    let scale = monitor.scale_factor();
+    let scale = monitor.scale_factor().max(0.5);
     let area = monitor.work_area();
     let mon_x = area.position.x;
     let mon_y = area.position.y;
     let mon_w = area.size.width as i32;
     let mon_h = area.size.height as i32;
 
-    let win_w = (WINDOW_LOGICAL_WIDTH * scale).round() as i32;
+    let work_w_logical = (area.size.width as f64) / scale;
+    let work_h_logical = (area.size.height as f64) / scale;
+    let metrics = compute_adaptive_window_metrics(work_w_logical, work_h_logical);
+    let metrics_changed = update_main_window_metrics(metrics);
+
+    let win_w = (metrics.width * scale).round() as i32;
+    let max_h_phys = (metrics.max_height * scale).round() as i32;
+
+    // 仅在首次唤起、跨屏切换或分辨率/DPI 变化导致外框尺寸不同时调整 HWND 尺寸，避免同屏日常输入闪烁
+    #[cfg(target_os = "windows")]
+    {
+        let needs_resize = match window.inner_size() {
+            Ok(sz) => {
+                (sz.width as i32 - win_w).abs() > 2 || (sz.height as i32 - max_h_phys).abs() > 2
+            }
+            Err(_) => true,
+        };
+        if needs_resize || metrics_changed {
+            let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
+                metrics.width,
+                metrics.max_height,
+            )));
+            LAST_MAIN_RGN_PACKED.store(0, Ordering::Release);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if metrics_changed {
+            let last_h = f64::from_bits(LAST_MAIN_LOGICAL_HEIGHT_BITS.load(Ordering::Acquire))
+                .clamp(62.0, metrics.max_height);
+            let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
+                metrics.width,
+                last_h,
+            )));
+        }
+    }
+
     let x = mon_x + ((mon_w - win_w) / 2).max(0);
-    // 顶部约 20% 处（中间靠上），为下方展开的结果网格、插件或设置界面留出充足空间
-    let y = mon_y + ((mon_h as f64) * 0.20).round() as i32;
+    // 将默认展开面板中心锚定在工作区垂直 46% 视觉重心（Optical Center），同时按最大高度留出 24px 底边安全留白
+    let default_expanded_phys = (metrics.default_expanded_height * scale).round() as i32;
+    let optical_center_y = ((mon_h as f64) * 0.46).round() as i32;
+    let desired_offset = (optical_center_y - default_expanded_phys / 2).max(0);
+    let bottom_margin = (24.0 * scale).round() as i32;
+    let max_offset = (mon_h - max_h_phys - bottom_margin).max(0);
+    let y = mon_y + desired_offset.min(max_offset);
 
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
     reapply_main_window_region(window);
+    let _ = window.emit_to(window.label(), EVENT_WINDOW_METRICS, metrics);
 }
 
 /// 动态更新主窗口可视/可点击高度：
-/// - Windows：保持 HWND 与 WebView2 SwapChain 恒定 760×640 不缩放，仅通过 SetWindowRgn 更新裁剪区域，
+/// - Windows：同屏内保持 HWND 与 WebView2 SwapChain 恒定为当前屏幕自适应最大尺寸，仅通过 SetWindowRgn 更新裁剪区域，
 ///   消除输入/删除时 1~2 帧的拉伸/压缩抽动，同时保证透明下方区域 100% 点击穿透；
 /// - macOS/Linux：直接调整逻辑窗口高度。
 pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f64) {
-    let clamped = logical_height.clamp(62.0, MAIN_WINDOW_FIXED_HEIGHT);
+    let metrics = current_main_window_metrics();
+    let clamped = logical_height.clamp(62.0, metrics.max_height);
     LAST_MAIN_LOGICAL_HEIGHT_BITS.store(clamped.to_bits(), Ordering::Release);
 
     #[cfg(target_os = "windows")]
@@ -63,14 +108,14 @@ pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f6
             .filter(|sz| sz.width >= 100 && sz.height >= 100);
         let phys_w = inner
             .map(|sz| sz.width as i32)
-            .unwrap_or_else(|| (WINDOW_LOGICAL_WIDTH * scale).ceil() as i32)
+            .unwrap_or_else(|| (metrics.width * scale).ceil() as i32)
             .max(100);
         let max_phys_h = inner
             .map(|sz| sz.height as i32)
-            .unwrap_or_else(|| (MAIN_WINDOW_FIXED_HEIGHT * scale).ceil() as i32)
+            .unwrap_or_else(|| (metrics.max_height * scale).ceil() as i32)
             .max(100);
         // 仅留 1px 透明防裁切余量，防止高分屏小数舍入裁切底部 1px 描边
-        let target_h = if clamped >= MAIN_WINDOW_FIXED_HEIGHT {
+        let target_h = if clamped >= metrics.max_height {
             max_phys_h
         } else {
             ((clamped + 1.0) * scale).ceil() as i32
@@ -99,7 +144,7 @@ pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f6
     #[cfg(not(target_os = "windows"))]
     {
         let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
-            WINDOW_LOGICAL_WIDTH,
+            metrics.width,
             clamped,
         )));
     }
@@ -329,16 +374,27 @@ pub fn strip_windows_nonclient_chrome(window: &WebviewWindow) {
     strip_windows_nonclient_chrome_with_options(window, BorderlessChromeOptions::default());
 }
 
-/// 启动阶段（窗口尚未显示时）一次性剥离非客户区标题栏样式并将 Windows 主窗口固定为最大逻辑高度 760×640，
-/// 随后仅用 SetWindowRgn 动态更新可视与可点击区域，避免运行期 set_size 拉伸抽动与失焦闪现系统标题栏
+/// 启动阶段（窗口尚未显示时）一次性剥离非客户区标题栏样式，并按当前屏幕分辨率初始化主窗口外框尺寸，
+/// 随后同屏内仅用 SetWindowRgn 动态更新可视与可点击区域，避免运行期 set_size 拉伸抽动与失焦闪现系统标题栏
 pub fn init_main_window_fixed_surface(window: &WebviewWindow) {
     let _ = MAIN_APP_HANDLE.set(window.app_handle().clone());
     strip_windows_nonclient_chrome(window);
+    let metrics = if let Some(monitor) = find_cursor_monitor(window) {
+        let scale = monitor.scale_factor().max(0.5);
+        let area = monitor.work_area();
+        compute_adaptive_window_metrics(
+            (area.size.width as f64) / scale,
+            (area.size.height as f64) / scale,
+        )
+    } else {
+        current_main_window_metrics()
+    };
+    update_main_window_metrics(metrics);
     #[cfg(target_os = "windows")]
     {
         let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
-            WINDOW_LOGICAL_WIDTH,
-            MAIN_WINDOW_FIXED_HEIGHT,
+            metrics.width,
+            metrics.max_height,
         )));
     }
     reapply_main_window_region(window);
@@ -358,7 +414,7 @@ pub fn reapply_main_window_region(window: &WebviewWindow) {
 pub fn hide_window_and_schedule_trim(app: &AppHandle, window: &WebviewWindow) {
     set_main_window_pinned(false);
     mark_window_hidden();
-    let _ = window.emit(EVENT_WINDOW_HIDDEN, ());
+    let _ = window.emit_to(window.label(), EVENT_WINDOW_HIDDEN, ());
     let _ = window.hide();
     crate::memory::on_main_window_hidden(app);
 }
@@ -378,7 +434,7 @@ pub fn show_launcher(app: &AppHandle) -> LukitResult<()> {
     force_activate_window(&window);
     reapply_main_window_region(&window);
     spawn_main_foreground_watchdog(app, &window, expected_gen);
-    let _ = window.emit(EVENT_WINDOW_SHOWN, elapsed_ms);
+    let _ = window.emit_to(window.label(), EVENT_WINDOW_SHOWN, elapsed_ms);
     Ok(())
 }
 
@@ -396,7 +452,7 @@ pub fn show_launcher_view(app: &AppHandle, view: &str) -> LukitResult<()> {
     force_activate_window(&window);
     reapply_main_window_region(&window);
     spawn_main_foreground_watchdog(app, &window, expected_gen);
-    let _ = window.emit(EVENT_OPEN_VIEW, view);
+    let _ = window.emit_to(window.label(), EVENT_OPEN_VIEW, view);
     Ok(())
 }
 
@@ -421,7 +477,8 @@ pub fn emit_open_plugin_with_route(
     force_activate_window(&window);
     reapply_main_window_region(&window);
     spawn_main_foreground_watchdog(app, &window, expected_gen);
-    let _ = window.emit(
+    let _ = window.emit_to(
+        window.label(),
         EVENT_OPEN_PLUGIN,
         json!({
             "pluginId": plugin_id,
@@ -474,7 +531,6 @@ pub fn hide_launcher(app: &AppHandle) -> LukitResult<()> {
 
 pub fn emit_index_updated(app: &AppHandle, app_count: usize) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.emit(EVENT_INDEX_UPDATED, app_count);
+        let _ = window.emit_to(window.label(), EVENT_INDEX_UPDATED, app_count);
     }
 }
-
