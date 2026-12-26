@@ -7,7 +7,8 @@ use crate::error::{LukitError, LukitResult};
 use crate::plugin::manifest::{validate_plugin_id, PluginManifest, PluginWindowSpec};
 use crate::plugin::protocol::build_plugin_entry_url;
 use crate::window::chrome::{
-    hide_launcher, strip_windows_nonclient_chrome_with_options, BorderlessChromeOptions,
+    hide_launcher_and_exit_plugin, strip_windows_nonclient_chrome_with_options,
+    BorderlessChromeOptions,
 };
 use crate::window::focus::{
     capture_external_foreground_window, force_activate_window, is_window_foreground_or_owned,
@@ -84,7 +85,7 @@ pub fn open_plugin_window(
             return Ok(snapshot_window_info(&existing, mode));
         }
         if opts.hide_main_window {
-            let _ = hide_launcher(app);
+            let _ = hide_launcher_and_exit_plugin(app);
         }
         if !decorations {
             strip_windows_nonclient_chrome_with_options(
@@ -173,7 +174,7 @@ pub fn open_plugin_window(
     }
 
     if !opts.silent_prewarm && opts.hide_main_window {
-        let _ = hide_launcher(app);
+        let _ = hide_launcher_and_exit_plugin(app);
     }
 
     let entry_file = if opts.entry.trim().is_empty() {
@@ -592,7 +593,7 @@ pub fn toggle_plugin_window_for_manifest(
         capture_external_foreground_window();
         // 已预热/隐藏的高频独立窗口：直接重定位到当前光标所在屏幕并瞬时显示（免冷启 WebView2）
         if spec.hide_main_window.unwrap_or(true) {
-            let _ = hide_launcher(app);
+            let _ = hide_launcher_and_exit_plugin(app);
         }
         let cursor_pos = find_cursor_position_from_app(app);
         let snapshot = crate::window::layout::list_displays_snapshot(app);

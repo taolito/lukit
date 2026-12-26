@@ -291,7 +291,7 @@ pub struct PluginWindowInfo {
     pub scale_factor: f64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisplayRect {
     pub x: i32,

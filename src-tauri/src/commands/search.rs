@@ -330,7 +330,7 @@ pub async fn execute_item(
                     if manifest_allows_standalone_window(&manifest, &spec.mode) {
                         let should_hide = spec.hide_main_window.unwrap_or(true);
                         if should_hide {
-                            let _ = window::hide_launcher(&app);
+                            let _ = window::hide_launcher_and_exit_plugin(&app);
                         }
                         let app_clone = app.clone();
                         let manifest_owned = manifest.clone();

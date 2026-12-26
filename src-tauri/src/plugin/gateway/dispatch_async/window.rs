@@ -414,7 +414,7 @@ pub(super) async fn handle(
                 window::hide_plugin_window(app, plugin_id, label)?;
                 Ok(json!({ "ok": true, "target": "plugin", "label": label }))
             } else {
-                window::hide_launcher(app)?;
+                window::hide_launcher_and_exit_plugin(app)?;
                 Ok(json!({ "ok": true, "target": "main" }))
             }
         }

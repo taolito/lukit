@@ -13,7 +13,8 @@ use super::layout::find_cursor_monitor;
 use super::{
     compute_adaptive_window_metrics, current_main_show_gen, current_main_window_metrics,
     elapsed_since_hidden_ms, mark_window_hidden, now_ms, update_main_window_metrics,
-    EVENT_INDEX_UPDATED, EVENT_OPEN_PLUGIN, EVENT_OPEN_VIEW, EVENT_WINDOW_HIDDEN,
+    EVENT_EXIT_PLUGIN, EVENT_INDEX_UPDATED, EVENT_OPEN_PLUGIN, EVENT_OPEN_VIEW,
+    EVENT_WINDOW_HIDDEN,
     EVENT_WINDOW_METRICS, EVENT_WINDOW_SHOWN, LAST_MAIN_LOGICAL_HEIGHT_BITS, LAST_TOGGLE_MS,
     MAIN_APP_HANDLE, MAIN_WINDOW_LABEL, TOGGLE_DEBOUNCE_MS,
 };
@@ -473,10 +474,6 @@ pub fn emit_open_plugin_with_route(
     mark_window_shown();
     let expected_gen = current_main_show_gen();
     crate::memory::on_main_window_shown(&window);
-    position_on_cursor_monitor(&window);
-    force_activate_window(&window);
-    reapply_main_window_region(&window);
-    spawn_main_foreground_watchdog(app, &window, expected_gen);
     let _ = window.emit_to(
         window.label(),
         EVENT_OPEN_PLUGIN,
@@ -487,6 +484,10 @@ pub fn emit_open_plugin_with_route(
             "params": params,
         }),
     );
+    position_on_cursor_monitor(&window);
+    force_activate_window(&window);
+    reapply_main_window_region(&window);
+    spawn_main_foreground_watchdog(app, &window, expected_gen);
     Ok(())
 }
 
@@ -525,6 +526,17 @@ pub fn hide_launcher(app: &AppHandle) -> LukitResult<()> {
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(LukitError::WindowNotFound)?;
 
+    hide_window_and_schedule_trim(app, &window);
+    Ok(())
+}
+
+/// 退出主窗口当前停靠插件并隐藏主窗口（用于插件切换至独立窗口或主动隐藏主窗的场景，避免下次唤起误留在旧插件）
+pub fn hide_launcher_and_exit_plugin(app: &AppHandle) -> LukitResult<()> {
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or(LukitError::WindowNotFound)?;
+
+    let _ = window.emit_to(window.label(), EVENT_EXIT_PLUGIN, ());
     hide_window_and_schedule_trim(app, &window);
     Ok(())
 }
