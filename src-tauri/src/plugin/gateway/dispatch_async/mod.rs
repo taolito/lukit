@@ -81,6 +81,7 @@ pub async fn dispatch_plugin_action_async(
         | "screen.releaseFrame"
         | "screen.listWindows"
         | "screen.inspectElementAt"
+        | "screen.getUiTreeSnapshot"
         | "ocr.recognize"
         | "input.sendWheel" => screen_ocr::handle(app, paths, plugin_id, action, payload).await,
         "fs.pickDirectory"

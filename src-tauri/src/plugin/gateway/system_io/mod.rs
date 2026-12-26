@@ -4,6 +4,7 @@ mod dxgi_capture;
 mod file_dialog;
 mod image_codec;
 mod input_sim;
+mod uia_snapshot;
 mod watchers;
 mod window_inspect;
 
@@ -39,5 +40,8 @@ pub(in crate::plugin::gateway) use image_codec::{
 pub(in crate::plugin::gateway) use input_sim::{
     hide_windows_on_main_thread_sync, restore_external_foreground_on_main_thread_sync,
     simulate_mouse_wheel, simulate_paste,
+};
+pub(in crate::plugin::gateway) use uia_snapshot::{
+    capture_ui_tree_snapshot, UiTreeSnapshotOptions,
 };
 pub(in crate::plugin::gateway) use window_inspect::{inspect_element_at, list_desktop_windows};

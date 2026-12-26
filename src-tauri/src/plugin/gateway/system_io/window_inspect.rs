@@ -30,7 +30,7 @@ pub(in crate::plugin::gateway) struct ElementRectInfo {
 }
 
 #[cfg(target_os = "windows")]
-fn win_read_window_text(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+pub(super) fn win_read_window_text(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -47,7 +47,7 @@ fn win_read_window_text(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn win_read_class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+pub(super) fn win_read_class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
     unsafe {
         let mut buf = [0u16; 256];
@@ -60,7 +60,7 @@ fn win_read_class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn win_read_process_name(pid: u32) -> String {
+pub(super) fn win_read_process_name(pid: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -90,7 +90,7 @@ fn win_read_process_name(pid: u32) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn win_visible_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<window::DisplayRect> {
+pub(super) fn win_visible_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<window::DisplayRect> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -205,7 +205,7 @@ pub(in crate::plugin::gateway) fn list_desktop_windows(include_minimized: bool) 
 }
 
 #[cfg(target_os = "windows")]
-fn win_is_cloaked(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+pub(super) fn win_is_cloaked(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     let mut cloaked: u32 = 0;
     unsafe {

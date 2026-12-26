@@ -12,10 +12,10 @@ use crate::window;
 use super::super::ocr;
 use super::super::system_io::{
     attach_encoded_image, capture_screen_png_bytes, capture_screen_raw_rgba_bytes,
-    decode_png_bytes_to_rgba, hide_windows_on_main_thread_sync, inspect_element_at,
-    list_desktop_windows, parse_capture_format, parse_capture_region, parse_image_encoding,
-    parse_png_compression, simulate_mouse_wheel,
-    strip_base64_prefix, CaptureFormat, CaptureRegion, ImageEncoding, PngCompression,
+    capture_ui_tree_snapshot, decode_png_bytes_to_rgba, hide_windows_on_main_thread_sync,
+    inspect_element_at, list_desktop_windows, parse_capture_format, parse_capture_region,
+    parse_image_encoding, parse_png_compression, simulate_mouse_wheel, strip_base64_prefix,
+    CaptureFormat, CaptureRegion, ImageEncoding, PngCompression, UiTreeSnapshotOptions,
 };
 use super::super::{load_enabled_manifest, validate_blob_key, verify_plugin_permission, write_plugin_blob_bytes};
 
@@ -366,6 +366,18 @@ pub(super) async fn handle(
                 .await
                 .map_err(|e| LukitError::InvalidPluginAction(format!("元素探测任务异常：{e}")))?;
             Ok(json!({ "element": element }))
+        }
+        "screen.getUiTreeSnapshot" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            let opts: UiTreeSnapshotOptions =
+                serde_json::from_value(payload.clone()).unwrap_or_default();
+            let default_viewport = window::list_displays_snapshot(app).virtual_bounds;
+            let snapshot = tauri::async_runtime::spawn_blocking(move || {
+                capture_ui_tree_snapshot(&opts, default_viewport)
+            })
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("UI 树快照采集任务异常：{e}")))?;
+            Ok(serde_json::to_value(snapshot)?)
         }
         "ocr.recognize" => {
             verify_plugin_permission(paths, plugin_id, "ocr.read")?;
