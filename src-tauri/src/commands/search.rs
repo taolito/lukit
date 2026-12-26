@@ -294,7 +294,7 @@ pub async fn execute_item(
     if item.id == "cmd:task-manager" {
         return Ok(ExecuteResponse {
             item_id: item.id,
-            message: "已打开任务管理器".to_string(),
+            message: "已打开任务管理".to_string(),
             should_hide: false,
             open_view: Some("task-manager".to_string()),
             plugin_session: None,
@@ -397,7 +397,8 @@ pub async fn execute_item(
                     eprintln!("[lukit] background launch failed for {title_owned}: {err}");
                     if let Some(win) = app_for_err.get_webview_window(window::MAIN_WINDOW_LABEL) {
                         use tauri::Emitter;
-                        let _ = win.emit(
+                        let _ = win.emit_to(
+                            win.label(),
                             "lukit://launch-error",
                             format!("启动 {title_owned} 失败：{err}"),
                         );
@@ -507,4 +508,9 @@ pub fn resize_window(height: f64, app: AppHandle) -> LukitResult<()> {
         crate::window::set_main_window_visible_height(&win, height);
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_main_window_metrics() -> crate::window::MainWindowMetrics {
+    crate::window::current_main_window_metrics()
 }

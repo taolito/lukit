@@ -153,7 +153,7 @@ pub fn open_plugin_window(
                 "window.__lukitApplyFeature && window.__lukitApplyFeature({fc_json}, {params_json});"
             ));
         }
-        let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
+        let _ = existing.emit_to(&label, EVENT_WINDOW_SHOWN, 0u64);
         emit_plugin_window_lifecycle(&existing, &label, "shown", "open");
         return Ok(snapshot_window_info(&existing, mode));
     }
@@ -391,7 +391,7 @@ pub fn open_plugin_window(
         } else {
             show_window_no_activate(&win);
         }
-        let _ = win.emit(EVENT_WINDOW_SHOWN, 0u64);
+        let _ = win.emit_to(&label, EVENT_WINDOW_SHOWN, 0u64);
     }
 
     Ok(PluginWindowInfo {
@@ -455,7 +455,7 @@ pub fn invalidate_plugin_runtime(app: &AppHandle, plugin_id: &str) {
     let _ = crate::plugin::sidecar_sessions::kill_sidecar_sessions(plugin_id, None);
     crate::plugin::plugin_tray::clear_plugin_tray_menu(app, plugin_id);
     if let Some(main) = app.get_webview_window("main") {
-        let _ = main.emit(EVENT_PLUGIN_INVALIDATED, plugin_id);
+        let _ = main.emit_to(main.label(), EVENT_PLUGIN_INVALIDATED, plugin_id);
     }
 }
 
@@ -630,7 +630,7 @@ pub fn toggle_plugin_window_for_manifest(
         } else {
             show_window_no_activate(&existing);
         }
-        let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
+        let _ = existing.emit_to(&target_label, EVENT_WINDOW_SHOWN, 0u64);
         emit_plugin_window_lifecycle(&existing, &target_label, "shown", "toggle");
         return Ok(true);
     }
@@ -692,6 +692,3 @@ pub fn toggle_plugin_window_for_manifest(
     open_plugin_window(app, &manifest.id, opts)?;
     Ok(true)
 }
-
-
-
