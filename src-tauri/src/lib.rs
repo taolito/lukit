@@ -211,6 +211,7 @@ pub fn run() {
             commands::get_bootstrap_state,
             commands::get_app_icons_batch,
             commands::resize_window,
+            commands::get_main_window_metrics,
             commands::get_index_stats,
             commands::rescan_apps,
             commands::get_config,

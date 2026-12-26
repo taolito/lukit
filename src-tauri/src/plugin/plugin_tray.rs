@@ -232,7 +232,7 @@ fn rebuild_lukit_tray_menu_on_main_thread(app: &AppHandle) -> LukitResult<()> {
 
     let toggle_item = MenuItem::with_id(app, "tray_toggle", &toggle_label, true, None::<&str>)
         .map_err(|e| LukitError::InvalidPluginAction(e.to_string()))?;
-    let tm_item = MenuItem::with_id(app, "tray_task_manager", "任务管理器", true, None::<&str>)
+    let tm_item = MenuItem::with_id(app, "tray_task_manager", "任务管理", true, None::<&str>)
         .map_err(|e| LukitError::InvalidPluginAction(e.to_string()))?;
     let _ = menu.append(&toggle_item);
     let _ = menu.append(&tm_item);
@@ -319,7 +319,7 @@ pub fn handle_tray_menu_event(app: &AppHandle, event_id: &str) -> bool {
         "itemId": item_id,
     });
     if let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL) {
-        let _ = main.emit(EVENT_TRAY_MENU_CLICK, payload.clone());
+        let _ = main.emit_to(main.label(), EVENT_TRAY_MENU_CLICK, payload.clone());
     }
     let prefix = crate::window::plugin_window_prefix(plugin_id);
     for (label, win) in app.webview_windows() {

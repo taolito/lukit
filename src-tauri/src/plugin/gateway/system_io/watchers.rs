@@ -80,7 +80,7 @@ pub fn start_fullscreen_watcher(app: tauri::AppHandle) {
                         "supported": cur.supported,
                     });
                     if let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL) {
-                        let _ = main.emit(EVENT_FULLSCREEN_CHANGED, payload.clone());
+                        let _ = main.emit_to(main.label(), EVENT_FULLSCREEN_CHANGED, payload.clone());
                     }
                     for (label, win) in app.webview_windows() {
                         if label.starts_with(crate::window::PLUGIN_WIN_PREFIX) {
@@ -400,7 +400,7 @@ pub const EVENT_POWER_EVENT: &str = "lukit://power-event";
 fn broadcast_system_event(app: &tauri::AppHandle, tauri_event: &str, payload: serde_json::Value) {
     use tauri::{Emitter, Manager};
     if let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL) {
-        let _ = main.emit(tauri_event, payload.clone());
+        let _ = main.emit_to(main.label(), tauri_event, payload.clone());
     }
     for (label, win) in app.webview_windows() {
         if label.starts_with(crate::window::PLUGIN_WIN_PREFIX) {
