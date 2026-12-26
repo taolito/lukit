@@ -242,6 +242,9 @@ fn build_sidecar_env(
     let mut env = caller_env.clone();
     let plugin_dir = paths.plugin_dir(plugin_id);
     let plugin_dir_str = plugin_dir.to_string_lossy().to_string();
+    let plugin_data_dir = paths.plugin_data_dir(plugin_id);
+    let _ = std::fs::create_dir_all(&plugin_data_dir);
+    let plugin_data_dir_str = plugin_data_dir.to_string_lossy().to_string();
 
     let (theme, material) = app
         .try_state::<crate::commands::AppState>()
@@ -258,8 +261,8 @@ fn build_sidecar_env(
         .unwrap_or_default();
 
     env.insert("LUKIT_PLUGIN_ID".to_string(), plugin_id.to_string());
-    env.insert("LUKIT_PLUGIN_DIR".to_string(), plugin_dir_str.clone());
-    env.insert("LUKIT_PLUGIN_DATA_DIR".to_string(), plugin_dir_str);
+    env.insert("LUKIT_PLUGIN_DIR".to_string(), plugin_dir_str);
+    env.insert("LUKIT_PLUGIN_DATA_DIR".to_string(), plugin_data_dir_str);
     env.insert("LUKIT_THEME".to_string(), theme);
     env.insert("LUKIT_MATERIAL".to_string(), material);
     if !accent.is_empty() {

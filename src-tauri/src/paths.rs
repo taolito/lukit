@@ -71,6 +71,12 @@ impl LukitPaths {
         self.plugins_dir.join(plugin_id)
     }
 
+    /// 插件独立运行期数据目录（~/.lukit/plugin-data/<plugin_id>/），与插件代码目录物理隔离，
+    /// 供 Sidecar 状态、日志、缓存、数据库自由读写，永不触发热重载误杀且跨升级保留数据。
+    pub fn plugin_data_dir(&self, plugin_id: &str) -> PathBuf {
+        self.root.join("plugin-data").join(plugin_id)
+    }
+
     /// 插件私有二进制附件目录（不参与 WebDAV 同步）
     pub fn plugin_blobs_dir(&self, plugin_id: &str) -> PathBuf {
         self.plugin_dir(plugin_id).join("blobs")

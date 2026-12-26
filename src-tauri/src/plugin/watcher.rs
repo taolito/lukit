@@ -59,18 +59,96 @@ fn file_meta_stamp(path: &Path) -> FileMetaStamp {
     }
 }
 
-fn should_skip_entry_name(name: &str) -> bool {
+/// 忽略运行期数据目录、临时文件与常见系统/缓存产物，避免插件写入状态或日志时误触发热重载销毁运行时
+fn should_skip_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name,
+        lower.as_str(),
+        "blobs"
+            | "data"
+            | "logs"
+            | "log"
+            | "cache"
+            | "tmp"
+            | "temp"
+            | "state"
+            | "runtime"
+            | "node_modules"
+            | ".git"
+    ) || lower.starts_with(".staging-")
+        || lower.starts_with(".backup-")
+        || lower.starts_with(".tmp-")
+}
+
+fn should_skip_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
         "data.json"
             | "sync-data.json"
             | "secrets.vault.json"
-            | "blobs"
-            | ".DS_Store"
-            | "Thumbs.db"
-    ) || name.starts_with(".staging-")
-        || name.starts_with(".backup-")
-        || name.starts_with(".tmp-")
+            | "authorized-dirs.json"
+            | ".ds_store"
+            | "thumbs.db"
+    ) || lower.starts_with(".staging-")
+        || lower.starts_with(".backup-")
+        || lower.starts_with(".tmp-")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".bak")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".log")
+        || lower.ends_with(".lock")
+        || lower.ends_with(".pid")
+        || lower.ends_with(".db")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite-wal")
+        || lower.ends_with(".sqlite-shm")
+}
+
+/// 仅对插件代码、清单、前端静态资源与 Sidecar 二进制目录计算指纹（白名单策略）：
+/// 无论插件在运行期向自身目录写入何种自定义状态 JSON / 缓存 / 日志，都不会误触发 `invalidate_plugin_runtime`。
+fn is_watchable_plugin_asset(rel_path: &str, file_name: &str) -> bool {
+    if should_skip_file_name(file_name) {
+        return false;
+    }
+    let lower_name = file_name.to_ascii_lowercase();
+    if matches!(lower_name.as_str(), "manifest.json" | "package.json") {
+        return true;
+    }
+    let lower_rel = rel_path.to_ascii_lowercase();
+    if lower_rel.starts_with("bin/") || lower_rel.starts_with("locales/") {
+        return true;
+    }
+    let Some((_, ext)) = lower_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "html"
+            | "htm"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "css"
+            | "wasm"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "ico"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "exe"
+            | "dll"
+            | "dylib"
+            | "so"
+            | "node"
+    )
 }
 
 fn collect_plugin_file_entries(
@@ -93,9 +171,6 @@ fn collect_plugin_file_entries(
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if should_skip_entry_name(name_str) {
-            continue;
-        }
         let path = entry.path();
         let rel = if prefix.is_empty() {
             name_str.to_string()
@@ -106,8 +181,14 @@ fn collect_plugin_file_entries(
             continue;
         };
         if meta.is_dir() {
+            if should_skip_dir_name(name_str) {
+                continue;
+            }
             collect_plugin_file_entries(&path, &rel, depth + 1, out);
         } else if meta.is_file() {
+            if !is_watchable_plugin_asset(&rel, name_str) {
+                continue;
+            }
             let mtime_nanos = meta
                 .modified()
                 .ok()
@@ -229,4 +310,49 @@ pub fn spawn_local_plugins_watcher(app: AppHandle, paths: LukitPaths) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_state_and_temp_files_do_not_trigger_plugin_invalidation() {
+        let base = std::env::temp_dir().join(format!(
+            "lukit-watcher-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(base.join("bin")).unwrap();
+        fs::write(base.join("manifest.json"), br#"{"id":"demo"}"#).unwrap();
+        fs::write(base.join("index.html"), b"<html></html>").unwrap();
+        fs::write(base.join("bin/demo-sidecar"), b"bin-v1").unwrap();
+
+        let h0 = hash_plugin_dir(&base);
+
+        // 模拟插件运行期写入状态文件、崩溃日志、宿主原子临时文件与授权目录配置
+        fs::write(base.join("monitor-state.json"), b"{\"traffic\":123}").unwrap();
+        fs::write(base.join("sidecar-crash.log"), b"ok").unwrap();
+        fs::write(base.join("data.json.tmp"), b"{}").unwrap();
+        fs::write(base.join("data.lukit.tmp"), b"{}").unwrap();
+        fs::write(base.join("authorized-dirs.json"), b"[]").unwrap();
+        fs::create_dir_all(base.join("cache")).unwrap();
+        fs::write(base.join("cache/metrics.db"), b"sqlite").unwrap();
+
+        let h1 = hash_plugin_dir(&base);
+        assert_eq!(h0, h1, "运行期状态/日志/临时文件不应改变插件代码指纹");
+
+        // 修改真实代码或二进制产物必须触发指纹变化
+        fs::write(base.join("index.html"), b"<html>v2</html>").unwrap();
+        let h2 = hash_plugin_dir(&base);
+        assert_ne!(h1, h2, "修改前端入口文件应触发热重载指纹变化");
+
+        fs::write(base.join("bin/demo-sidecar"), b"bin-v2-updated").unwrap();
+        let h3 = hash_plugin_dir(&base);
+        assert_ne!(h2, h3, "修改 Sidecar 二进制应触发热重载指纹变化");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
