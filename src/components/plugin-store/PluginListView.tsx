@@ -32,12 +32,16 @@ export interface PluginListViewProps {
   loading: boolean;
   importingLocal: boolean;
   installingIds: Record<string, boolean>;
+  updatableCount: number;
+  updatingAll: boolean;
+  updateAllProgress: { done: number; total: number } | null;
   visibleList: UnifiedPluginModel[];
   featuredPlugins: UnifiedPluginModel[];
   setSelectedPluginId: React.Dispatch<React.SetStateAction<string | null>>;
   setConfirmUninstallId: React.Dispatch<React.SetStateAction<string | null>>;
   loadAll: (forceRefresh?: boolean) => Promise<void>;
   handleInstall: (plugin: UnifiedPluginModel, e?: React.MouseEvent) => Promise<void>;
+  handleUpdateAll: () => Promise<void>;
   formatInstallLabel: (pluginId: string, compact?: boolean) => string;
   handleImportLocalPackage: () => Promise<void>;
   resolvePluginIcon: (p: UnifiedPluginModel) => FluentIconKind;
@@ -50,12 +54,16 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
   loading,
   importingLocal,
   installingIds,
+  updatableCount,
+  updatingAll,
+  updateAllProgress,
   visibleList,
   featuredPlugins,
   setSelectedPluginId,
   setConfirmUninstallId,
   loadAll,
   handleInstall,
+  handleUpdateAll,
   formatInstallLabel,
   handleImportLocalPackage,
   resolvePluginIcon,
@@ -147,6 +155,22 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
                   : getCategoryLabel(activeNav)}
               </div>
               <div className="store-header-actions">
+                {(updatableCount > 0 || updatingAll) && (
+                  <button
+                    type="button"
+                    className="fluent-btn primary"
+                    onClick={handleUpdateAll}
+                    disabled={updatingAll || loading}
+                    title={`一键更新全部 ${updatableCount} 个可更新插件`}
+                  >
+                    <ArrowUpCircle size={12} />
+                    <span>
+                      {updatingAll && updateAllProgress
+                        ? `更新中 (${updateAllProgress.done}/${updateAllProgress.total})`
+                        : `全部更新 (${updatableCount})`}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="fluent-btn"

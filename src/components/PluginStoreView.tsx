@@ -64,6 +64,11 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const [installProgress, setInstallProgress] = useState<
     Record<string, PluginInstallProgress>
   >({});
+  const [updatingAll, setUpdatingAll] = useState(false);
+  const [updateAllProgress, setUpdateAllProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [detailCache, setDetailCache] = useState<
     Record<string, StorePluginDetail>
   >({});
@@ -716,54 +721,112 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
     setRecordingShortcutTarget(null);
   };
 
+  const updatablePlugins = useMemo(
+    () => discoverModels.filter((p) => p.hasUpdate && Boolean(p.remoteEntry)),
+    [discoverModels]
+  );
+
+  const installPluginPayload = (remote: StorePluginView) => ({
+    id: remote.id,
+    name: remote.name,
+    version: remote.version,
+    description: remote.description,
+    author: remote.author,
+    downloadUrl: remote.downloadUrl,
+    sha256: remote.sha256,
+    permissions: remote.permissions,
+    category: remote.category ?? null,
+    size: remote.size ?? null,
+    cmds: remote.cmds ?? [],
+    regexCmds: remote.regexCmds ?? [],
+    detailDescription: remote.detailDescription ?? null,
+    detailPath: remote.detailPath ?? null,
+    detailUrl: remote.detailUrl ?? null,
+    iconUrl: remote.iconUrl ?? null,
+    downloads: remote.downloads ?? null,
+    screenshots: remote.screenshots ?? [],
+    screenshotThumbs: remote.screenshotThumbs ?? [],
+    highlights: remote.highlights ?? [],
+    homepage: remote.homepage ?? null,
+  });
+
+  const clearPluginInstallState = (pluginId: string) => {
+    setInstallingIds((prev) => {
+      if (!prev[pluginId]) return prev;
+      const next = { ...prev };
+      delete next[pluginId];
+      return next;
+    });
+    setInstallProgress((prev) => {
+      if (!(pluginId in prev)) return prev;
+      const next = { ...prev };
+      delete next[pluginId];
+      return next;
+    });
+  };
+
   const handleInstall = async (
     plugin: UnifiedPluginModel,
     e?: React.MouseEvent
   ) => {
     e?.stopPropagation();
     if (!plugin.remoteEntry || installingIds[plugin.id]) return;
+    setActionError(null);
     setInstallingIds((prev) => ({ ...prev, [plugin.id]: true }));
     try {
       await invoke<InstalledPluginSummary>("install_store_plugin", {
-        plugin: {
-          id: plugin.remoteEntry.id,
-          name: plugin.remoteEntry.name,
-          version: plugin.remoteEntry.version,
-          description: plugin.remoteEntry.description,
-          author: plugin.remoteEntry.author,
-          downloadUrl: plugin.remoteEntry.downloadUrl,
-          sha256: plugin.remoteEntry.sha256,
-          permissions: plugin.remoteEntry.permissions,
-          category: plugin.remoteEntry.category ?? null,
-          size: plugin.remoteEntry.size ?? null,
-          cmds: plugin.remoteEntry.cmds ?? [],
-          regexCmds: plugin.remoteEntry.regexCmds ?? [],
-          detailDescription: plugin.remoteEntry.detailDescription ?? null,
-          detailPath: plugin.remoteEntry.detailPath ?? null,
-          detailUrl: plugin.remoteEntry.detailUrl ?? null,
-          iconUrl: plugin.remoteEntry.iconUrl ?? null,
-          downloads: plugin.remoteEntry.downloads ?? null,
-          screenshots: plugin.remoteEntry.screenshots ?? [],
-          screenshotThumbs: plugin.remoteEntry.screenshotThumbs ?? [],
-          highlights: plugin.remoteEntry.highlights ?? [],
-          homepage: plugin.remoteEntry.homepage ?? null,
-        },
+        plugin: installPluginPayload(plugin.remoteEntry),
       });
       await loadAll();
     } catch (err) {
+      const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
+      setActionError(`安装/更新「${plugin.name}」失败：${msg}`);
     } finally {
-      setInstallingIds((prev) => {
-        if (!prev[plugin.id]) return prev;
-        const next = { ...prev };
-        delete next[plugin.id];
-        return next;
-      });
-      setInstallProgress((prev) => {
-        if (!(plugin.id in prev)) return prev;
-        const next = { ...prev };
-        delete next[plugin.id];
-        return next;
-      });
+      clearPluginInstallState(plugin.id);
+    }
+  };
+
+  const handleUpdateAll = async () => {
+    if (updatingAll) return;
+    const targets = updatablePlugins.filter(
+      (p) => Boolean(p.remoteEntry) && !installingIds[p.id]
+    );
+    if (targets.length === 0) return;
+
+    setUpdatingAll(true);
+    setActionError(null);
+    setUpdateAllProgress({ done: 0, total: targets.length });
+    const failures: string[] = [];
+
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        const plugin = targets[i];
+        if (!plugin.remoteEntry) continue;
+        setInstallingIds((prev) => ({ ...prev, [plugin.id]: true }));
+        try {
+          await invoke<InstalledPluginSummary>("install_store_plugin", {
+            plugin: installPluginPayload(plugin.remoteEntry),
+          });
+        } catch (err) {
+          const msg =
+            typeof err === "string"
+              ? err
+              : err instanceof Error
+              ? err.message
+              : String(err);
+          failures.push(`${plugin.name}（${msg}）`);
+        } finally {
+          clearPluginInstallState(plugin.id);
+          setUpdateAllProgress({ done: i + 1, total: targets.length });
+        }
+      }
+      await loadAll();
+      if (failures.length > 0) {
+        setActionError(`部分插件更新失败：${failures.join("；")}`);
+      }
+    } finally {
+      setUpdatingAll(false);
+      setUpdateAllProgress(null);
     }
   };
 
@@ -978,12 +1041,16 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
             loading={loading}
             importingLocal={importingLocal}
             installingIds={installingIds}
+            updatableCount={updatablePlugins.length}
+            updatingAll={updatingAll}
+            updateAllProgress={updateAllProgress}
             visibleList={visibleList}
             featuredPlugins={featuredPlugins}
             setSelectedPluginId={setSelectedPluginId}
             setConfirmUninstallId={setConfirmUninstallId}
             loadAll={loadAll}
             handleInstall={handleInstall}
+            handleUpdateAll={handleUpdateAll}
             formatInstallLabel={formatInstallLabel}
             handleImportLocalPackage={handleImportLocalPackage}
             resolvePluginIcon={resolvePluginIcon}
