@@ -48,6 +48,7 @@ import type {
   StandaloneWindowContext,
   ThemeInfo,
   TrayMenuClickEvent,
+  UiTreeSnapshotOptions,
   WindowBoundsChangeEvent,
   WriteAuthorizedFileOptions
 } from "./src/types/index";
@@ -963,6 +964,9 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         invoke("screen.listWindows", opts ?? {}),
       inspectElementAt: (x: number, y: number) =>
         invoke("screen.inspectElementAt", { x, y }),
+      /** 一次性批量抓取全屏或指定视口内的可见窗口与 UI 控件树快照（Windows UIA Batch CacheRequest + Win32 回退） */
+      getUiTreeSnapshot: (opts?: UiTreeSnapshotOptions) =>
+        invoke("screen.getUiTreeSnapshot", opts ?? {}),
     },
 
     system: {

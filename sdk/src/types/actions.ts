@@ -9,6 +9,8 @@ import type {
   DisplayRect,
   DisplaysSnapshot,
   ElementRectInfo,
+  UiTreeSnapshotOptions,
+  UiTreeSnapshotResult,
   FileDialogFilter,
   FullscreenStateInfo,
   ImageEncoding,
@@ -375,6 +377,10 @@ export interface LukitPluginPermissionMap {
   "screen.inspectElementAt": {
     args: { x: number; y: number };
     result: { element: ElementRectInfo | null };
+  };
+  "screen.getUiTreeSnapshot": {
+    args: UiTreeSnapshotOptions;
+    result: UiTreeSnapshotResult;
   };
   "attachment.listFiles": {
     args: Record<string, never>;

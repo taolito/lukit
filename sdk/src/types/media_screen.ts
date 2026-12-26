@@ -241,6 +241,102 @@ export interface ElementRectInfo {
   source?: "uia" | "win32" | string;
 }
 
+/** 跨平台归一化 UI 元素语义角色（Windows UIA / macOS AX / Linux AT-SPI 统一抽象） */
+export type UiElementRole =
+  | "window"
+  | "pane"
+  | "group"
+  | "document"
+  | "button"
+  | "splitButton"
+  | "checkbox"
+  | "radio"
+  | "combobox"
+  | "edit"
+  | "text"
+  | "image"
+  | "hyperlink"
+  | "list"
+  | "listItem"
+  | "menu"
+  | "menuBar"
+  | "menuItem"
+  | "tab"
+  | "tabItem"
+  | "toolbar"
+  | "tree"
+  | "treeItem"
+  | "table"
+  | "dataGrid"
+  | "dataItem"
+  | "header"
+  | "headerItem"
+  | "titleBar"
+  | "statusBar"
+  | "scrollBar"
+  | "slider"
+  | "spinner"
+  | "progressBar"
+  | "calendar"
+  | "thumb"
+  | "toolTip"
+  | "separator"
+  | "semanticZoom"
+  | "appBar"
+  | "custom"
+  | "unknown"
+  | (string & {});
+
+export interface UiTreeSnapshotOptions {
+  /** 可选物理像素裁剪区域；省略时默认覆盖整个虚拟桌面 */
+  bounds?: DisplayRect;
+  /** 按 Z-Order 最多遍历的可见顶层窗口数（默认 8，范围 1..32） */
+  maxWindows?: number;
+  /** 单窗口最大遍历深度（默认 8，范围 1..20） */
+  maxDepth?: number;
+  /** 全局最大返回节点数（默认 1200，范围 64..5000） */
+  maxNodes?: number;
+  /** 硬性耗时预算（毫秒，默认 120，范围 20..2000），超时后优雅截断 */
+  timeoutMs?: number;
+  /** 是否附带可访问性名称 name 与类名 className（默认 false 以降低体积与耗时） */
+  includeNames?: boolean;
+  /** 是否包含离屏节点（默认 false） */
+  includeOffscreen?: boolean;
+  /** 最小子元素宽高（物理像素，默认 4，范围 1..64） */
+  minSize?: number;
+  /** 是否纳入任务栏（默认 true） */
+  includeTaskbar?: boolean;
+}
+
+export interface UiTreeNode {
+  id: number;
+  /** 父节点在 nodes 中的下标；顶层窗口根节点为 -1 */
+  parentIdx: number;
+  /** 所属窗口在 windows 中的下标（即 Z-Order，0 为最前） */
+  windowIdx: number;
+  /** 相对窗口根节点的深度（0 为窗口自身） */
+  depth: number;
+  /** 物理屏幕坐标矩形（已裁剪至父窗口与 viewport 范围内） */
+  bounds: DisplayRect;
+  /** 跨平台归一化语义角色 */
+  role: UiElementRole;
+  /** 平台原生控件类型 ID（Windows 下为 UIA_CONTROLTYPE_ID） */
+  controlTypeId?: number;
+  name?: string;
+  className?: string;
+}
+
+export interface UiTreeSnapshotResult {
+  platform: "windows" | "macos" | "linux" | string;
+  /** 数据来源："uia" | "win32" | "unsupported" */
+  source: "uia" | "win32" | "unsupported" | string;
+  elapsedMs: number;
+  truncated: boolean;
+  viewport: DisplayRect;
+  windows: DesktopWindowInfo[];
+  nodes: UiTreeNode[];
+}
+
 export interface PluginWindowMessageEvent {
   pluginId: string | null;
   from: string | null;
@@ -278,4 +374,3 @@ export interface OcrResult {
   height: number;
   lines: OcrLine[];
 }
-
