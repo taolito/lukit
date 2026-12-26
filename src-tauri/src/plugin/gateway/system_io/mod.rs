@@ -1,5 +1,6 @@
 mod authorized_fs;
 mod capture;
+mod dxgi_capture;
 mod file_dialog;
 mod image_codec;
 mod input_sim;

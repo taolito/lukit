@@ -258,6 +258,8 @@ export interface OpenPluginWindowOptions {
   opacity?: number;
   /** 独立窗口性能与内存档位（v0.2.20+；省略时 fullscreen-overlay 默认 "high"，其余默认 "balanced"） */
   performanceProfile?: PluginWindowPerformanceProfile;
+  /** 透传给独立窗口的任意 JSON 参数对象（v0.2.23+；随 lukit:enter 内存直传，冷/热启动均免落盘） */
+  params?: unknown;
 }
 
 export type ShortcutOpenMode = "window" | "main";
@@ -287,6 +289,7 @@ export interface StandaloneWindowContext {
   featureCode?: string;
   label?: string;
   mode?: PluginWindowMode;
+  params?: unknown;
 }
 
 export interface SidecarInvokeOptions {

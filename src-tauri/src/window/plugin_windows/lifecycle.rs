@@ -78,8 +78,11 @@ pub fn open_plugin_window(
         _ => opts.decorations.unwrap_or(true),
     };
 
-    // 若同名独立窗口已存在，按配置隐藏主窗并在隐藏态或 cursor 锚点时重定位后可靠置前聚焦
+    // 若同名独立窗口已存在：静默预热直接返回；否则按配置隐藏主窗、重定位、激活并透传最新参数
     if let Some(existing) = app.get_webview_window(&label) {
+        if opts.silent_prewarm {
+            return Ok(snapshot_window_info(&existing, mode));
+        }
         if opts.hide_main_window {
             let _ = hide_launcher(app);
         }
@@ -136,12 +139,19 @@ pub fn open_plugin_window(
         } else {
             show_window_no_activate(&existing);
         }
-        if let Some(fc) = opts.feature_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(fc_json) = serde_json::to_string(fc) {
-                let _ = existing.eval(&format!(
-                    "window.__lukitApplyFeature && window.__lukitApplyFeature({fc_json});"
-                ));
-            }
+        let fc_opt = opts.feature_code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if fc_opt.is_some() || opts.params.is_some() {
+            let fc_json = fc_opt
+                .and_then(|fc| serde_json::to_string(fc).ok())
+                .unwrap_or_else(|| "null".to_string());
+            let params_json = opts
+                .params
+                .as_ref()
+                .and_then(|p| serde_json::to_string(p).ok())
+                .unwrap_or_else(|| "null".to_string());
+            let _ = existing.eval(&format!(
+                "window.__lukitApplyFeature && window.__lukitApplyFeature({fc_json}, {params_json});"
+            ));
         }
         let _ = existing.emit(EVENT_WINDOW_SHOWN, 0u64);
         emit_plugin_window_lifecycle(&existing, &label, "shown", "open");
@@ -162,7 +172,7 @@ pub fn open_plugin_window(
         )));
     }
 
-    if opts.hide_main_window {
+    if !opts.silent_prewarm && opts.hide_main_window {
         let _ = hide_launcher(app);
     }
 
@@ -242,6 +252,8 @@ pub fn open_plugin_window(
         &cur_theme,
         &cur_material,
         reusable_flag,
+        opts.params.as_ref(),
+        opts.silent_prewarm,
     );
 
     #[allow(unused_mut)]
@@ -372,18 +384,20 @@ pub fn open_plugin_window(
         let _ = apply_window_opacity(&win, opacity);
     }
 
-    mark_plugin_window_shown(&label, PLUGIN_COLD_BLUR_GRACE_MS);
-    if opts.focus.unwrap_or(true) {
-        force_activate_window(&win);
-    } else {
-        show_window_no_activate(&win);
+    if !opts.silent_prewarm {
+        mark_plugin_window_shown(&label, PLUGIN_COLD_BLUR_GRACE_MS);
+        if opts.focus.unwrap_or(true) {
+            force_activate_window(&win);
+        } else {
+            show_window_no_activate(&win);
+        }
+        let _ = win.emit(EVENT_WINDOW_SHOWN, 0u64);
     }
-    let _ = win.emit(EVENT_WINDOW_SHOWN, 0u64);
 
     Ok(PluginWindowInfo {
         label,
         mode: mode.to_string(),
-        visible: true,
+        visible: !opts.silent_prewarm,
         width,
         height,
         x,
@@ -671,6 +685,8 @@ pub fn toggle_plugin_window_for_manifest(
             MAX_WINDOWS_PER_PLUGIN
         }),
         performance_profile: spec.performance_profile.clone(),
+        params: None,
+        silent_prewarm: false,
     };
 
     open_plugin_window(app, &manifest.id, opts)?;

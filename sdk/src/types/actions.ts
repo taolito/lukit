@@ -153,6 +153,7 @@ export interface LukitPluginPermissionMap {
 
   // === P1 启动器高频与后台能力 ===
   "window.open": { args: OpenPluginWindowOptions; result: PluginWindowInfo };
+  "window.prewarm": { args: OpenPluginWindowOptions; result: PluginWindowInfo };
   "window.close": { args: { label?: string }; result: { ok: boolean; closed: number } };
   "window.setBounds": {
     args: {

@@ -1,0 +1,390 @@
+#[cfg(target_os = "windows")]
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(target_os = "windows")]
+use crate::error::{LukitError, LukitResult};
+
+/// 高速原地 BGRA -> RGBA 转换（以 u32 为单位展开，避免在 opt-level="s" 下逐字节交换退化）
+#[inline]
+pub(super) fn bgra_to_rgba_in_place(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let v = u32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
+        // Little-endian BGRA: [B, G, R, A] -> RGBA: [R, G, B, 255]
+        let swapped = (v & 0x0000_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16) | 0xFF00_0000;
+        px.copy_from_slice(&swapped.to_ne_bytes());
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+fn copy_bgra_row_to_rgba(src_bgra: &[u8], dst_rgba: &mut [u8]) {
+    for (s, d) in src_bgra.chunks_exact(4).zip(dst_rgba.chunks_exact_mut(4)) {
+        let v = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+        let swapped = (v & 0x0000_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16) | 0xFF00_0000;
+        d.copy_from_slice(&swapped.to_ne_bytes());
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::{copy_bgra_row_to_rgba, LukitError, LukitResult, Mutex, OnceLock};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO,
+    };
+
+    struct OutputDup {
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        duplication: IDXGIOutputDuplication,
+        staging: Option<ID3D11Texture2D>,
+        cached_rgba: Vec<u8>,
+        has_frame: bool,
+    }
+
+    // D3D11/DXGI COM 接口在 Mutex 独占保护下跨工作线程安全访问
+    unsafe impl Send for OutputDup {}
+
+    struct DxgiCaptureState {
+        outputs: Vec<OutputDup>,
+    }
+
+    static DXGI_STATE: OnceLock<Mutex<Option<DxgiCaptureState>>> = OnceLock::new();
+
+    fn state_mutex() -> &'static Mutex<Option<DxgiCaptureState>> {
+        DXGI_STATE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn init_dxgi_state() -> LukitResult<DxgiCaptureState> {
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()
+                .map_err(|e| LukitError::InvalidPluginAction(format!("DXGI 工厂初始化失败：{e}")))?;
+
+            let mut outputs = Vec::new();
+            let mut adapter_idx = 0u32;
+            loop {
+                let adapter: IDXGIAdapter1 = match factory.EnumAdapters1(adapter_idx) {
+                    Ok(a) => a,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(_) => break,
+                };
+                adapter_idx += 1;
+
+                let mut adapter_outputs = Vec::new();
+                let mut out_idx = 0u32;
+                loop {
+                    let output = match adapter.EnumOutputs(out_idx) {
+                        Ok(o) => o,
+                        Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                        Err(_) => break,
+                    };
+                    out_idx += 1;
+
+                    let desc = match output.GetDesc() {
+                        Ok(d) => d,
+                        Err(_) => continue,
+                    };
+                    if !desc.AttachedToDesktop.as_bool() {
+                        continue;
+                    }
+                    // 若存在旋转屏，退回 GDI 以保证几何方向完全一致
+                    if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
+                        && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
+                    {
+                        return Err(LukitError::InvalidPluginAction(
+                            "检测到旋转显示器，回退至 GDI 抓屏".into(),
+                        ));
+                    }
+                    let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(0) as u32;
+                    let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(0) as u32;
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    adapter_outputs.push((output, desc.DesktopCoordinates.left, desc.DesktopCoordinates.top, w, h));
+                }
+
+                if adapter_outputs.is_empty() {
+                    continue;
+                }
+
+                let mut device: Option<ID3D11Device> = None;
+                let mut context: Option<ID3D11DeviceContext> = None;
+                let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map_err(|e| LukitError::InvalidPluginAction(format!("D3D11 设备创建失败：{e}")))?;
+
+                let device = device.ok_or_else(|| {
+                    LukitError::InvalidPluginAction("D3D11 设备为空".into())
+                })?;
+                let context = context.ok_or_else(|| {
+                    LukitError::InvalidPluginAction("D3D11 上下文为空".into())
+                })?;
+
+                for (output, left, top, width, height) in adapter_outputs {
+                    let output1: IDXGIOutput1 = output.cast().map_err(|e| {
+                        LukitError::InvalidPluginAction(format!("获取 IDXGIOutput1 失败：{e}"))
+                    })?;
+                    let duplication = output1.DuplicateOutput(&device).map_err(|e| {
+                        LukitError::InvalidPluginAction(format!("DuplicateOutput 失败：{e}"))
+                    })?;
+                    outputs.push(OutputDup {
+                        left,
+                        top,
+                        width,
+                        height,
+                        device: device.clone(),
+                        context: context.clone(),
+                        duplication,
+                        staging: None,
+                        cached_rgba: vec![0u8; (width as usize) * (height as usize) * 4],
+                        has_frame: false,
+                    });
+                }
+            }
+
+            if outputs.is_empty() {
+                return Err(LukitError::InvalidPluginAction(
+                    "未发现可用的 DXGI 桌面输出".into(),
+                ));
+            }
+            Ok(DxgiCaptureState { outputs })
+        }
+    }
+
+    enum AcquireStatus {
+        Updated,
+        Unchanged,
+        AccessLost,
+        Unsupported(String),
+    }
+
+    fn refresh_output_frame(out: &mut OutputDup, force_fresh: bool) -> AcquireStatus {
+        unsafe {
+            let timeout_ms = if !out.has_frame {
+                60
+            } else if force_fresh {
+                32
+            } else {
+                0
+            };
+
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            match out
+                .duplication
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+            {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    return if out.has_frame {
+                        AcquireStatus::Unchanged
+                    } else {
+                        AcquireStatus::Unsupported("首帧等待超时".into())
+                    };
+                }
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    return AcquireStatus::AccessLost;
+                }
+                Err(e) => {
+                    return AcquireStatus::Unsupported(format!("AcquireNextFrame 失败：{e}"));
+                }
+            }
+
+            let copy_result = (|| -> Result<(), AcquireStatus> {
+                let res = resource.ok_or_else(|| {
+                    AcquireStatus::Unsupported("DXGI 帧资源为空".into())
+                })?;
+                let src_tex: ID3D11Texture2D = res.cast().map_err(|e| {
+                    AcquireStatus::Unsupported(format!("帧资源转换 Texture2D 失败：{e}"))
+                })?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                src_tex.GetDesc(&mut desc);
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                    return Err(AcquireStatus::Unsupported(format!(
+                        "非标准 8-bit BGRA 桌面格式（{:?}），回退 GDI",
+                        desc.Format
+                    )));
+                }
+                if desc.Width != out.width || desc.Height != out.height {
+                    return Err(AcquireStatus::AccessLost);
+                }
+
+                if out.staging.is_none() {
+                    let mut staging_desc = desc;
+                    staging_desc.Usage = D3D11_USAGE_STAGING;
+                    staging_desc.BindFlags = 0;
+                    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    staging_desc.MiscFlags = 0;
+                    let mut created = None;
+                    out.device
+                        .CreateTexture2D(&staging_desc, None, Some(&mut created))
+                        .map_err(|e| {
+                            AcquireStatus::Unsupported(format!("创建 Staging Texture 失败：{e}"))
+                        })?;
+                    out.staging = created;
+                }
+
+                let staging = out.staging.as_ref().ok_or_else(|| {
+                    AcquireStatus::Unsupported("Staging Texture 缺失".into())
+                })?;
+                out.context.CopyResource(staging, &src_tex);
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                out.context
+                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| {
+                        AcquireStatus::Unsupported(format!("Map Staging Texture 失败：{e}"))
+                    })?;
+
+                let row_bytes = (out.width as usize) * 4;
+                let row_pitch = mapped.RowPitch as usize;
+                let src_base = mapped.pData as *const u8;
+                for y in 0..(out.height as usize) {
+                    let src_row = std::slice::from_raw_parts(src_base.add(y * row_pitch), row_bytes);
+                    let dst_row = &mut out.cached_rgba[y * row_bytes..(y + 1) * row_bytes];
+                    copy_bgra_row_to_rgba(src_row, dst_row);
+                }
+                out.context.Unmap(staging, 0);
+                out.has_frame = true;
+                Ok(())
+            })();
+
+            let _ = out.duplication.ReleaseFrame();
+
+            match copy_result {
+                Ok(()) => AcquireStatus::Updated,
+                Err(status) => status,
+            }
+        }
+    }
+
+    pub fn capture_region_dxgi(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        force_fresh: bool,
+    ) -> LukitResult<Vec<u8>> {
+        let mut guard = state_mutex()
+            .lock()
+            .map_err(|_| LukitError::InvalidPluginAction("DXGI 状态锁异常".into()))?;
+        if guard.is_none() {
+            *guard = Some(init_dxgi_state()?);
+        }
+
+        let req_right = x.saturating_add(width as i32);
+        let req_bottom = y.saturating_add(height as i32);
+
+        let mut any_hit = false;
+        let mut need_reset = false;
+        let mut fallback_reason: Option<String> = None;
+
+        if let Some(state) = guard.as_mut() {
+            for out in &mut state.outputs {
+                let out_right = out.left.saturating_add(out.width as i32);
+                let out_bottom = out.top.saturating_add(out.height as i32);
+                let inter_left = x.max(out.left);
+                let inter_top = y.max(out.top);
+                let inter_right = req_right.min(out_right);
+                let inter_bottom = req_bottom.min(out_bottom);
+                if inter_left >= inter_right || inter_top >= inter_bottom {
+                    continue;
+                }
+                any_hit = true;
+                match refresh_output_frame(out, force_fresh) {
+                    AcquireStatus::Updated | AcquireStatus::Unchanged => {}
+                    AcquireStatus::AccessLost => {
+                        need_reset = true;
+                        fallback_reason = Some("DXGI 会话失效，回退 GDI".into());
+                        break;
+                    }
+                    AcquireStatus::Unsupported(msg) => {
+                        fallback_reason = Some(msg);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if need_reset {
+            *guard = None;
+        }
+        if let Some(reason) = fallback_reason {
+            return Err(LukitError::InvalidPluginAction(reason));
+        }
+        if !any_hit {
+            return Err(LukitError::InvalidPluginAction(
+                "目标区域未命中任何 DXGI 显示器输出".into(),
+            ));
+        }
+
+        let state = guard.as_ref().unwrap();
+        let dst_stride = (width as usize) * 4;
+        let mut rgba = vec![0u8; dst_stride * (height as usize)];
+
+        for out in &state.outputs {
+            let out_right = out.left.saturating_add(out.width as i32);
+            let out_bottom = out.top.saturating_add(out.height as i32);
+            let inter_left = x.max(out.left);
+            let inter_top = y.max(out.top);
+            let inter_right = req_right.min(out_right);
+            let inter_bottom = req_bottom.min(out_bottom);
+            if inter_left >= inter_right || inter_top >= inter_bottom {
+                continue;
+            }
+            let copy_w = (inter_right - inter_left) as usize;
+            let copy_h = (inter_bottom - inter_top) as usize;
+            let src_x = (inter_left - out.left) as usize;
+            let src_y = (inter_top - out.top) as usize;
+            let dst_x = (inter_left - x) as usize;
+            let dst_y = (inter_top - y) as usize;
+            let src_stride = (out.width as usize) * 4;
+            let copy_bytes = copy_w * 4;
+
+            for row in 0..copy_h {
+                let s_off = (src_y + row) * src_stride + src_x * 4;
+                let d_off = (dst_y + row) * dst_stride + dst_x * 4;
+                rgba[d_off..d_off + copy_bytes]
+                    .copy_from_slice(&out.cached_rgba[s_off..s_off + copy_bytes]);
+            }
+        }
+
+        Ok(rgba)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn capture_region_dxgi(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    force_fresh: bool,
+) -> LukitResult<Vec<u8>> {
+    imp::capture_region_dxgi(x, y, width, height, force_fresh)
+}

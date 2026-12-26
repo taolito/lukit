@@ -272,6 +272,10 @@ pub struct PluginWindowOptions {
     pub max_windows: Option<usize>,
     /// 窗口性能档位（"balanced" | "high" | "low-memory"）
     pub performance_profile: Option<String>,
+    /// 透传给独立窗口的参数对象（随 lukit:enter 内存直传，冷/热启动均免落盘）
+    pub params: Option<serde_json::Value>,
+    /// 仅后台静默创建隐藏窗口完成 WebView 预热，不隐藏主窗、不显示、不抢焦点
+    pub silent_prewarm: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

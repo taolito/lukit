@@ -8,6 +8,8 @@ pub(super) fn build_standalone_init_script(
     theme: &str,
     material: &str,
     reusable: bool,
+    params: Option<&serde_json::Value>,
+    prewarmed: bool,
 ) -> String {
     let ctx = json!({
         "pluginId": plugin_id,
@@ -15,6 +17,8 @@ pub(super) fn build_standalone_init_script(
         "mode": mode,
         "featureCode": feature_code,
         "reusable": reusable,
+        "params": params.cloned().unwrap_or(serde_json::Value::Null),
+        "prewarmed": prewarmed,
     });
     let initial_theme = json!({
         "theme": theme,
@@ -112,7 +116,7 @@ pub(super) fn build_standalone_init_script(
         name: "",
         version: "",
         route: null,
-        params: null,
+        params: ctx.params !== undefined ? ctx.params : null,
         attachment: null,
         attachmentSeq: null,
         input: {{ value: "", rev: 0, source: "enter" }},
@@ -130,16 +134,25 @@ pub(super) fn build_standalone_init_script(
       }}, "*");
     }} catch (_) {{}}
   }}
-  window.__lukitApplyFeature = function(nextFeatureCode) {{
-    if (typeof nextFeatureCode === "string" && nextFeatureCode.trim()) {{
+  window.__lukitApplyFeature = function(nextFeatureCode, nextParams) {{
+    ctx.prewarmed = false;
+    var hasFeature = typeof nextFeatureCode === "string" && nextFeatureCode.trim().length > 0;
+    if (hasFeature) {{
       ctx.featureCode = nextFeatureCode.trim();
+    }}
+    if (arguments.length >= 2) {{
+      ctx.params = nextParams === undefined ? null : nextParams;
+    }}
+    if (ctx.featureCode) {{
       publishFeature();
     }}
   }};
   publishTheme();
   window.addEventListener("DOMContentLoaded", function() {{
     publishTheme();
-    publishFeature();
+    if (!ctx.prewarmed) {{
+      publishFeature();
+    }}
   }}, {{ once: true }});
   window.__LUKIT_STANDALONE__ = ctx;
   window.__lukitNativeInvoke = function(action, payload) {{
@@ -149,7 +162,8 @@ pub(super) fn build_standalone_init_script(
         pluginId: ctx.pluginId,
         featureCode: ctx.featureCode || null,
         label: ctx.label,
-        mode: ctx.mode
+        mode: ctx.mode,
+        params: ctx.params !== undefined ? ctx.params : null
       }});
     }}
     if (!window.__TAURI_INTERNALS__ || typeof window.__TAURI_INTERNALS__.invoke !== "function") {{

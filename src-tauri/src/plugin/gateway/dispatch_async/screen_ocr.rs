@@ -190,8 +190,8 @@ pub(super) async fn handle(
                     }
                 }
                 match capture_format {
-                    CaptureFormat::Png => capture_screen_png_bytes(cap_region, interactive, compression),
-                    CaptureFormat::RawRgba => capture_screen_raw_rgba_bytes(cap_region, interactive),
+                    CaptureFormat::Png => capture_screen_png_bytes(cap_region, interactive, compression, was_visible),
+                    CaptureFormat::RawRgba => capture_screen_raw_rgba_bytes(cap_region, interactive, was_visible),
                 }
             })
             .await

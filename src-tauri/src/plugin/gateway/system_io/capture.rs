@@ -5,14 +5,15 @@ use std::process::Command;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::Cursor;
 
 use serde_json::Value;
 
 use crate::error::{LukitError, LukitResult};
-use super::image_codec::{
-    rgba_to_png_bytes_with_compression, PngCompression,
-};
+#[cfg(not(target_os = "windows"))]
+use super::image_codec::decode_png_bytes_to_rgba;
+use super::image_codec::{rgba_to_png_bytes_with_compression, PngCompression};
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::plugin::gateway) struct CaptureRegion {
@@ -40,6 +41,7 @@ pub(in crate::plugin::gateway) fn parse_capture_region(payload: &Value) -> Optio
 }
 
 /// 仅读取 PNG 头部尺寸，避免为获取宽高完整解码整张位图
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_png_dimensions(bytes: &[u8]) -> LukitResult<(u32, u32)> {
     let decoder = png::Decoder::new(Cursor::new(bytes));
     let reader = decoder
@@ -49,110 +51,132 @@ fn read_png_dimensions(bytes: &[u8]) -> LukitResult<(u32, u32)> {
     Ok((info.width, info.height))
 }
 
+#[cfg(target_os = "windows")]
+fn resolve_windows_capture_bounds(region: Option<CaptureRegion>) -> (i32, i32, u32, u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    if let Some(r) = region {
+        (r.x, r.y, r.width.clamp(1, 16384), r.height.clamp(1, 16384))
+    } else {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as u32;
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as u32;
+        (vx, vy, vw.min(16384), vh.min(16384))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_windows_gdi_rgba(x: i32, y: i32, width: u32, height: u32) -> LukitResult<Vec<u8>> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        SRCCOPY,
+    };
+
+    unsafe {
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return Err(LukitError::InvalidPluginAction("无法获取屏幕 DC".into()));
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+        if mem_dc.is_null() || bmp.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
+            if !mem_dc.is_null() {
+                DeleteDC(mem_dc);
+            }
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return Err(LukitError::InvalidPluginAction("创建截图位图失败".into()));
+        }
+
+        let old_obj = SelectObject(mem_dc, bmp);
+        let blt_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            screen_dc,
+            x,
+            y,
+            SRCCOPY,
+        );
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = width as i32;
+        // 负高度表示自顶向下排列，直接匹配 RGBA/PNG 扫描行顺序
+        bmi.bmiHeader.biHeight = -(height as i32);
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        let lines = if blt_ok != 0 {
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                height,
+                rgba.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        SelectObject(mem_dc, old_obj);
+        DeleteObject(bmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+        if blt_ok == 0 || lines == 0 {
+            return Err(LukitError::InvalidPluginAction("读取屏幕像素数据失败".into()));
+        }
+
+        super::dxgi_capture::bgra_to_rgba_in_place(&mut rgba);
+        Ok(rgba)
+    }
+}
+
+/// Windows 抓屏主入口：优先走 DXGI Desktop Duplication（通常 5–15ms），
+/// 在旋转屏、HDR、RDP、UAC 或首帧静态超时场景下无缝回退至 GDI BitBlt。
+#[cfg(target_os = "windows")]
+fn capture_windows_rgba_bytes(
+    region: Option<CaptureRegion>,
+    force_fresh: bool,
+) -> LukitResult<(u32, u32, Vec<u8>)> {
+    let (x, y, width, height) = resolve_windows_capture_bounds(region);
+    if let Ok(rgba) = super::dxgi_capture::capture_region_dxgi(x, y, width, height, force_fresh) {
+        return Ok((width, height, rgba));
+    }
+    let rgba = capture_windows_gdi_rgba(x, y, width, height)?;
+    Ok((width, height, rgba))
+}
+
 /// 跨平台屏幕截图（返回 width, height, 原始 PNG 字节；默认使用 Fast 编码以显著降低 4K/多屏延迟）
 pub(in crate::plugin::gateway) fn capture_screen_png_bytes(
     region: Option<CaptureRegion>,
     _interactive: bool,
     compression: PngCompression,
+    force_fresh: bool,
 ) -> LukitResult<(u32, u32, Vec<u8>)> {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Graphics::Gdi::{
-            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-            DIB_RGB_COLORS, SRCCOPY,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN,
-        };
-
-        let (x, y, width, height) = if let Some(r) = region {
-            (r.x, r.y, r.width.clamp(1, 16384), r.height.clamp(1, 16384))
-        } else {
-            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as u32;
-            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as u32;
-            (vx, vy, vw.min(16384), vh.min(16384))
-        };
-
-        unsafe {
-            let screen_dc = GetDC(std::ptr::null_mut());
-            if screen_dc.is_null() {
-                return Err(LukitError::InvalidPluginAction("无法获取屏幕 DC".into()));
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
-            if mem_dc.is_null() || bmp.is_null() {
-                if !bmp.is_null() {
-                    DeleteObject(bmp);
-                }
-                if !mem_dc.is_null() {
-                    DeleteDC(mem_dc);
-                }
-                ReleaseDC(std::ptr::null_mut(), screen_dc);
-                return Err(LukitError::InvalidPluginAction("创建截图位图失败".into()));
-            }
-
-            let old_obj = SelectObject(mem_dc, bmp);
-            let blt_ok = BitBlt(
-                mem_dc,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                screen_dc,
-                x,
-                y,
-                SRCCOPY,
-            );
-
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = width as i32;
-            // 负高度表示自顶向下排列，直接匹配 PNG 扫描行顺序
-            bmi.bmiHeader.biHeight = -(height as i32);
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
-            let lines = if blt_ok != 0 {
-                GetDIBits(
-                    mem_dc,
-                    bmp,
-                    0,
-                    height,
-                    bgra.as_mut_ptr() as *mut _,
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                )
-            } else {
-                0
-            };
-
-            SelectObject(mem_dc, old_obj);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
-
-            if blt_ok == 0 || lines == 0 {
-                return Err(LukitError::InvalidPluginAction("读取屏幕像素数据失败".into()));
-            }
-
-            // BGRA -> RGBA
-            for px in bgra.chunks_exact_mut(4) {
-                px.swap(0, 2);
-                px[3] = 255;
-            }
-            let png_bytes = rgba_to_png_bytes_with_compression(width, height, &bgra, compression)?;
-            return Ok((width, height, png_bytes));
-        }
+        let (width, height, rgba) = capture_windows_rgba_bytes(region, force_fresh)?;
+        let png_bytes = rgba_to_png_bytes_with_compression(width, height, &rgba, compression)?;
+        return Ok((width, height, png_bytes));
     }
 
     #[cfg(target_os = "macos")]
     {
+        let _ = force_fresh;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -181,6 +205,7 @@ pub(in crate::plugin::gateway) fn capture_screen_png_bytes(
 
     #[cfg(target_os = "linux")]
     {
+        let _ = force_fresh;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -241,104 +266,18 @@ pub(in crate::plugin::gateway) fn parse_capture_format(payload: &Value) -> Captu
 pub(in crate::plugin::gateway) fn capture_screen_raw_rgba_bytes(
     region: Option<CaptureRegion>,
     interactive: bool,
+    force_fresh: bool,
 ) -> LukitResult<(u32, u32, Vec<u8>)> {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Graphics::Gdi::{
-            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-            DIB_RGB_COLORS, SRCCOPY,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN,
-        };
         let _ = interactive;
-
-        let (x, y, width, height) = if let Some(r) = region {
-            (r.x, r.y, r.width.clamp(1, 16384), r.height.clamp(1, 16384))
-        } else {
-            let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-            let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-            let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as u32;
-            let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as u32;
-            (vx, vy, vw.min(16384), vh.min(16384))
-        };
-
-        unsafe {
-            let screen_dc = GetDC(std::ptr::null_mut());
-            if screen_dc.is_null() {
-                return Err(LukitError::InvalidPluginAction("无法获取屏幕 DC".into()));
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
-            if mem_dc.is_null() || bmp.is_null() {
-                if !bmp.is_null() {
-                    DeleteObject(bmp);
-                }
-                if !mem_dc.is_null() {
-                    DeleteDC(mem_dc);
-                }
-                ReleaseDC(std::ptr::null_mut(), screen_dc);
-                return Err(LukitError::InvalidPluginAction("创建截图位图失败".into()));
-            }
-
-            let old_obj = SelectObject(mem_dc, bmp);
-            let blt_ok = BitBlt(
-                mem_dc,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                screen_dc,
-                x,
-                y,
-                SRCCOPY,
-            );
-
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = width as i32;
-            bmi.bmiHeader.biHeight = -(height as i32);
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-            let lines = if blt_ok != 0 {
-                GetDIBits(
-                    mem_dc,
-                    bmp,
-                    0,
-                    height,
-                    rgba.as_mut_ptr() as *mut _,
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                )
-            } else {
-                0
-            };
-
-            SelectObject(mem_dc, old_obj);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
-
-            if blt_ok == 0 || lines == 0 {
-                return Err(LukitError::InvalidPluginAction("读取屏幕像素数据失败".into()));
-            }
-
-            for px in rgba.chunks_exact_mut(4) {
-                px.swap(0, 2);
-                px[3] = 255;
-            }
-            return Ok((width, height, rgba));
-        }
+        return capture_windows_rgba_bytes(region, force_fresh);
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let (_, _, png_bytes) = capture_screen_png_bytes(region, interactive, PngCompression::Fast)?;
+        let (_, _, png_bytes) =
+            capture_screen_png_bytes(region, interactive, PngCompression::Fast, force_fresh)?;
         decode_png_bytes_to_rgba(&png_bytes)
     }
 }

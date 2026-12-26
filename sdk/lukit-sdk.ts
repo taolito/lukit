@@ -804,6 +804,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
 
     window: {
       open: (opts?: OpenPluginWindowOptions) => invoke("window.open", opts),
+      prewarm: (opts?: OpenPluginWindowOptions) => invoke("window.prewarm", opts),
       close: (label?: string) => invoke("window.close", label ? { label } : {}),
       setBounds: (bounds: {
         label?: string;

@@ -442,6 +442,11 @@ wasm-pack build --target web --out-dir dist/pkg
 
 > **性能与内存档位（v0.2.20+）**：独立窗口在 `manifest.json` 的 `windowMode` 或 `window.open()` / `window.setLayout()` 中支持可选字段 `performanceProfile`（`"balanced"` | `"high"` | `"low-memory"`）。省略时 `fullscreen-overlay` 自动使用 `"high"`（常驻 Normal 内存目标等级，防止 4K 遮罩/WASM/画布交互中途被 GC 或工作集裁剪打断），其余模式默认 `"balanced"`（显示时 Normal、隐藏空闲 15s 后自动降级 Low）；轻量桌面挂件可显式声明 `"low-memory"`。旧版插件无需改动即可直接受益。
 
+> **极速窗口预热与内存直传（v0.2.23+）**：
+> - `lukit.window.prewarm({ pageId, ... })`：在后台静默创建可复用独立窗口（`visible: false`，不隐藏主窗、不抢焦点、不提前触发 `lukit:enter`），消除 `fullscreen-overlay` 等高频窗口的 WebView2 冷启动耗时。
+> - `lukit.window.open({ pageId, ..., params })`：冷启动与热复用均支持通过 `params` 将任意 JSON 对象随 `lukit:enter` 事件（`event.params`）直接注入目标窗口内存，省去 `storage.writeBlob` / `storage.readBlob` 落盘中转。
+> - **DXGI Desktop Duplication 抓屏**：Windows 平台 `screen.capture` 优先使用持久化的 DXGI Desktop Duplication 后端（通常 5–15ms），在旋转屏、HDR、RDP 或 UAC 场景下自动无缝回退至 GDI `BitBlt`。
+
 结合 Lukit v0.2.14 提供的三阶段宿主原语，Rust + WASM（可选 Sidecar）插件可完整实现 PixPin 级工作流（支持 Windows UI Automation 元素级吸附、`24×24` 至 `16384×8192` 贴图/跨屏尺寸与 `window.setBounds({ unit: "physical" })` 异构 DPI 物理像素精准定位、`window.hide({ label })` 热复用隐藏、`manifest.json` `windowMode` 静态声明 `display` / `focus` / `excludeFromCapture` / `ignoreCursorEvents` / `opacity`，`fullscreen-overlay` 热复用与 `Esc` 标注防误关（双击 Esc 强制兜底），以及 `clipboard.writeImage` / `dialog.saveFile` / `window.hideAndPaste` 的 `frameId` 零拷贝直写）：
 
 ```ts

@@ -30,6 +30,7 @@ pub async fn dispatch_plugin_action_async(
         "notification.send" => handle_notification_send(paths, plugin_id, payload, true).await,
         "ui.notify" => handle_notification_send(paths, plugin_id, payload, false).await,
         "window.open"
+        | "window.prewarm"
         | "window.close"
         | "window.setBounds"
         | "window.getBounds"

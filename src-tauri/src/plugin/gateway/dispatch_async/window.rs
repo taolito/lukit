@@ -21,7 +21,8 @@ pub(super) async fn handle(
     payload: Value,
 ) -> LukitResult<Value> {
     match action {
-        "window.open" => {
+        "window.open" | "window.prewarm" => {
+            let is_prewarm = action == "window.prewarm";
             let manifest = verify_plugin_permission(paths, plugin_id, "window.create")?;
             let requested_page_id = payload
                 .get("pageId")
@@ -173,6 +174,8 @@ pub(super) async fn handle(
                     .and_then(|v| v.as_str())
                     .and_then(crate::memory::WindowPerformanceProfile::normalize_str)
                     .map(str::to_string),
+                params: payload.get("params").cloned(),
+                silent_prewarm: is_prewarm,
             };
             // 合并 manifest 静态声明与插件保存的运行时布局覆盖（window.setLayout）
             let mut opts = opts;
@@ -245,6 +248,11 @@ pub(super) async fn handle(
             if opts.performance_profile.is_none() {
                 opts.performance_profile = merged_spec.performance_profile.clone();
             }
+            if is_prewarm {
+                opts.reusable = Some(true);
+                opts.hide_main_window = false;
+                opts.focus = Some(false);
+            }
             if opts.exclude_from_capture == Some(true) || opts.ignore_cursor_events == Some(true) {
                 verify_plugin_permission(paths, plugin_id, "window.overlay")?;
             }
@@ -253,7 +261,7 @@ pub(super) async fn handle(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let info = window::open_plugin_window(app, plugin_id, opts)?;
-            if above_taskbar {
+            if above_taskbar && !is_prewarm {
                 let _ = window::set_plugin_window_above_taskbar(app, plugin_id, Some(&info.label), true);
             }
             Ok(serde_json::to_value(info)?)

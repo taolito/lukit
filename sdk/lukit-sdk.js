@@ -651,6 +651,7 @@ function createLukitClient(options = {}) {
         },
         window: {
             open: (opts) => invoke("window.open", opts),
+            prewarm: (opts) => invoke("window.prewarm", opts),
             close: (label) => invoke("window.close", label ? { label } : {}),
             setBounds: (bounds) => invoke("window.setBounds", bounds),
             getBounds: (label) => invoke("window.getBounds", label ? { label } : {}),
