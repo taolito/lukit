@@ -1166,7 +1166,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
     vec![
         SearchItem {
             id: "cmd:task-manager".into(),
-            title: "任务管理器".into(),
+            title: "任务管理".into(),
             subtitle: "查看运行中的插件进程、CPU/内存占用、自启动管理与强制关闭".into(),
             category: ItemCategory::Command,
             icon: "activity".into(),
@@ -1175,6 +1175,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
                 "task".into(),
                 "taskmanager".into(),
                 "task-manager".into(),
+                "任务管理".into(),
                 "任务管理器".into(),
                 "进程".into(),
                 "插件进程".into(),
