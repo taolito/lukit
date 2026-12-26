@@ -1087,7 +1087,67 @@ pub async fn download_and_install_plugin(
         Some(bytes.len() as u64),
         "installing",
     );
-    install_plugin_from_zip_bytes(paths, &entry.id, &bytes)
+    let paths_owned = paths.clone();
+    let expected_id = entry.id.clone();
+    let app_owned = app.cloned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (manifest, _) = install_plugin_from_zip_bytes_inner(
+            &paths_owned,
+            app_owned.as_ref(),
+            Some(&expected_id),
+            &bytes,
+        )?;
+        Ok(manifest)
+    })
+    .await
+    .map_err(|e| LukitError::InvalidPluginAction(format!("安装插件任务异常中断：{e}")))?
+}
+
+/// Windows 文件句柄释放重试：Sidecar/WebView 退出后内核释放可执行文件映射存在短暂延迟
+pub(crate) fn rename_dir_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..15 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                ) || matches!(err.raw_os_error(), Some(5 | 32 | 33));
+                last_err = Some(err);
+                if !retryable || attempt == 14 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// Windows 目录删除重试：避免刚退出的插件进程短暂占用目录句柄导致卸载失败
+pub(crate) fn remove_dir_all_with_retry(dir: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..15 {
+        if !dir.exists() {
+            return Ok(());
+        }
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                ) || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 145));
+                last_err = Some(err);
+                if !retryable || attempt == 14 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("remove_dir_all failed")))
 }
 
 /// 从已校验的 zip 字节流原子解压并验证 manifest.json（带 Zip Slip 防护）
@@ -1097,20 +1157,23 @@ pub fn install_plugin_from_zip_bytes(
     zip_bytes: &[u8],
 ) -> LukitResult<PluginManifest> {
     validate_plugin_id(expected_plugin_id)?;
-    let (manifest, _) = install_plugin_from_zip_bytes_inner(paths, Some(expected_plugin_id), zip_bytes)?;
+    let (manifest, _) =
+        install_plugin_from_zip_bytes_inner(paths, None, Some(expected_plugin_id), zip_bytes)?;
     Ok(manifest)
 }
 
-/// 导入本地插件包（.zip）：自动读取包内 manifest.json，支持安全解压与覆盖升级保留用户数据
+/// 导入本地插件包（.zip）：自动读取包内 manifest.json，支持覆盖升级前停止运行中插件并保留用户数据
 pub fn install_local_plugin_from_zip_bytes(
     paths: &LukitPaths,
+    app: Option<&AppHandle>,
     zip_bytes: &[u8],
 ) -> LukitResult<(PluginManifest, bool)> {
-    install_plugin_from_zip_bytes_inner(paths, None, zip_bytes)
+    install_plugin_from_zip_bytes_inner(paths, app, None, zip_bytes)
 }
 
 fn install_plugin_from_zip_bytes_inner(
     paths: &LukitPaths,
+    app: Option<&AppHandle>,
     expected_plugin_id: Option<&str>,
     zip_bytes: &[u8],
 ) -> LukitResult<(PluginManifest, bool)> {
@@ -1204,19 +1267,28 @@ fn install_plugin_from_zip_bytes_inner(
 
         let had_existing = target_dir.exists();
         if had_existing {
-            fs::rename(&target_dir, &backup_dir)?;
+            // 替换目录前必须先关闭该插件的独立窗口、托盘与 Sidecar 进程，释放 Windows 可执行文件与目录锁
+            if let Some(app_handle) = app {
+                crate::window::invalidate_plugin_runtime(app_handle, plugin_id);
+                crate::plugin::gateway::clear_plugin_attachment_scope(plugin_id);
+            }
+            rename_dir_with_retry(&target_dir, &backup_dir).map_err(|err| {
+                LukitError::InvalidPluginAction(format!(
+                    "无法替换运行中的插件目录（请确认没有外部进程占用该插件文件）：{err}"
+                ))
+            })?;
         }
 
-        if let Err(err) = fs::rename(&content_root, &target_dir) {
+        if let Err(err) = rename_dir_with_retry(&content_root, &target_dir) {
             if had_existing {
-                let _ = fs::rename(&backup_dir, &target_dir);
+                let _ = rename_dir_with_retry(&backup_dir, &target_dir);
             }
             return Err(err.into());
         }
 
         if had_existing {
-            // 升级覆盖时保留用户本地数据（data.json、sync-data.json、blobs/）
-            for keep in ["data.json", "sync-data.json"] {
+            // 升级覆盖时保留用户本地数据（data.json、sync-data.json、authorized-dirs.json、blobs/）
+            for keep in ["data.json", "sync-data.json", "authorized-dirs.json"] {
                 let prev = backup_dir.join(keep);
                 if prev.exists() && !target_dir.join(keep).exists() {
                     let _ = fs::copy(&prev, target_dir.join(keep));
@@ -1224,9 +1296,9 @@ fn install_plugin_from_zip_bytes_inner(
             }
             let prev_blobs = backup_dir.join("blobs");
             if prev_blobs.is_dir() && !target_dir.join("blobs").exists() {
-                let _ = fs::rename(&prev_blobs, target_dir.join("blobs"));
+                let _ = rename_dir_with_retry(&prev_blobs, &target_dir.join("blobs"));
             }
-            let _ = fs::remove_dir_all(&backup_dir);
+            let _ = remove_dir_all_with_retry(&backup_dir);
         }
 
         Ok((manifest, had_existing))
@@ -1393,7 +1465,7 @@ mod tests {
         ]);
 
         let (m1, upgraded1) =
-            install_local_plugin_from_zip_bytes(&paths, &v1_zip).expect("import v1");
+            install_local_plugin_from_zip_bytes(&paths, None, &v1_zip).expect("import v1");
         assert_eq!(m1.id, "local-qr");
         assert!(!upgraded1);
 
@@ -1409,7 +1481,7 @@ mod tests {
         ]);
 
         let (m2, upgraded2) =
-            install_local_plugin_from_zip_bytes(&paths, &v2_zip).expect("import v2");
+            install_local_plugin_from_zip_bytes(&paths, None, &v2_zip).expect("import v2");
         assert_eq!(m2.version, "1.1.0");
         assert!(upgraded2);
         let preserved = fs::read_to_string(paths.plugin_dir("local-qr").join("data.json"))

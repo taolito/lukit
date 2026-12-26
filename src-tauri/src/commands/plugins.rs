@@ -141,7 +141,7 @@ pub fn uninstall_plugin(
     crate::plugin::gateway::clear_plugin_attachment_scope(&plugin_id);
     let dir = state.paths.plugin_dir(&plugin_id);
     if dir.exists() {
-        fs::remove_dir_all(&dir)?;
+        crate::store::remove_dir_all_with_retry(&dir)?;
     }
 
     let mut list = load_enabled_plugins(&state.paths)?;
@@ -402,8 +402,17 @@ pub async fn import_local_plugin_package(
 
     let bytes = std::fs::read(&zip_path)?;
     let paths = state.paths.clone();
-    let (manifest, upgraded) =
-        crate::store::install_local_plugin_from_zip_bytes(&paths, &bytes)?;
+    let paths_for_install = paths.clone();
+    let app_for_install = app.clone();
+    let (manifest, upgraded) = tauri::async_runtime::spawn_blocking(move || {
+        crate::store::install_local_plugin_from_zip_bytes(
+            &paths_for_install,
+            Some(&app_for_install),
+            &bytes,
+        )
+    })
+    .await
+    .map_err(|e| LukitError::InvalidPluginAction(format!("导入本地插件包任务异常中断：{e}")))??;
 
     let mut enabled = load_enabled_plugins(&paths)?;
     if !enabled.iter().any(|id| id == &manifest.id) {
