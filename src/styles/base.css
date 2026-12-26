@@ -149,6 +149,10 @@ body,
   height: 100%;
 }
 
+.lukit-shell.is-menu-open {
+  overflow: visible;
+}
+
 /* ================= Top Search Bar (62px, No Search Icon) ================= */
 .search-bar {
   display: flex;
