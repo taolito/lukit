@@ -12,7 +12,6 @@ import type { ClipboardAttachment, PluginSession, SearchResult } from "../types/
 import {
   DEFAULT_PLUGIN_INPUT_CONFIG,
   getPluginSessionKey,
-  GRID_COLUMNS,
   type ActiveMode,
   type PluginInputConfig,
 } from "../utils/launcherLayout";
@@ -21,6 +20,7 @@ export interface UseLauncherKeyboardParams {
   mode: ActiveMode;
   menuOpen: boolean;
   displayedItems: SearchResult[];
+  gridColumns: number;
   selectedIndex: number;
   query: string;
   clipboardAttachment: ClipboardAttachment | null;
@@ -56,6 +56,7 @@ export function useLauncherKeyboard(p: UseLauncherKeyboardParams) {
     mode,
     menuOpen,
     displayedItems,
+    gridColumns,
     selectedIndex,
     query,
     clipboardAttachment,
@@ -121,15 +122,15 @@ export function useLauncherKeyboard(p: UseLauncherKeyboardParams) {
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIndex((prev) =>
-          prev + GRID_COLUMNS < displayedItems.length
-            ? prev + GRID_COLUMNS
+          prev + gridColumns < displayedItems.length
+            ? prev + gridColumns
             : (prev + 1) % displayedItems.length
         );
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setSelectedIndex((prev) =>
-          prev >= GRID_COLUMNS
-            ? prev - GRID_COLUMNS
+          prev >= gridColumns
+            ? prev - gridColumns
             : (prev - 1 + displayedItems.length) % displayedItems.length
         );
       } else if (e.key === "Enter") {
@@ -153,6 +154,7 @@ export function useLauncherKeyboard(p: UseLauncherKeyboardParams) {
     mode,
     menuOpen,
     displayedItems,
+    gridColumns,
     selectedIndex,
     query,
     clipboardAttachment,

@@ -40,19 +40,18 @@ import {
   applyAppearanceToRoot,
   BAR_HEIGHT,
   computeExpandedHeight,
+  computeGridColumns,
   computeWindowHeight,
   DEFAULT_PLUGIN_INPUT_CONFIG,
   DEFAULT_PLUGIN_INPUT_DEBOUNCE_MS,
-  EXPANDED_PLUGIN_HEIGHT,
+  DEFAULT_WINDOW_METRICS,
   getPluginSessionKey,
-  GRID_COLUMNS,
-  MAX_PLUGIN_CONTENT_HEIGHT,
   MAX_VISIBLE_ROWS,
-  MAX_WINDOW_HEIGHT,
   MIN_PLUGIN_CONTENT_HEIGHT,
   sameForwardKeys,
   toSearchAttachmentContext,
   type ActiveMode,
+  type MainWindowMetrics,
   type PluginInputConfig,
 } from "./utils/launcherLayout";
 import { useLauncherTauriEvents } from "./hooks/useLauncherTauriEvents";
@@ -79,17 +78,35 @@ export function App() {
   const [recentItems, setRecentItems] = useState<SearchResult[]>([]);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [searchActive, setSearchActive] = useState(false);
-  const [adaptiveRecentCount, setAdaptiveRecentCount] = useState<number>(() => {
-    const w = typeof window !== "undefined" ? window.innerWidth : 760;
-    return Math.max(4, Math.min(14, Math.floor((w - 28 + 8) / (92 + 8))));
-  });
+  const [windowMetrics, setWindowMetrics] = useState<MainWindowMetrics>(DEFAULT_WINDOW_METRICS);
+  const windowMetricsRef = useRef<MainWindowMetrics>(DEFAULT_WINDOW_METRICS);
+  windowMetricsRef.current = windowMetrics;
+
+  const gridColumns = useMemo(
+    () => computeGridColumns(windowMetrics.width),
+    [windowMetrics.width]
+  );
+  const maxPluginContentHeight = Math.max(
+    MIN_PLUGIN_CONTENT_HEIGHT,
+    windowMetrics.maxHeight - BAR_HEIGHT
+  );
+
+  const [adaptiveRecentCount, setAdaptiveRecentCount] = useState<number>(() =>
+    computeGridColumns(
+      typeof window !== "undefined" && window.innerWidth > 0
+        ? window.innerWidth
+        : DEFAULT_WINDOW_METRICS.width
+    )
+  );
+
+  useEffect(() => {
+    setAdaptiveRecentCount(gridColumns);
+  }, [gridColumns]);
 
   useEffect(() => {
     const updateCols = () => {
-      const w = window.innerWidth || 760;
-      setAdaptiveRecentCount(
-        Math.max(4, Math.min(14, Math.floor((w - 28 + 8) / (92 + 8))))
-      );
+      const w = window.innerWidth || windowMetricsRef.current.width;
+      setAdaptiveRecentCount(computeGridColumns(w));
     };
     window.addEventListener("resize", updateCols);
     return () => window.removeEventListener("resize", updateCols);
@@ -236,7 +253,7 @@ export function App() {
     if (mode === "task-manager") {
       return {
         id: "cmd:task-manager",
-        name: "任务管理器",
+        name: "任务管理",
         iconKind: "activity",
         placeholder: "筛选运行中的插件或进程...",
       };
@@ -427,6 +444,19 @@ export function App() {
     invoke<boolean>("get_main_window_pinned")
       .then((pinned) => setMainPinned(Boolean(pinned)))
       .catch(() => {});
+    invoke<MainWindowMetrics>("get_main_window_metrics")
+      .then((m) => {
+        if (
+          m &&
+          typeof m.width === "number" &&
+          typeof m.maxHeight === "number" &&
+          typeof m.defaultExpandedHeight === "number"
+        ) {
+          windowMetricsRef.current = m;
+          setWindowMetrics(m);
+        }
+      })
+      .catch(() => {});
     checkNewClipboard();
     return () => {
       if (resizeRafRef.current !== null) {
@@ -502,28 +532,36 @@ export function App() {
   }, [mode, committedQuery, clipboardAttachment, runSearch]);
 
   const expandedHeight = useMemo(
-    () => computeExpandedHeight(mode, activePlugin, pluginHeights),
-    [mode, activePlugin, pluginHeights]
+    () => computeExpandedHeight(mode, activePlugin, pluginHeights, windowMetrics),
+    [mode, activePlugin, pluginHeights, windowMetrics]
   );
 
-  // 确定性一步到位调整窗口高度：自适应搜索态优先贴合 .lukit-shell 实际渲染高度，插件态按 lukit:resize 动态伸缩
+  // 确定性一步到位调整窗口高度：自适应搜索态优先贴合 .lukit-shell 实际渲染高度，插件态按 lukit:resize 动态伸缩；
+  // 下拉菜单展开时同步测量浮层实际底边（含阴影余量），确保 Win32 SetWindowRgn 完整覆盖不裁切
   useLayoutEffect(() => {
     if (!bootstrapped) return;
-    const estimated = computeWindowHeight(
+    let targetHeight = computeWindowHeight(
       mode,
       hasQuery,
       displayedItems.length,
       menuOpen,
-      expandedHeight
+      expandedHeight,
+      windowMetrics
     );
-    if (mode === "search" && !menuOpen && shellRef.current) {
+    if (mode === "search" && shellRef.current) {
       const measured = Math.ceil(shellRef.current.getBoundingClientRect().height);
-      if (measured >= 62 && measured <= MAX_WINDOW_HEIGHT) {
-        syncWindowHeight(measured);
-        return;
+      if (measured >= 62 && measured <= windowMetrics.maxHeight) {
+        targetHeight = menuOpen ? Math.max(targetHeight, measured) : measured;
       }
     }
-    syncWindowHeight(estimated);
+    if (menuOpen && shellRef.current) {
+      const flyout = shellRef.current.querySelector<HTMLElement>(".win11-flyout-menu");
+      if (flyout) {
+        const flyoutBottom = Math.ceil(flyout.getBoundingClientRect().bottom + 20);
+        targetHeight = Math.min(windowMetrics.maxHeight, Math.max(targetHeight, flyoutBottom));
+      }
+    }
+    syncWindowHeight(targetHeight);
   }, [
     bootstrapped,
     mode,
@@ -531,6 +569,7 @@ export function App() {
     displayedItems.length,
     menuOpen,
     expandedHeight,
+    windowMetrics,
     syncWindowHeight,
   ]);
 
@@ -550,6 +589,8 @@ export function App() {
     queryRef,
     exitPluginModeRef,
     userPinnedRef,
+    windowMetricsRef,
+    setWindowMetrics,
     setMainWindowVisible,
     setMenuOpen,
     setMode,
@@ -732,10 +773,13 @@ export function App() {
           setPluginInputImmediate(carryInput);
           scheduleInputFocus();
         } else if (resp.shouldHide) {
+          setMode("search");
+          setActivePlugin(null);
           setQuery("");
           setCommittedQuery("");
           setSearchActive(false);
           setClipboardAttachment(null);
+          setPluginInputImmediate("");
           setSearchResults([]);
           setSelectedIndex(0);
           loadRecent();
@@ -764,6 +808,7 @@ export function App() {
     mode,
     menuOpen,
     displayedItems,
+    gridColumns,
     selectedIndex,
     query,
     clipboardAttachment,
@@ -799,7 +844,7 @@ export function App() {
   return (
     <div
       ref={shellRef}
-      className={`lukit-shell ${isGlobalSearch ? "is-adaptive" : "is-expanded"}`}
+      className={`lukit-shell ${isGlobalSearch ? "is-adaptive" : "is-expanded"}${menuOpen ? " is-menu-open" : ""}`}
       style={!isGlobalSearch ? { height: `${expandedHeight}px` } : undefined}
     >
       <SearchBar
@@ -917,7 +962,7 @@ export function App() {
           />
         </Suspense>
       ) : mode === "task-manager" ? (
-        <Suspense fallback={<div className="empty-state"><span>正在加载任务管理器...</span></div>}>
+        <Suspense fallback={<div className="empty-state"><span>正在加载任务管理...</span></div>}>
           <TaskManagerView filterQuery={pluginInput} />
         </Suspense>
       ) : mode === "store" ? (
@@ -949,7 +994,7 @@ export function App() {
                 });
                 setPluginInputImmediate("");
                 setMode("plugin");
-                syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+                syncWindowHeight(windowMetricsRef.current.defaultExpandedHeight, true);
               } catch (err) {
                 flashStatus(String(err), 4000);
               }
@@ -965,7 +1010,7 @@ export function App() {
             <CompactTileGrid
               items={displayedItems}
               selectedIndex={selectedIndex}
-              scrollable={Math.ceil(displayedItems.length / GRID_COLUMNS) > MAX_VISIBLE_ROWS}
+              scrollable={Math.ceil(displayedItems.length / gridColumns) > MAX_VISIBLE_ROWS}
               onSelect={setSelectedIndex}
               onExecute={executeItem}
             />
@@ -1065,7 +1110,7 @@ export function App() {
                     resizeMode === "window" ? rawHeight - BAR_HEIGHT : rawHeight;
                   const clamped = Math.max(
                     MIN_PLUGIN_CONTENT_HEIGHT,
-                    Math.min(MAX_PLUGIN_CONTENT_HEIGHT, Math.ceil(rawContent))
+                    Math.min(maxPluginContentHeight, Math.ceil(rawContent))
                   );
                   const prevVal = prev[sessionKey];
                   if (

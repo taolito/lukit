@@ -159,8 +159,8 @@ export const DEFAULT_CONFIG: LukitConfig = {
   },
   colorScheme: "fluent",
   window: {
-    width: 760,
-    height: 480,
+    width: 820,
+    height: 520,
     hideOnBlur: true,
     viewRetentionSeconds: 30,
   },

@@ -6,8 +6,8 @@ import type { LukitConfig } from "../types/config";
 import type { ClipboardAttachment, PluginSession, SearchResult } from "../types/search";
 import {
   computeExpandedHeight,
-  EXPANDED_PLUGIN_HEIGHT,
   type ActiveMode,
+  type MainWindowMetrics,
   type PluginInputConfig,
 } from "../utils/launcherLayout";
 
@@ -28,7 +28,9 @@ export interface UseLauncherTauriEventsParams {
   queryRef: MutableRefObject<string>;
   exitPluginModeRef: MutableRefObject<() => void>;
   userPinnedRef: MutableRefObject<boolean>;
+  windowMetricsRef: MutableRefObject<MainWindowMetrics>;
 
+  setWindowMetrics: Dispatch<SetStateAction<MainWindowMetrics>>;
   setMainWindowVisible: Dispatch<SetStateAction<boolean>>;
   setMenuOpen: Dispatch<SetStateAction<boolean>>;
   setMode: Dispatch<SetStateAction<ActiveMode>>;
@@ -75,6 +77,8 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
     queryRef,
     exitPluginModeRef,
     userPinnedRef,
+    windowMetricsRef,
+    setWindowMetrics,
     setMainWindowVisible,
     setMenuOpen,
     setMode,
@@ -121,7 +125,8 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
         const retainedHeight = computeExpandedHeight(
           modeRef.current,
           activePluginRef.current,
-          pluginHeightsRef.current
+          pluginHeightsRef.current,
+          windowMetricsRef.current
         );
         syncWindowHeight(retainedHeight, true);
         if (modeRef.current !== "plugin") {
@@ -167,23 +172,24 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
 
     listen<string>("lukit://open-view", (event) => {
       setMainWindowVisible(true);
+      const defaultExp = windowMetricsRef.current.defaultExpandedHeight;
       if (event.payload === "settings") {
         setMode("settings");
         setActivePlugin(null);
         setPluginInputImmediate("");
-        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+        syncWindowHeight(defaultExp, true);
         scheduleInputFocus();
       } else if (event.payload === "store") {
         setMode("store");
         setActivePlugin(null);
         setPluginInputImmediate("");
-        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+        syncWindowHeight(defaultExp, true);
         scheduleInputFocus();
       } else if (event.payload === "task-manager") {
         setMode("task-manager");
         setActivePlugin(null);
         setPluginInputImmediate("");
-        syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+        syncWindowHeight(defaultExp, true);
         scheduleInputFocus();
       }
     }).then((fn) => {
@@ -217,7 +223,7 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
             });
             setPluginInputImmediate("");
             setMode("plugin");
-            syncWindowHeight(EXPANDED_PLUGIN_HEIGHT, true);
+            syncWindowHeight(windowMetricsRef.current.defaultExpandedHeight, true);
           })
           .catch(() => {
             executeItemRef.current(`plugin:${pluginId}:default`);
@@ -322,6 +328,7 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
     });
     let unlistenConfigUpdated: (() => void) | undefined;
     let unlistenMainPinned: (() => void) | undefined;
+    let unlistenWindowMetrics: (() => void) | undefined;
     listen<string>("lukit:sync-notice", (event) => {
       if (event.payload) {
         flashStatus(event.payload, 5000);
@@ -345,6 +352,26 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
     }).then((fn) => {
       unlistenMainPinned = fn;
     });
+    listen<MainWindowMetrics>("lukit://window-metrics", (event) => {
+      const m = event.payload;
+      if (
+        m &&
+        typeof m.width === "number" &&
+        typeof m.maxHeight === "number" &&
+        typeof m.defaultExpandedHeight === "number"
+      ) {
+        windowMetricsRef.current = m;
+        setWindowMetrics((prev) =>
+          prev.width === m.width &&
+          prev.maxHeight === m.maxHeight &&
+          prev.defaultExpandedHeight === m.defaultExpandedHeight
+            ? prev
+            : m
+        );
+      }
+    }).then((fn) => {
+      unlistenWindowMetrics = fn;
+    });
 
     return () => {
       unlistenShown?.();
@@ -359,6 +386,7 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
       unlistenSyncNotice?.();
       unlistenConfigUpdated?.();
       unlistenMainPinned?.();
+      unlistenWindowMetrics?.();
     };
   }, [
     loadRecent,
