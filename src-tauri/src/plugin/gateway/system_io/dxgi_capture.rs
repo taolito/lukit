@@ -185,37 +185,55 @@ mod imp {
 
     fn refresh_output_frame(out: &mut OutputDup, force_fresh: bool) -> AcquireStatus {
         unsafe {
-            let timeout_ms = if !out.has_frame {
-                60
+            // Windows DXGI Desktop Duplication 刚建立会话的首帧以及仅光标移动时，
+            // AcquireNextFrame 常返回 Ok(()) 但 LastPresentTime == 0（纹理全 0 黑帧）。
+            // 必须跳过此类仅光标元数据帧，切勿覆盖 cached_rgba 或标记 has_frame = true。
+            let max_attempts = if !out.has_frame {
+                4
             } else if force_fresh {
-                32
+                3
             } else {
-                0
+                2
             };
 
-            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource = None;
-            match out
-                .duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
-            {
-                Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    return if out.has_frame {
-                        AcquireStatus::Unchanged
-                    } else {
-                        AcquireStatus::Unsupported("首帧等待超时".into())
-                    };
-                }
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    return AcquireStatus::AccessLost;
-                }
-                Err(e) => {
-                    return AcquireStatus::Unsupported(format!("AcquireNextFrame 失败：{e}"));
-                }
-            }
+            for attempt in 0..max_attempts {
+                let timeout_ms = if !out.has_frame {
+                    if attempt == 0 { 40 } else { 30 }
+                } else if force_fresh {
+                    if attempt == 0 { 24 } else { 16 }
+                } else {
+                    0
+                };
 
-            let copy_result = (|| -> Result<(), AcquireStatus> {
+                let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut resource = None;
+                match out
+                    .duplication
+                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+                {
+                    Ok(()) => {}
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        return if out.has_frame {
+                            AcquireStatus::Unchanged
+                        } else {
+                            AcquireStatus::Unsupported("DXGI 首帧等待超时，回退 GDI".into())
+                        };
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                        return AcquireStatus::AccessLost;
+                    }
+                    Err(e) => {
+                        return AcquireStatus::Unsupported(format!("AcquireNextFrame 失败：{e}"));
+                    }
+                }
+
+                // LastPresentTime == 0 表示本次通知未呈递桌面像素（仅光标更新或未初始化空帧）
+                if frame_info.LastPresentTime == 0 {
+                    let _ = out.duplication.ReleaseFrame();
+                    continue;
+                }
+
+                let copy_result = (|| -> Result<(), AcquireStatus> {
                 let res = resource.ok_or_else(|| {
                     AcquireStatus::Unsupported("DXGI 帧资源为空".into())
                 })?;
@@ -274,11 +292,18 @@ mod imp {
                 Ok(())
             })();
 
-            let _ = out.duplication.ReleaseFrame();
+                let _ = out.duplication.ReleaseFrame();
 
-            match copy_result {
-                Ok(()) => AcquireStatus::Updated,
-                Err(status) => status,
+                return match copy_result {
+                    Ok(()) => AcquireStatus::Updated,
+                    Err(status) => status,
+                };
+            }
+
+            if out.has_frame {
+                AcquireStatus::Unchanged
+            } else {
+                AcquireStatus::Unsupported("DXGI 首帧未呈递桌面像素，回退 GDI".into())
             }
         }
     }

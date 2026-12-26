@@ -101,8 +101,8 @@ pub(super) fn build_standalone_init_script(
     }} catch (_) {{}}
   }}
   var standaloneEnterSeq = 0;
-  function publishFeature() {{
-    if (!ctx.featureCode) return;
+  function publishFeature(forceEmit) {{
+    if (!forceEmit && !ctx.featureCode && (ctx.params === undefined || ctx.params === null)) return;
     try {{
       var resolved = themeState.theme === "system"
         ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
@@ -112,7 +112,7 @@ pub(super) fn build_standalone_init_script(
         type: "lukit:enter",
         enterSeq: ++standaloneEnterSeq,
         pluginId: ctx.pluginId,
-        featureCode: ctx.featureCode,
+        featureCode: ctx.featureCode || "",
         name: "",
         version: "",
         route: null,
@@ -143,8 +143,8 @@ pub(super) fn build_standalone_init_script(
     if (arguments.length >= 2) {{
       ctx.params = nextParams === undefined ? null : nextParams;
     }}
-    if (ctx.featureCode) {{
-      publishFeature();
+    if (ctx.featureCode || arguments.length >= 2) {{
+      publishFeature(true);
     }}
   }};
   publishTheme();

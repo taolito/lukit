@@ -1,6 +1,6 @@
 {
   "name": "@taolito/lukit-plugin-sdk",
-  "version": "0.2.23",
+  "version": "0.2.25",
   "description": "Zero-dependency TypeScript & JavaScript client SDK and plugin scaffolding CLI for Lukit",
   "type": "module",
   "main": "./dist/lukit-sdk.js",
