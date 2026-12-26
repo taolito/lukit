@@ -1,4 +1,6 @@
 #[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(target_os = "windows")]
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(target_os = "windows")]
@@ -25,9 +27,45 @@ fn copy_bgra_row_to_rgba(src_bgra: &[u8], dst_rgba: &mut [u8]) {
     }
 }
 
+/// 采样检测 BGRA 缓冲区是否为异常全黑帧（16×16 网格最多 256 个采样点，正常画面首像素即短路返回）：
+/// 在 Windows 10/11 部分驱动、混合显卡（Optimus）、MPO 或 DuplicateOutput 首帧下，
+/// 即使 LastPresentTime != 0 且 AccumulatedFrames > 0，表面像素仍可能全为 0。
+/// 若整屏采样全为纯黑 (R=G=B=0)，绝不污染缓存，立即回退至 GDI BitBlt 抓取真实桌面。
+pub(super) fn is_sampled_bgra_all_black_slice(
+    buf: &[u8],
+    row_pitch: usize,
+    width: u32,
+    height: u32,
+) -> bool {
+    if width == 0 || height == 0 {
+        return true;
+    }
+    const GRID: u32 = 16;
+    let step_x = (width / GRID).max(1);
+    let step_y = (height / GRID).max(1);
+    let mut y = step_y / 2;
+    while y < height {
+        let row_off = (y as usize).saturating_mul(row_pitch);
+        let mut x = step_x / 2;
+        while x < width {
+            let off = row_off.saturating_add((x as usize) * 4);
+            if off + 2 < buf.len() && (buf[off] | buf[off + 1] | buf[off + 2]) != 0 {
+                return false;
+            }
+            x = x.saturating_add(step_x);
+        }
+        y = y.saturating_add(step_y);
+    }
+    true
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{copy_bgra_row_to_rgba, LukitError, LukitResult, Mutex, OnceLock};
+    use super::{
+        copy_bgra_row_to_rgba, is_sampled_bgra_all_black_slice, AtomicU32, AtomicU64, LukitError,
+        LukitResult, Mutex, OnceLock, Ordering,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
@@ -43,6 +81,20 @@ mod imp {
         DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO,
     };
+
+    /// 连续捕获到全黑帧达到该次数后，熔断 DXGI 10 分钟并直接走 GDI，避免每次截屏白等重试超时
+    const DXGI_BLACK_CIRCUIT_THRESHOLD: u32 = 2;
+    const DXGI_BLACK_COOLDOWN_SECS: u64 = 600;
+
+    static DXGI_BLACK_STREAK: AtomicU32 = AtomicU32::new(0);
+    static DXGI_BYPASS_UNTIL_SECS: AtomicU64 = AtomicU64::new(0);
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
 
     struct OutputDup {
         left: i32,
@@ -180,14 +232,16 @@ mod imp {
         Updated,
         Unchanged,
         AccessLost,
+        BlackFrame,
         Unsupported(String),
     }
 
     fn refresh_output_frame(out: &mut OutputDup, force_fresh: bool) -> AcquireStatus {
         unsafe {
             // Windows DXGI Desktop Duplication 刚建立会话的首帧以及仅光标移动时，
-            // AcquireNextFrame 常返回 Ok(()) 但 LastPresentTime == 0（纹理全 0 黑帧）。
-            // 必须跳过此类仅光标元数据帧，切勿覆盖 cached_rgba 或标记 has_frame = true。
+            // AcquireNextFrame 常返回 Ok(()) 但 LastPresentTime == 0 或 AccumulatedFrames == 0，
+            // 甚至在部分驱动/混合显卡上表面像素全为 0（纯黑帧）。
+            // 必须跳过元数据帧并对拷贝结果做 16×16 网格非黑校验，绝不用黑帧污染 cached_rgba。
             let max_attempts = if !out.has_frame {
                 4
             } else if force_fresh {
@@ -195,6 +249,8 @@ mod imp {
             } else {
                 2
             };
+
+            let mut saw_black_frame = false;
 
             for attempt in 0..max_attempts {
                 let timeout_ms = if !out.has_frame {
@@ -213,8 +269,10 @@ mod imp {
                 {
                     Ok(()) => {}
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        return if out.has_frame {
+                        return if out.has_frame && !saw_black_frame {
                             AcquireStatus::Unchanged
+                        } else if saw_black_frame {
+                            AcquireStatus::BlackFrame
                         } else {
                             AcquireStatus::Unsupported("DXGI 首帧等待超时，回退 GDI".into())
                         };
@@ -227,80 +285,102 @@ mod imp {
                     }
                 }
 
-                // LastPresentTime == 0 表示本次通知未呈递桌面像素（仅光标更新或未初始化空帧）
-                if frame_info.LastPresentTime == 0 {
+                // LastPresentTime == 0 或 AccumulatedFrames == 0 表示本次通知未呈递桌面像素
+                if frame_info.LastPresentTime == 0 || frame_info.AccumulatedFrames == 0 {
                     let _ = out.duplication.ReleaseFrame();
                     continue;
                 }
 
                 let copy_result = (|| -> Result<(), AcquireStatus> {
-                let res = resource.ok_or_else(|| {
-                    AcquireStatus::Unsupported("DXGI 帧资源为空".into())
-                })?;
-                let src_tex: ID3D11Texture2D = res.cast().map_err(|e| {
-                    AcquireStatus::Unsupported(format!("帧资源转换 Texture2D 失败：{e}"))
-                })?;
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                src_tex.GetDesc(&mut desc);
-                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                    return Err(AcquireStatus::Unsupported(format!(
-                        "非标准 8-bit BGRA 桌面格式（{:?}），回退 GDI",
-                        desc.Format
-                    )));
-                }
-                if desc.Width != out.width || desc.Height != out.height {
-                    return Err(AcquireStatus::AccessLost);
-                }
-
-                if out.staging.is_none() {
-                    let mut staging_desc = desc;
-                    staging_desc.Usage = D3D11_USAGE_STAGING;
-                    staging_desc.BindFlags = 0;
-                    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                    staging_desc.MiscFlags = 0;
-                    let mut created = None;
-                    out.device
-                        .CreateTexture2D(&staging_desc, None, Some(&mut created))
-                        .map_err(|e| {
-                            AcquireStatus::Unsupported(format!("创建 Staging Texture 失败：{e}"))
-                        })?;
-                    out.staging = created;
-                }
-
-                let staging = out.staging.as_ref().ok_or_else(|| {
-                    AcquireStatus::Unsupported("Staging Texture 缺失".into())
-                })?;
-                out.context.CopyResource(staging, &src_tex);
-
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                out.context
-                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(|e| {
-                        AcquireStatus::Unsupported(format!("Map Staging Texture 失败：{e}"))
+                    let res = resource.ok_or_else(|| {
+                        AcquireStatus::Unsupported("DXGI 帧资源为空".into())
                     })?;
+                    let src_tex: ID3D11Texture2D = res.cast().map_err(|e| {
+                        AcquireStatus::Unsupported(format!("帧资源转换 Texture2D 失败：{e}"))
+                    })?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    src_tex.GetDesc(&mut desc);
+                    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                        return Err(AcquireStatus::Unsupported(format!(
+                            "非标准 8-bit BGRA 桌面格式（{:?}），回退 GDI",
+                            desc.Format
+                        )));
+                    }
+                    if desc.Width != out.width || desc.Height != out.height {
+                        return Err(AcquireStatus::AccessLost);
+                    }
 
-                let row_bytes = (out.width as usize) * 4;
-                let row_pitch = mapped.RowPitch as usize;
-                let src_base = mapped.pData as *const u8;
-                for y in 0..(out.height as usize) {
-                    let src_row = std::slice::from_raw_parts(src_base.add(y * row_pitch), row_bytes);
-                    let dst_row = &mut out.cached_rgba[y * row_bytes..(y + 1) * row_bytes];
-                    copy_bgra_row_to_rgba(src_row, dst_row);
-                }
-                out.context.Unmap(staging, 0);
-                out.has_frame = true;
-                Ok(())
-            })();
+                    if out.staging.is_none() {
+                        let mut staging_desc = desc;
+                        staging_desc.Usage = D3D11_USAGE_STAGING;
+                        staging_desc.BindFlags = 0;
+                        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                        staging_desc.MiscFlags = 0;
+                        let mut created = None;
+                        out.device
+                            .CreateTexture2D(&staging_desc, None, Some(&mut created))
+                            .map_err(|e| {
+                                AcquireStatus::Unsupported(format!("创建 Staging Texture 失败：{e}"))
+                            })?;
+                        out.staging = created;
+                    }
+
+                    let staging = out.staging.as_ref().ok_or_else(|| {
+                        AcquireStatus::Unsupported("Staging Texture 缺失".into())
+                    })?;
+                    out.context.CopyResource(staging, &src_tex);
+
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    out.context
+                        .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .map_err(|e| {
+                            AcquireStatus::Unsupported(format!("Map Staging Texture 失败：{e}"))
+                        })?;
+
+                    let row_bytes = (out.width as usize) * 4;
+                    let row_pitch = mapped.RowPitch as usize;
+                    let total_mapped = row_pitch
+                        .saturating_mul((out.height as usize).saturating_sub(1))
+                        .saturating_add(row_bytes);
+                    let mapped_slice =
+                        std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped);
+
+                    if is_sampled_bgra_all_black_slice(
+                        mapped_slice,
+                        row_pitch,
+                        out.width,
+                        out.height,
+                    ) {
+                        out.context.Unmap(staging, 0);
+                        return Err(AcquireStatus::BlackFrame);
+                    }
+
+                    for y in 0..(out.height as usize) {
+                        let s_off = y * row_pitch;
+                        let src_row = &mapped_slice[s_off..s_off + row_bytes];
+                        let dst_row = &mut out.cached_rgba[y * row_bytes..(y + 1) * row_bytes];
+                        copy_bgra_row_to_rgba(src_row, dst_row);
+                    }
+                    out.context.Unmap(staging, 0);
+                    out.has_frame = true;
+                    Ok(())
+                })();
 
                 let _ = out.duplication.ReleaseFrame();
 
-                return match copy_result {
-                    Ok(()) => AcquireStatus::Updated,
-                    Err(status) => status,
-                };
+                match copy_result {
+                    Ok(()) => return AcquireStatus::Updated,
+                    Err(AcquireStatus::BlackFrame) => {
+                        saw_black_frame = true;
+                        continue;
+                    }
+                    Err(status) => return status,
+                }
             }
 
-            if out.has_frame {
+            if saw_black_frame {
+                AcquireStatus::BlackFrame
+            } else if out.has_frame {
                 AcquireStatus::Unchanged
             } else {
                 AcquireStatus::Unsupported("DXGI 首帧未呈递桌面像素，回退 GDI".into())
@@ -315,6 +395,13 @@ mod imp {
         height: u32,
         force_fresh: bool,
     ) -> LukitResult<Vec<u8>> {
+        let bypass_until = DXGI_BYPASS_UNTIL_SECS.load(Ordering::Acquire);
+        if bypass_until != 0 && now_secs() < bypass_until {
+            return Err(LukitError::InvalidPluginAction(
+                "DXGI 处于全黑帧熔断冷却期，直接使用 GDI".into(),
+            ));
+        }
+
         let mut guard = state_mutex()
             .lock()
             .map_err(|_| LukitError::InvalidPluginAction("DXGI 状态锁异常".into()))?;
@@ -327,6 +414,7 @@ mod imp {
 
         let mut any_hit = false;
         let mut need_reset = false;
+        let mut hit_black_frame = false;
         let mut fallback_reason: Option<String> = None;
 
         if let Some(state) = guard.as_mut() {
@@ -348,6 +436,12 @@ mod imp {
                         fallback_reason = Some("DXGI 会话失效，回退 GDI".into());
                         break;
                     }
+                    AcquireStatus::BlackFrame => {
+                        need_reset = true;
+                        hit_black_frame = true;
+                        fallback_reason = Some("DXGI 捕获到全黑帧，自动回退 GDI".into());
+                        break;
+                    }
                     AcquireStatus::Unsupported(msg) => {
                         fallback_reason = Some(msg);
                         break;
@@ -359,6 +453,13 @@ mod imp {
         if need_reset {
             *guard = None;
         }
+        if hit_black_frame {
+            let streak = DXGI_BLACK_STREAK.fetch_add(1, Ordering::AcqRel) + 1;
+            if streak >= DXGI_BLACK_CIRCUIT_THRESHOLD {
+                DXGI_BYPASS_UNTIL_SECS
+                    .store(now_secs().saturating_add(DXGI_BLACK_COOLDOWN_SECS), Ordering::Release);
+            }
+        }
         if let Some(reason) = fallback_reason {
             return Err(LukitError::InvalidPluginAction(reason));
         }
@@ -367,6 +468,8 @@ mod imp {
                 "目标区域未命中任何 DXGI 显示器输出".into(),
             ));
         }
+
+        DXGI_BLACK_STREAK.store(0, Ordering::Release);
 
         let state = guard.as_ref().unwrap();
         let dst_stride = (width as usize) * 4;
@@ -412,4 +515,27 @@ pub(super) fn capture_region_dxgi(
     force_fresh: bool,
 ) -> LukitResult<Vec<u8>> {
     imp::capture_region_dxgi(x, y, width, height, force_fresh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampled_black_detection_distinguishes_blank_and_real_frames() {
+        let w = 64u32;
+        let h = 64u32;
+        let pitch = (w as usize) * 4;
+        // 仅 Alpha=255 但 RGB 全 0 仍视为全黑空帧
+        let mut buf = vec![0u8; pitch * (h as usize)];
+        for px in buf.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        assert!(is_sampled_bgra_all_black_slice(&buf, pitch, w, h));
+
+        // 任一采样点有非零 RGB 像素即视为有效桌面画面
+        let mid_off = (34 * pitch) + (34 * 4);
+        buf[mid_off + 1] = 42;
+        assert!(!is_sampled_bgra_all_black_slice(&buf, pitch, w, h));
+    }
 }
