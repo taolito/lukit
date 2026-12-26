@@ -49,6 +49,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   );
   const [confirmDisableId, setConfirmDisableId] = useState<string | null>(null);
   const [importingLocal, setImportingLocal] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [carouselIndex, setCarouselIndex] = useState<number>(0);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [failedScreenshots, setFailedScreenshots] = useState<Record<string, boolean>>({});
@@ -786,6 +787,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   const handleImportLocalPackage = async () => {
     if (importingLocal) return;
     setImportingLocal(true);
+    setActionError(null);
     try {
       const res = await invoke<LocalImportResult>("import_local_plugin_package");
       if (res.canceled || !res.plugin) {
@@ -797,6 +799,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       setConfirmUninstallId(null);
       setConfirmDisableId(null);
     } catch (err) {
+      const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
+      setActionError(`导入本地插件包失败：${msg}`);
     } finally {
       setImportingLocal(false);
     }
@@ -888,6 +892,42 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
 
       {/* 右侧主内容区 */}
       <section className="store-main">
+        {actionError && (
+          <div
+            role="alert"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              margin: "0 0 12px 0",
+              padding: "8px 12px",
+              borderRadius: 8,
+              background: "rgba(196, 43, 28, 0.12)",
+              border: "1px solid rgba(196, 43, 28, 0.28)",
+              color: "#c42b1c",
+              fontSize: 12,
+              lineHeight: 1.4,
+            }}
+          >
+            <span>{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "inherit",
+                cursor: "pointer",
+                fontWeight: 600,
+                padding: "2px 6px",
+              }}
+              aria-label="关闭提示"
+            >
+              ×
+            </button>
+          </div>
+        )}
 
         {/* 1. 插件详情页 */}
         {selectedPlugin ? (

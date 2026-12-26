@@ -237,7 +237,7 @@ export function App() {
       return {
         id: "cmd:task-manager",
         name: "任务管理器",
-        iconKind: "settings",
+        iconKind: "activity",
         placeholder: "筛选运行中的插件或进程...",
       };
     }
@@ -880,6 +880,17 @@ export function App() {
         onOpenStore={() => {
           if (modeRef.current === "plugin") unpinAndResetPinnedPlugin();
           setMode("store");
+          setActivePlugin(null);
+          setQuery("");
+          setCommittedQuery("");
+          setSearchActive(false);
+          setClipboardAttachment(null);
+          setPluginInputImmediate("");
+          scheduleInputFocus();
+        }}
+        onOpenTaskManager={() => {
+          if (modeRef.current === "plugin") unpinAndResetPinnedPlugin();
+          setMode("task-manager");
           setActivePlugin(null);
           setQuery("");
           setCommittedQuery("");

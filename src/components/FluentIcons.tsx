@@ -3,6 +3,7 @@ import React, { useId } from "react";
 export type FluentIconKind =
   | "settings"
   | "store"
+  | "activity"
   | "json"
   | "calculator"
   | "plugin"
@@ -240,6 +241,36 @@ export const FluentIcon: React.FC<FluentIconProps> = ({
     );
   }
 
+  if (kind === "activity") {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 32 32"
+        fill="none"
+        className={`fluent-svg-icon ${className}`}
+        aria-hidden="true"
+      >
+        <defs>
+          <linearGradient id={`act-bg-${uid}`} x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#4CE0B3" />
+            <stop offset="55%" stopColor="#17B890" />
+            <stop offset="100%" stopColor="#0E7C6B" />
+          </linearGradient>
+        </defs>
+        <rect x="4" y="5" width="24" height="22" rx="6" fill={`url(#act-bg-${uid})`} />
+        <rect x="4" y="5" width="24" height="7" rx="3.5" fill="#FFFFFF" fillOpacity="0.18" />
+        <path
+          d="M7.5 17.5H11.2L13.6 11.5L17.4 21.5L20.1 15.2L21.7 17.5H24.5"
+          stroke="#FFFFFF"
+          strokeWidth="2.3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+
   return (
     <svg
       width={size}
@@ -272,6 +303,7 @@ export function resolveFluentIconKind(
 ): FluentIconKind {
   if (itemId === "cmd:settings" || iconKey === "settings") return "settings";
   if (itemId === "cmd:plugin-store" || iconKey === "store") return "store";
+  if (itemId === "cmd:task-manager" || iconKey === "activity") return "activity";
   if (itemId === "cmd:rescan-apps" || iconKey === "refresh") return "refresh";
   if (itemId.includes("calculator") || iconKey === "calculator") return "calculator";
   if (category === "plugin") return "plugin";

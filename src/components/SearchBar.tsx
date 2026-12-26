@@ -71,6 +71,7 @@ interface SearchBarProps {
   onTogglePin?: () => void;
   onOpenSettings: () => void;
   onOpenStore: () => void;
+  onOpenTaskManager: () => void;
 }
 
 export const SearchBar: React.FC<SearchBarProps> = ({
@@ -93,6 +94,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   onTogglePin,
   onOpenSettings,
   onOpenStore,
+  onOpenTaskManager,
 }) => {
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const mirrorRef = useRef<HTMLDivElement | null>(null);
@@ -493,6 +495,18 @@ export const SearchBar: React.FC<SearchBarProps> = ({
             >
               <FluentIcon kind="store" size={18} />
               <span>插件商店</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="flyout-menu-item"
+              onClick={() => {
+                onCloseMenu();
+                onOpenTaskManager();
+              }}
+            >
+              <FluentIcon kind="activity" size={18} />
+              <span>任务管理器</span>
             </button>
             <div className="flyout-menu-divider" role="separator" />
             <button
