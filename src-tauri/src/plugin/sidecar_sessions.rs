@@ -222,7 +222,7 @@ fn assign_child_to_host_job(_child: &Child) {}
 
 fn emit_sidecar_event(app: &AppHandle, plugin_id: &str, payload: Value) {
     if let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL) {
-        let _ = main.emit(EVENT_SIDECAR_EVENT, payload.clone());
+        let _ = main.emit_to(main.label(), EVENT_SIDECAR_EVENT, payload.clone());
     }
     let prefix = crate::window::plugin_window_prefix(plugin_id);
     for (label, win) in app.webview_windows() {
