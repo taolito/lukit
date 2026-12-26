@@ -506,7 +506,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
               }}
             >
               <FluentIcon kind="activity" size={18} />
-              <span>任务管理器</span>
+              <span>任务管理</span>
             </button>
             <div className="flyout-menu-divider" role="separator" />
             <button

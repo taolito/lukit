@@ -419,7 +419,7 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
                             background: "rgba(245, 158, 11, 0.2)",
                             color: "#fbbf24",
                           }}
-                          title="触发任务管理器软告警阈值（内存 ≥ 300MB 或 CPU ≥ 25%），可按需强制关闭"
+                          title="触发任务管理软告警阈值（内存 ≥ 300MB 或 CPU ≥ 25%），可按需强制关闭"
                         >
                           {highMem && highCpu
                             ? "高 CPU & 内存"
