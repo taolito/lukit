@@ -1,3 +1,8 @@
+use std::borrow::Cow;
+use std::fs;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
@@ -7,9 +12,10 @@ use crate::paths::LukitPaths;
 use crate::window;
 
 use super::super::system_io::{
-    attach_encoded_image, hide_windows_on_main_thread_sync,
-    parse_image_encoding, restore_external_foreground_on_main_thread_sync, simulate_paste,
-    ImageEncoding,
+    attach_encoded_image, decode_image_base64_to_rgba, hide_windows_on_main_thread_sync,
+    parse_frame_crop_region, parse_image_encoding, parse_png_compression, resolve_frame_png_bytes,
+    resolve_frame_rgba, restore_external_foreground_on_main_thread_sync, simulate_paste,
+    strip_base64_prefix, write_bytes_atomic, ImageEncoding, PngCompression,
 };
 use super::super::{validate_blob_key, verify_plugin_permission, write_plugin_blob_bytes};
 
@@ -22,6 +28,169 @@ pub(super) async fn handle(
     payload: Value,
 ) -> LukitResult<Value> {
     match action {
+        "clipboard.writeImage" => {
+            verify_plugin_permission(paths, plugin_id, "clipboard.writeImage")?;
+            let crop_region = parse_frame_crop_region(&payload)?;
+            let frame_id = payload
+                .get("frameId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let raw_b64 = if frame_id.is_none() {
+                Some(
+                    payload
+                        .get("dataUrl")
+                        .or_else(|| payload.get("base64"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            LukitError::InvalidPluginAction(
+                                "clipboard.writeImage 缺少 frameId、base64 或 dataUrl 参数".into(),
+                            )
+                        })?
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            let pid = plugin_id.to_string();
+            let (width, height) = tauri::async_runtime::spawn_blocking(move || -> LukitResult<(u32, u32)> {
+                let (w, h, rgba) = if let Some(fid) = frame_id {
+                    resolve_frame_rgba(&pid, &fid, crop_region)?
+                } else {
+                    decode_image_base64_to_rgba(raw_b64.as_deref().unwrap_or_default())?
+                };
+                let mut clipboard = arboard::Clipboard::new()
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+                clipboard
+                    .set_image(arboard::ImageData {
+                        width: w as usize,
+                        height: h as usize,
+                        bytes: Cow::Owned(rgba),
+                    })
+                    .map_err(|e| LukitError::Clipboard(e.to_string()))?;
+                Ok((w, h))
+            })
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("写入图片剪贴板任务异常：{e}")))??;
+            Ok(json!({ "ok": true, "width": width, "height": height }))
+        }
+        "clipboard.writeImageFile" => {
+            verify_plugin_permission(paths, plugin_id, "clipboard.write")?;
+            let crop_region = parse_frame_crop_region(&payload)?;
+            // 临时剪贴板图片文件默认采用 Fast 压缩以最小化复制延迟，同时支持调用方按需覆盖 compression
+            let compression = parse_png_compression(&payload, PngCompression::Fast);
+            let raw_name = payload
+                .get("fileName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let safe_name = match raw_name {
+                Some(n)
+                    if n.len() <= 160
+                        && !n.contains('/')
+                        && !n.contains('\\')
+                        && !n.contains("..")
+                        && !n.chars().any(|c| {
+                            c.is_control()
+                                || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+                        }) =>
+                {
+                    n.to_string()
+                }
+                _ => format!("lukit_capture_{ts}.png"),
+            };
+
+            let frame_id = payload
+                .get("frameId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let raw_b64 = if frame_id.is_none() {
+                Some(
+                    payload
+                        .get("dataUrl")
+                        .or_else(|| payload.get("base64"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            LukitError::InvalidPluginAction(
+                                "clipboard.writeImageFile 必须传入 frameId、base64 或 dataUrl".into(),
+                            )
+                        })?
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+
+            let tmp_dir = paths.plugin_dir(plugin_id).join(".clipboard-tmp");
+            let pid = plugin_id.to_string();
+            let (path_str, final_name, written) = tauri::async_runtime::spawn_blocking(
+                move || -> LukitResult<(String, String, usize)> {
+                    let bytes = if let Some(fid) = frame_id {
+                        resolve_frame_png_bytes(&pid, &fid, crop_region, compression)?
+                    } else {
+                        let raw = raw_b64.as_deref().unwrap_or_default();
+                        BASE64_STANDARD
+                            .decode(strip_base64_prefix(raw))
+                            .map_err(|e| {
+                                LukitError::InvalidPluginAction(format!("图片 Base64 解码失败：{e}"))
+                            })?
+                    };
+
+                    if bytes.len() > 50 * 1024 * 1024 {
+                        return Err(LukitError::InvalidPluginAction(
+                            "剪贴板临时图片文件不能超过 50 MB".into(),
+                        ));
+                    }
+                    fs::create_dir_all(&tmp_dir)?;
+                    // 仅保留最近 20 个临时文件，防止磁盘膨胀
+                    if let Ok(entries) = fs::read_dir(&tmp_dir) {
+                        let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = entries
+                            .flatten()
+                            .filter_map(|e| {
+                                let p = e.path();
+                                let m = e.metadata().ok()?;
+                                if m.is_file() {
+                                    Some((
+                                        p,
+                                        m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if files.len() >= 20 {
+                            files.sort_by_key(|(_, t)| *t);
+                            for (old_path, _) in files.iter().take(files.len() - 19) {
+                                let _ = fs::remove_file(old_path);
+                            }
+                        }
+                    }
+                    let target_path = tmp_dir.join(&safe_name);
+                    write_bytes_atomic(&target_path, &bytes)?;
+                    let path_str = target_path.to_string_lossy().to_string();
+                    crate::clipboard_history::write_clipboard_files_native(&[path_str.clone()])?;
+                    Ok((path_str, safe_name, bytes.len()))
+                },
+            )
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("写入图片文件剪贴板任务异常：{e}")))??;
+            Ok(json!({
+                "ok": true,
+                "path": path_str,
+                "fileName": final_name,
+                "bytesWritten": written,
+            }))
+        }
         "clipboardHistory.list" => {
             verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
             let limit = payload.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;

@@ -65,7 +65,9 @@ pub async fn dispatch_plugin_action_async(
         | "autostart.openSettings" => {
             shortcuts_tray::handle(app, paths, plugin_id, action, payload).await
         }
-        "clipboardHistory.list"
+        "clipboard.writeImage"
+        | "clipboard.writeImageFile"
+        | "clipboardHistory.list"
         | "clipboardHistory.search"
         | "clipboardHistory.getImage"
         | "clipboardHistory.pin"
@@ -84,7 +86,10 @@ pub async fn dispatch_plugin_action_async(
         | "screen.getUiTreeSnapshot"
         | "ocr.recognize"
         | "input.sendWheel" => screen_ocr::handle(app, paths, plugin_id, action, payload).await,
-        "fs.pickDirectory"
+        "dialog.pickSavePath"
+        | "dialog.writeSaveTarget"
+        | "dialog.saveFile"
+        | "fs.pickDirectory"
         | "fs.listAuthorizedDirs"
         | "fs.revokeDirectory"
         | "fs.writeAuthorizedFile" => fs::handle(paths, plugin_id, action, payload).await,

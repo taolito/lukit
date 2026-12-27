@@ -599,17 +599,8 @@ pub(super) async fn handle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
-                    .ok_or_else(|| {
-                        LukitError::InvalidPluginAction(format!(
-                            "未找到或已过期的截屏帧：{frame_id}"
-                        ))
-                    })?;
-                let (w, h, rgba) = if frame.format == "raw_rgba" {
-                    (frame.width, frame.height, frame.bytes)
-                } else {
-                    system_io::decode_png_bytes_to_rgba(&frame.bytes)?
-                };
+                let crop_region = system_io::parse_frame_crop_region(&payload)?;
+                let (w, h, rgba) = system_io::resolve_frame_rgba(plugin_id, frame_id, crop_region)?;
                 let mut clipboard = arboard::Clipboard::new()
                     .map_err(|e| LukitError::Clipboard(e.to_string()))?;
                 clipboard

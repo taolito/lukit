@@ -14,8 +14,9 @@ use super::super::system_io::{
     attach_encoded_image, capture_screen_png_bytes, capture_screen_raw_rgba_bytes,
     capture_ui_tree_snapshot, decode_png_bytes_to_rgba, hide_windows_on_main_thread_sync,
     inspect_element_at, list_desktop_windows, parse_capture_format, parse_capture_region,
-    parse_image_encoding, parse_png_compression, simulate_mouse_wheel, strip_base64_prefix,
-    CaptureFormat, CaptureRegion, ImageEncoding, PngCompression, UiTreeSnapshotOptions,
+    parse_frame_crop_region, parse_image_encoding, parse_png_compression, resolve_frame_rgba,
+    simulate_mouse_wheel, strip_base64_prefix, CaptureFormat, CaptureRegion, ImageEncoding,
+    PngCompression, UiTreeSnapshotOptions,
 };
 use super::super::{load_enabled_manifest, validate_blob_key, verify_plugin_permission, write_plugin_blob_bytes};
 
@@ -294,14 +295,24 @@ pub(super) async fn handle(
                 .ok_or_else(|| {
                     LukitError::InvalidPluginAction(format!("未找到或已过期的截屏帧：{frame_id}"))
                 })?;
-            let (src_w, src_h, src_rgba) = if frame.format == "raw_rgba" {
-                (frame.width, frame.height, frame.bytes)
+            let (out_w, out_h, cropped_rgba) = if frame.format == "raw_rgba" {
+                crate::plugin::capture_frames::crop_rgba_bytes(
+                    frame.width,
+                    frame.height,
+                    &frame.bytes,
+                    x,
+                    y,
+                    width,
+                    height,
+                )
+                .map_err(LukitError::InvalidPluginAction)?
             } else {
-                decode_png_bytes_to_rgba(&frame.bytes)?
+                let (src_w, src_h, src_rgba) = decode_png_bytes_to_rgba(&frame.bytes)?;
+                crate::plugin::capture_frames::crop_rgba_bytes(
+                    src_w, src_h, &src_rgba, x, y, width, height,
+                )
+                .map_err(LukitError::InvalidPluginAction)?
             };
-            let (out_w, out_h, cropped_rgba) =
-                crate::plugin::capture_frames::crop_rgba_bytes(src_w, src_h, &src_rgba, x, y, width, height)
-                    .map_err(LukitError::InvalidPluginAction)?;
             let size_bytes = cropped_rgba.len();
             let (new_frame_id, total_bytes) = crate::plugin::capture_frames::put_capture_frame(
                 plugin_id,
@@ -388,24 +399,15 @@ pub(super) async fn handle(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            // 支持四种输入来源：零拷贝 frameId | 私有 Blob blobKey | base64 | dataUrl
+            // 支持四种输入来源：零拷贝 frameId（支持可选 region 原生裁剪）| 私有 Blob blobKey | base64 | dataUrl
+            let crop_region = parse_frame_crop_region(&payload)?;
             let (width, height, rgba) = if let Some(frame_id) = payload
                 .get("frameId")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
-                    .ok_or_else(|| {
-                        LukitError::InvalidPluginAction(format!(
-                            "未找到或已过期的截屏帧：{frame_id}"
-                        ))
-                    })?;
-                if frame.format == "raw_rgba" {
-                    (frame.width, frame.height, frame.bytes)
-                } else {
-                    decode_png_bytes_to_rgba(&frame.bytes)?
-                }
+                resolve_frame_rgba(plugin_id, frame_id, crop_region)?
             } else if let Some(blob_key) = payload
                 .get("blobKey")
                 .and_then(|v| v.as_str())
