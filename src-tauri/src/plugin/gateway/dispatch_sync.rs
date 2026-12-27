@@ -22,10 +22,10 @@ use crate::sync::{
 };
 
 use super::system_io::{
-    attach_encoded_image, decode_image_base64_to_rgba, decode_png_bytes_to_rgba, open_external_url,
-    parse_filters, parse_image_encoding, pick_open_file, pick_save_file, reveal_in_explorer,
-    rgba_to_png_bytes_with_compression, strip_base64_prefix, write_bytes_atomic, ImageEncoding,
-    PngCompression,
+    attach_encoded_image, decode_image_base64_to_rgba, open_external_url, parse_filters,
+    parse_frame_crop_region, parse_image_encoding, parse_png_compression, pick_open_file,
+    pick_save_file, resolve_frame_png_bytes, resolve_frame_rgba, reveal_in_explorer,
+    strip_base64_prefix, write_bytes_atomic, ImageEncoding, PngCompression,
 };
 use super::attachment::{
     handle_attachment_list_files, handle_attachment_read_file, handle_attachment_stat,
@@ -130,28 +130,15 @@ pub fn dispatch_plugin_action(
                 _ => format!("lukit_capture_{ts}.png"),
             };
 
+            let crop_region = parse_frame_crop_region(&payload)?;
+            let compression = parse_png_compression(&payload, PngCompression::Fast);
             let bytes: Vec<u8> = if let Some(frame_id) = payload
                 .get("frameId")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
-                    .ok_or_else(|| {
-                        LukitError::InvalidPluginAction(format!(
-                            "未找到或已过期的截屏帧：{frame_id}"
-                        ))
-                    })?;
-                if frame.format == "raw_rgba" {
-                    rgba_to_png_bytes_with_compression(
-                        frame.width,
-                        frame.height,
-                        &frame.bytes,
-                        PngCompression::Balanced,
-                    )?
-                } else {
-                    frame.bytes
-                }
+                resolve_frame_png_bytes(plugin_id, frame_id, crop_region, compression)?
             } else if let Some(raw_b64) = payload
                 .get("dataUrl")
                 .or_else(|| payload.get("base64"))
@@ -244,23 +231,14 @@ pub fn dispatch_plugin_action(
         }
         "clipboard.writeImage" => {
             verify_plugin_permission(paths, plugin_id, "clipboard.writeImage")?;
+            let crop_region = parse_frame_crop_region(&payload)?;
             let (width, height, rgba) = if let Some(frame_id) = payload
                 .get("frameId")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
-                    .ok_or_else(|| {
-                        LukitError::InvalidPluginAction(format!(
-                            "未找到或已过期的截屏帧：{frame_id}"
-                        ))
-                    })?;
-                if frame.format == "raw_rgba" {
-                    (frame.width, frame.height, frame.bytes)
-                } else {
-                    decode_png_bytes_to_rgba(&frame.bytes)?
-                }
+                resolve_frame_rgba(plugin_id, frame_id, crop_region)?
             } else {
                 let raw = payload
                     .get("dataUrl")
@@ -324,21 +302,21 @@ pub fn dispatch_plugin_action(
             let title = payload.get("title").and_then(|v| v.as_str());
             let default_name = payload.get("defaultName").and_then(|v| v.as_str());
             let filters = parse_filters(&payload);
+            let crop_region = parse_frame_crop_region(&payload)?;
+            let compression = parse_png_compression(&payload, PngCompression::Balanced);
             // 若传入 frameId，先在弹窗前校验帧存在性，避免用户选完路径才报错
-            let frame_opt = if let Some(frame_id) = payload
+            let frame_id_opt = if let Some(frame_id) = payload
                 .get("frameId")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(
-                    crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
-                        .ok_or_else(|| {
-                            LukitError::InvalidPluginAction(format!(
-                                "未找到或已过期的截屏帧：{frame_id}"
-                            ))
-                        })?,
-                )
+                if crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id).is_none() {
+                    return Err(LukitError::InvalidPluginAction(format!(
+                        "未找到或已过期的截屏帧：{frame_id}"
+                    )));
+                }
+                Some(frame_id.to_string())
             } else {
                 None
             };
@@ -346,17 +324,8 @@ pub fn dispatch_plugin_action(
                 return Ok(json!({ "canceled": true }));
             };
             let mut written_bytes: usize = 0;
-            if let Some(frame) = frame_opt {
-                let bytes = if frame.format == "raw_rgba" {
-                    rgba_to_png_bytes_with_compression(
-                        frame.width,
-                        frame.height,
-                        &frame.bytes,
-                        PngCompression::Balanced,
-                    )?
-                } else {
-                    frame.bytes
-                };
+            if let Some(fid) = frame_id_opt {
+                let bytes = resolve_frame_png_bytes(plugin_id, &fid, crop_region, compression)?;
                 write_bytes_atomic(&path, &bytes)?;
                 written_bytes = bytes.len();
             } else if let Some(b64_raw) = payload
