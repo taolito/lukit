@@ -26,11 +26,14 @@ import {
   inferCategory,
   isNewerVersion,
   isSafeImageUrl,
+  parseIsoTimestamp,
   renderCategoryIcon,
+  sortStorePlugins,
   type AutoUpdatedPluginInfo,
   type LocalImportResult,
   type PluginStoreViewProps,
   type StoreNavKey,
+  type StoreSortMode,
   type UnifiedPluginModel,
 } from "./plugin-store/helpers";
 import { PluginDetailView } from "./plugin-store/PluginDetailView";
@@ -43,6 +46,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
   onConfigUpdated,
 }) => {
   const [activeNav, setActiveNav] = useState<StoreNavKey>("all");
+  const [sortMode, setSortMode] = useState<StoreSortMode>("recommended");
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
   const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(
     null
@@ -56,6 +60,7 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
 
   const [catalog, setCatalog] = useState<StoreCatalogResponse>({
     plugins: [],
+    featured: [],
     errors: [],
   });
   const [installed, setInstalled] = useState<InstalledPluginSummary[]>([]);
@@ -234,6 +239,10 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           typeof p.downloads === "number" && Number.isFinite(p.downloads)
             ? p.downloads
             : null,
+        listedAt: p.listedAt ?? null,
+        publishedAt: p.publishedAt ?? null,
+        listedTimestamp:
+          parseIsoTimestamp(p.listedAt) ?? parseIsoTimestamp(p.publishedAt),
         screenshots: (
           p.screenshots && p.screenshots.length > 0
             ? p.screenshots
@@ -281,16 +290,12 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         pages: local?.pages ?? [],
         remoteEntry: p,
       };
-    })
-      .map((plugin, index) => ({ plugin, index }))
-      .sort((a, b) => {
-        const da = a.plugin.downloads ?? -1;
-        const db = b.plugin.downloads ?? -1;
-        if (db !== da) return db - da;
-        return a.index - b.index;
-      })
-      .map((item) => item.plugin);
+    });
   }, [catalog.plugins, installedMap]);
+
+  const sortedDiscoverModels = useMemo<UnifiedPluginModel[]>(() => {
+    return sortStorePlugins(discoverModels, sortMode);
+  }, [discoverModels, sortMode]);
 
   const installedModels = useMemo<UnifiedPluginModel[]>(() => {
     const remoteById = new Map<string, StorePluginView>();
@@ -333,6 +338,11 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
           Number.isFinite(remote.downloads)
             ? remote.downloads
             : null,
+        listedAt: remote?.listedAt ?? null,
+        publishedAt: remote?.publishedAt ?? null,
+        listedTimestamp:
+          parseIsoTimestamp(remote?.listedAt) ??
+          parseIsoTimestamp(remote?.publishedAt),
         screenshots: (
           item.screenshots && item.screenshots.length > 0
             ? item.screenshots
@@ -421,20 +431,41 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
       return installedModels.filter(matchesKeyword);
     }
     if (activeNav === "all") {
-      return discoverModels.filter(matchesKeyword);
+      return sortedDiscoverModels.filter(matchesKeyword);
     }
-    return discoverModels.filter(
+    return sortedDiscoverModels.filter(
       (p) => p.category === activeNav && matchesKeyword(p)
     );
-  }, [activeNav, discoverModels, installedModels, matchesKeyword]);
+  }, [activeNav, sortedDiscoverModels, installedModels, matchesKeyword]);
 
+  // 精选推荐完全由插件商店远端单独配置（顶层 featured ID 列表按配置顺序优先，辅以单条目 featured: true），不随排序或下载量自动评选
   const featuredPlugins = useMemo(() => {
     if (activeNav !== "all" || keyword || discoverModels.length === 0) {
       return [];
     }
-    const MAX_FEATURED = 5;
-    return discoverModels.slice(0, MAX_FEATURED);
-  }, [activeNav, keyword, discoverModels]);
+    const byId = new Map<string, UnifiedPluginModel>();
+    for (const model of discoverModels) {
+      byId.set(model.id, model);
+    }
+    const picked: UnifiedPluginModel[] = [];
+    const seen = new Set<string>();
+    for (const rawId of catalog.featured ?? []) {
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      const match = byId.get(id);
+      if (match) {
+        seen.add(id);
+        picked.push(match);
+      }
+    }
+    for (const model of discoverModels) {
+      if (model.remoteEntry?.featured && !seen.has(model.id)) {
+        seen.add(model.id);
+        picked.push(model);
+      }
+    }
+    return picked;
+  }, [activeNav, keyword, discoverModels, catalog.featured]);
 
   const selectedPlugin = useMemo<UnifiedPluginModel | null>(() => {
     if (!selectedPluginId) return null;
@@ -1036,6 +1067,8 @@ export const PluginStoreView: React.FC<PluginStoreViewProps> = ({
         ) : (
           <PluginListView
             activeNav={activeNav}
+            sortMode={sortMode}
+            setSortMode={setSortMode}
             keyword={keyword}
             catalog={catalog}
             loading={loading}
