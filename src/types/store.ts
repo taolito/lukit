@@ -88,6 +88,9 @@ export interface StorePluginEntry {
   detailUrl?: string | null;
   iconUrl?: string | null;
   downloads?: number | null;
+  listedAt?: string | null;
+  publishedAt?: string | null;
+  featured?: boolean;
   screenshots?: string[];
   screenshotThumbs?: string[];
   highlights?: string[];
@@ -107,6 +110,7 @@ export interface StoreFetchError {
 
 export interface StoreCatalogResponse {
   plugins: StorePluginView[];
+  featured?: string[];
   errors: StoreFetchError[];
 }
 
