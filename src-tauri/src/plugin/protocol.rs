@@ -81,7 +81,7 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
                 .header("X-Lukit-Height", frame.height.to_string())
                 .header("X-Lukit-Format", frame.format)
                 .header(header::CONTENT_SECURITY_POLICY, PLUGIN_CONTENT_SECURITY_POLICY)
-                .body(frame.bytes)
+                .body((*frame.bytes).clone())
                 .unwrap_or_else(|_| Response::new(Vec::new())),
             None => text_response(StatusCode::NOT_FOUND, "Capture frame not found or expired"),
         };

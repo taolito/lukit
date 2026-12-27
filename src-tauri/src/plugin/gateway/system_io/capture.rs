@@ -69,7 +69,7 @@ fn resolve_windows_capture_bounds(region: Option<CaptureRegion>) -> (i32, i32, u
 }
 
 #[cfg(target_os = "windows")]
-fn capture_windows_gdi_rgba(x: i32, y: i32, width: u32, height: u32) -> LukitResult<Vec<u8>> {
+pub(super) fn capture_windows_gdi_rgba(x: i32, y: i32, width: u32, height: u32) -> LukitResult<Vec<u8>> {
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,

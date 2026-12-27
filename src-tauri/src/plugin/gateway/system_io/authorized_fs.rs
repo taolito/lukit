@@ -1,10 +1,91 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use super::file_dialog::write_bytes_atomic;
+
+const MAX_SAVE_TARGETS: usize = 32;
+const SAVE_TARGET_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone)]
+struct AuthorizedSaveTarget {
+    plugin_id: String,
+    path: PathBuf,
+    created_at: Instant,
+}
+
+static SAVE_TARGET_STORE: OnceLock<Mutex<HashMap<String, AuthorizedSaveTarget>>> = OnceLock::new();
+static SAVE_TARGET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn save_target_store() -> &'static Mutex<HashMap<String, AuthorizedSaveTarget>> {
+    SAVE_TARGET_STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 为通过系统保存弹窗选中的目标文件路径签发一次性插件隔离凭证（10 分钟有效），
+/// 支持插件先 0ms 弹出保存框、并行编码完成后再安全原子落盘。
+pub(in crate::plugin::gateway) fn register_save_target(plugin_id: &str, path: PathBuf) -> String {
+    let seq = SAVE_TARGET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let token = format!("st{seq}");
+    let now = Instant::now();
+    if let Ok(mut guard) = save_target_store().lock() {
+        guard.retain(|_, v| now.duration_since(v.created_at) < SAVE_TARGET_TTL);
+        if guard.len() >= MAX_SAVE_TARGETS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            token.clone(),
+            AuthorizedSaveTarget {
+                plugin_id: plugin_id.to_string(),
+                path,
+                created_at: now,
+            },
+        );
+    }
+    token
+}
+
+/// 校验并消费归属于指定插件的保存目标凭证（默认一次性消费；传 keep_token=true 时可复用至 TTL 过期）
+pub(in crate::plugin::gateway) fn take_save_target(
+    plugin_id: &str,
+    token: &str,
+    keep_token: bool,
+) -> LukitResult<PathBuf> {
+    let clean = token.trim();
+    if clean.is_empty() {
+        return Err(LukitError::InvalidPluginAction("缺少有效的 saveToken".into()));
+    }
+    let now = Instant::now();
+    let mut guard = save_target_store()
+        .lock()
+        .map_err(|_| LukitError::StateLock)?;
+    guard.retain(|_, v| now.duration_since(v.created_at) < SAVE_TARGET_TTL);
+    let matches_owner = guard
+        .get(clean)
+        .map(|entry| entry.plugin_id == plugin_id)
+        .unwrap_or(false);
+    if !matches_owner {
+        return Err(LukitError::PermissionDenied {
+            plugin_id: plugin_id.to_string(),
+            permission: "dialog.saveFile(invalid or expired saveToken)".to_string(),
+        });
+    }
+    if keep_token {
+        Ok(guard.get(clean).unwrap().path.clone())
+    } else {
+        Ok(guard.remove(clean).unwrap().path)
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,3 +254,17 @@ pub(in crate::plugin::gateway) fn write_file_in_authorized_dir(
     Ok((target, final_name, bytes.len()))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_target_token_enforces_plugin_isolation_and_single_use() {
+        let token = register_save_target("plugin-a", PathBuf::from("/tmp/example_out.png"));
+        assert!(take_save_target("plugin-b", &token, false).is_err());
+        let p = take_save_target("plugin-a", &token, false).expect("owner can consume token");
+        assert_eq!(p, PathBuf::from("/tmp/example_out.png"));
+        // 消费后不可再次使用
+        assert!(take_save_target("plugin-a", &token, false).is_err());
+    }
+}

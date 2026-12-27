@@ -6,25 +6,149 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(target_os = "windows")]
 use crate::error::{LukitError, LukitResult};
 
-/// 高速原地 BGRA -> RGBA 转换（以 u32 为单位展开，避免在 opt-level="s" 下逐字节交换退化）
 #[inline]
-pub(super) fn bgra_to_rgba_in_place(buf: &mut [u8]) {
+fn bgra_to_rgba_in_place_scalar(buf: &mut [u8]) {
     for px in buf.chunks_exact_mut(4) {
         let v = u32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
         // Little-endian BGRA: [B, G, R, A] -> RGBA: [R, G, B, 255]
-        let swapped = (v & 0x0000_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16) | 0xFF00_0000;
+        let swapped =
+            (v & 0x0000_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16) | 0xFF00_0000;
         px.copy_from_slice(&swapped.to_ne_bytes());
     }
 }
 
-#[cfg(target_os = "windows")]
 #[inline]
-fn copy_bgra_row_to_rgba(src_bgra: &[u8], dst_rgba: &mut [u8]) {
+fn copy_bgra_row_to_rgba_scalar(src_bgra: &[u8], dst_rgba: &mut [u8]) {
     for (s, d) in src_bgra.chunks_exact(4).zip(dst_rgba.chunks_exact_mut(4)) {
         let v = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
-        let swapped = (v & 0x0000_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16) | 0xFF00_0000;
+        let swapped =
+            (v & 0x0000_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16) | 0xFF00_0000;
         d.copy_from_slice(&swapped.to_ne_bytes());
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bgra_to_rgba_in_place_avx2(buf: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let mask = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, // lane 0
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, // lane 1
+    );
+    let alpha = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    let mut chunks = buf.chunks_exact_mut(32);
+    for chunk in &mut chunks {
+        let ptr = chunk.as_mut_ptr() as *mut __m256i;
+        let v = _mm256_loadu_si256(ptr);
+        let swapped = _mm256_or_si256(_mm256_shuffle_epi8(v, mask), alpha);
+        _mm256_storeu_si256(ptr, swapped);
+    }
+    bgra_to_rgba_in_place_scalar(chunks.into_remainder());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn bgra_to_rgba_in_place_ssse3(buf: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    let alpha = _mm_set1_epi32(0xFF00_0000u32 as i32);
+    let mut chunks = buf.chunks_exact_mut(16);
+    for chunk in &mut chunks {
+        let ptr = chunk.as_mut_ptr() as *mut __m128i;
+        let v = _mm_loadu_si128(ptr);
+        let swapped = _mm_or_si128(_mm_shuffle_epi8(v, mask), alpha);
+        _mm_storeu_si128(ptr, swapped);
+    }
+    bgra_to_rgba_in_place_scalar(chunks.into_remainder());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_bgra_row_to_rgba_avx2(src_bgra: &[u8], dst_rgba: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let len = src_bgra.len().min(dst_rgba.len());
+    let vec_len = len & !31usize;
+    let mask = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, // lane 0
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, // lane 1
+    );
+    let alpha = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    let mut i = 0usize;
+    while i < vec_len {
+        let s_ptr = src_bgra.as_ptr().add(i) as *const __m256i;
+        let d_ptr = dst_rgba.as_mut_ptr().add(i) as *mut __m256i;
+        let v = _mm256_loadu_si256(s_ptr);
+        let swapped = _mm256_or_si256(_mm256_shuffle_epi8(v, mask), alpha);
+        _mm256_storeu_si256(d_ptr, swapped);
+        i += 32;
+    }
+    if vec_len < len {
+        copy_bgra_row_to_rgba_scalar(&src_bgra[vec_len..len], &mut dst_rgba[vec_len..len]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn copy_bgra_row_to_rgba_ssse3(src_bgra: &[u8], dst_rgba: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let len = src_bgra.len().min(dst_rgba.len());
+    let vec_len = len & !15usize;
+    let mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    let alpha = _mm_set1_epi32(0xFF00_0000u32 as i32);
+    let mut i = 0usize;
+    while i < vec_len {
+        let s_ptr = src_bgra.as_ptr().add(i) as *const __m128i;
+        let d_ptr = dst_rgba.as_mut_ptr().add(i) as *mut __m128i;
+        let v = _mm_loadu_si128(s_ptr);
+        let swapped = _mm_or_si128(_mm_shuffle_epi8(v, mask), alpha);
+        _mm_storeu_si128(d_ptr, swapped);
+        i += 16;
+    }
+    if vec_len < len {
+        copy_bgra_row_to_rgba_scalar(&src_bgra[vec_len..len], &mut dst_rgba[vec_len..len]);
+    }
+}
+
+/// 高速原地 BGRA -> RGBA 转换：x86_64 下自动启用 AVX2 / SSSE3 SIMD（4K 帧 ~1-2ms），其他架构回退标量实现
+#[inline]
+pub(super) fn bgra_to_rgba_in_place(buf: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe {
+                bgra_to_rgba_in_place_avx2(buf);
+            }
+            return;
+        }
+        if std::is_x86_feature_detected!("ssse3") {
+            unsafe {
+                bgra_to_rgba_in_place_ssse3(buf);
+            }
+            return;
+        }
+    }
+    bgra_to_rgba_in_place_scalar(buf);
+}
+
+/// 高速行拷贝 BGRA -> RGBA：x86_64 下自动启用 AVX2 / SSSE3 SIMD
+#[inline]
+pub(super) fn copy_bgra_row_to_rgba(src_bgra: &[u8], dst_rgba: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe {
+                copy_bgra_row_to_rgba_avx2(src_bgra, dst_rgba);
+            }
+            return;
+        }
+        if std::is_x86_feature_detected!("ssse3") {
+            unsafe {
+                copy_bgra_row_to_rgba_ssse3(src_bgra, dst_rgba);
+            }
+            return;
+        }
+    }
+    copy_bgra_row_to_rgba_scalar(src_bgra, dst_rgba);
 }
 
 /// 采样检测 BGRA 缓冲区是否为异常全黑帧（16×16 网格最多 256 个采样点，正常画面首像素即短路返回）：
@@ -162,12 +286,20 @@ mod imp {
                             "检测到旋转显示器，回退至 GDI 抓屏".into(),
                         ));
                     }
-                    let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(0) as u32;
-                    let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(0) as u32;
+                    let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(0)
+                        as u32;
+                    let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(0)
+                        as u32;
                     if w == 0 || h == 0 {
                         continue;
                     }
-                    adapter_outputs.push((output, desc.DesktopCoordinates.left, desc.DesktopCoordinates.top, w, h));
+                    adapter_outputs.push((
+                        output,
+                        desc.DesktopCoordinates.left,
+                        desc.DesktopCoordinates.top,
+                        w,
+                        h,
+                    ));
                 }
 
                 if adapter_outputs.is_empty() {
@@ -188,14 +320,14 @@ mod imp {
                     None,
                     Some(&mut context),
                 )
-                .map_err(|e| LukitError::InvalidPluginAction(format!("D3D11 设备创建失败：{e}")))?;
+                .map_err(|e| {
+                    LukitError::InvalidPluginAction(format!("D3D11 设备创建失败：{e}"))
+                })?;
 
-                let device = device.ok_or_else(|| {
-                    LukitError::InvalidPluginAction("D3D11 设备为空".into())
-                })?;
-                let context = context.ok_or_else(|| {
-                    LukitError::InvalidPluginAction("D3D11 上下文为空".into())
-                })?;
+                let device = device
+                    .ok_or_else(|| LukitError::InvalidPluginAction("D3D11 设备为空".into()))?;
+                let context = context
+                    .ok_or_else(|| LukitError::InvalidPluginAction("D3D11 上下文为空".into()))?;
 
                 for (output, left, top, width, height) in adapter_outputs {
                     let output1: IDXGIOutput1 = output.cast().map_err(|e| {
@@ -236,16 +368,31 @@ mod imp {
         Unsupported(String),
     }
 
+    /// 冷启动且桌面静止时，用高速 GDI BitBlt + SIMD 立即填充首帧缓存，
+    /// 避免 DXGI AcquireNextFrame 白等 130ms 超时，同时让后续截屏直接命中热缓存（~3-8ms）。
+    fn seed_cold_output_via_gdi(out: &mut OutputDup) -> bool {
+        if let Ok(gdi_rgba) =
+            super::super::capture::capture_windows_gdi_rgba(out.left, out.top, out.width, out.height)
+        {
+            if gdi_rgba.len() == out.cached_rgba.len() {
+                out.cached_rgba = gdi_rgba;
+                out.has_frame = true;
+                return true;
+            }
+        }
+        false
+    }
+
     fn refresh_output_frame(out: &mut OutputDup, force_fresh: bool) -> AcquireStatus {
         unsafe {
             // Windows DXGI Desktop Duplication 刚建立会话的首帧以及仅光标移动时，
             // AcquireNextFrame 常返回 Ok(()) 但 LastPresentTime == 0 或 AccumulatedFrames == 0，
             // 甚至在部分驱动/混合显卡上表面像素全为 0（纯黑帧）。
-            // 必须跳过元数据帧并对拷贝结果做 16×16 网格非黑校验，绝不用黑帧污染 cached_rgba。
+            // 冷启动时仅做极短探测（最多 2 次 × 8ms），若桌面静止立即用 GDI 填充首帧缓存。
             let max_attempts = if !out.has_frame {
-                4
+                2
             } else if force_fresh {
-                3
+                2
             } else {
                 2
             };
@@ -254,9 +401,13 @@ mod imp {
 
             for attempt in 0..max_attempts {
                 let timeout_ms = if !out.has_frame {
-                    if attempt == 0 { 40 } else { 30 }
+                    8
                 } else if force_fresh {
-                    if attempt == 0 { 24 } else { 16 }
+                    if attempt == 0 {
+                        16
+                    } else {
+                        8
+                    }
                 } else {
                     0
                 };
@@ -273,6 +424,8 @@ mod imp {
                             AcquireStatus::Unchanged
                         } else if saw_black_frame {
                             AcquireStatus::BlackFrame
+                        } else if seed_cold_output_via_gdi(out) {
+                            AcquireStatus::Updated
                         } else {
                             AcquireStatus::Unsupported("DXGI 首帧等待超时，回退 GDI".into())
                         };
@@ -292,9 +445,8 @@ mod imp {
                 }
 
                 let copy_result = (|| -> Result<(), AcquireStatus> {
-                    let res = resource.ok_or_else(|| {
-                        AcquireStatus::Unsupported("DXGI 帧资源为空".into())
-                    })?;
+                    let res = resource
+                        .ok_or_else(|| AcquireStatus::Unsupported("DXGI 帧资源为空".into()))?;
                     let src_tex: ID3D11Texture2D = res.cast().map_err(|e| {
                         AcquireStatus::Unsupported(format!("帧资源转换 Texture2D 失败：{e}"))
                     })?;
@@ -320,14 +472,17 @@ mod imp {
                         out.device
                             .CreateTexture2D(&staging_desc, None, Some(&mut created))
                             .map_err(|e| {
-                                AcquireStatus::Unsupported(format!("创建 Staging Texture 失败：{e}"))
+                                AcquireStatus::Unsupported(format!(
+                                    "创建 Staging Texture 失败：{e}"
+                                ))
                             })?;
                         out.staging = created;
                     }
 
-                    let staging = out.staging.as_ref().ok_or_else(|| {
-                        AcquireStatus::Unsupported("Staging Texture 缺失".into())
-                    })?;
+                    let staging = out
+                        .staging
+                        .as_ref()
+                        .ok_or_else(|| AcquireStatus::Unsupported("Staging Texture 缺失".into()))?;
                     out.context.CopyResource(staging, &src_tex);
 
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -355,11 +510,17 @@ mod imp {
                         return Err(AcquireStatus::BlackFrame);
                     }
 
-                    for y in 0..(out.height as usize) {
-                        let s_off = y * row_pitch;
-                        let src_row = &mapped_slice[s_off..s_off + row_bytes];
-                        let dst_row = &mut out.cached_rgba[y * row_bytes..(y + 1) * row_bytes];
-                        copy_bgra_row_to_rgba(src_row, dst_row);
+                    if row_pitch == row_bytes {
+                        // 连续显存布局：整块单次 SIMD 转换
+                        copy_bgra_row_to_rgba(mapped_slice, &mut out.cached_rgba);
+                    } else {
+                        for y in 0..(out.height as usize) {
+                            let s_off = y * row_pitch;
+                            let src_row = &mapped_slice[s_off..s_off + row_bytes];
+                            let dst_row =
+                                &mut out.cached_rgba[y * row_bytes..(y + 1) * row_bytes];
+                            copy_bgra_row_to_rgba(src_row, dst_row);
+                        }
                     }
                     out.context.Unmap(staging, 0);
                     out.has_frame = true;
@@ -382,6 +543,8 @@ mod imp {
                 AcquireStatus::BlackFrame
             } else if out.has_frame {
                 AcquireStatus::Unchanged
+            } else if seed_cold_output_via_gdi(out) {
+                AcquireStatus::Updated
             } else {
                 AcquireStatus::Unsupported("DXGI 首帧未呈递桌面像素，回退 GDI".into())
             }
@@ -456,8 +619,10 @@ mod imp {
         if hit_black_frame {
             let streak = DXGI_BLACK_STREAK.fetch_add(1, Ordering::AcqRel) + 1;
             if streak >= DXGI_BLACK_CIRCUIT_THRESHOLD {
-                DXGI_BYPASS_UNTIL_SECS
-                    .store(now_secs().saturating_add(DXGI_BLACK_COOLDOWN_SECS), Ordering::Release);
+                DXGI_BYPASS_UNTIL_SECS.store(
+                    now_secs().saturating_add(DXGI_BLACK_COOLDOWN_SECS),
+                    Ordering::Release,
+                );
             }
         }
         if let Some(reason) = fallback_reason {
@@ -472,6 +637,15 @@ mod imp {
         DXGI_BLACK_STREAK.store(0, Ordering::Release);
 
         let state = guard.as_ref().unwrap();
+        // 单屏完整匹配快路径：单次连续 memcpy，跳过逐行循环与额外清零
+        if let Some(exact) = state
+            .outputs
+            .iter()
+            .find(|o| o.left == x && o.top == y && o.width == width && o.height == height)
+        {
+            return Ok(exact.cached_rgba.clone());
+        }
+
         let dst_stride = (width as usize) * 4;
         let mut rgba = vec![0u8; dst_stride * (height as usize)];
 
@@ -537,5 +711,28 @@ mod tests {
         let mid_off = (34 * pitch) + (34 * 4);
         buf[mid_off + 1] = 42;
         assert!(!is_sampled_bgra_all_black_slice(&buf, pitch, w, h));
+    }
+
+    #[test]
+    fn simd_bgra_to_rgba_matches_scalar_across_lengths() {
+        for pixel_count in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 33, 128] {
+            let mut src = Vec::with_capacity(pixel_count * 4);
+            for i in 0..pixel_count {
+                src.push((i.wrapping_mul(37) & 0xFF) as u8); // B
+                src.push((i.wrapping_mul(73) & 0xFF) as u8); // G
+                src.push((i.wrapping_mul(131) & 0xFF) as u8); // R
+                src.push((i.wrapping_mul(17) & 0xFF) as u8); // A (should become 255)
+            }
+            let mut expected = src.clone();
+            bgra_to_rgba_in_place_scalar(&mut expected);
+
+            let mut in_place = src.clone();
+            bgra_to_rgba_in_place(&mut in_place);
+            assert_eq!(in_place, expected, "in-place mismatch at {pixel_count} pixels");
+
+            let mut copied = vec![0u8; src.len()];
+            copy_bgra_row_to_rgba(&src, &mut copied);
+            assert_eq!(copied, expected, "copy mismatch at {pixel_count} pixels");
+        }
     }
 }

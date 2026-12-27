@@ -22,8 +22,8 @@ pub use watchers::{
 pub(crate) use file_dialog::{open_external_url, pick_open_file, FileDialogFilter};
 
 pub(in crate::plugin::gateway) use authorized_fs::{
-    list_authorized_dirs, register_authorized_dir, revoke_authorized_dir,
-    write_file_in_authorized_dir,
+    list_authorized_dirs, register_authorized_dir, register_save_target, revoke_authorized_dir,
+    take_save_target, write_file_in_authorized_dir,
 };
 pub(in crate::plugin::gateway) use capture::{
     capture_screen_png_bytes, capture_screen_raw_rgba_bytes, parse_capture_format,
@@ -34,7 +34,8 @@ pub(in crate::plugin::gateway) use file_dialog::{
     write_bytes_atomic,
 };
 pub(in crate::plugin::gateway) use image_codec::{
-    attach_encoded_image, parse_image_encoding, parse_png_compression, strip_base64_prefix,
+    attach_encoded_image, parse_frame_crop_region, parse_image_encoding, parse_png_compression,
+    resolve_frame_png_bytes, resolve_frame_rgba, strip_base64_prefix, FrameCropRegion,
     ImageEncoding,
 };
 pub(in crate::plugin::gateway) use input_sim::{

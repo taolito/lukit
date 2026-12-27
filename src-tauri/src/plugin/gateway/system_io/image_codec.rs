@@ -14,6 +14,143 @@ pub enum PngCompression {
     High,
 }
 
+/// 帧内相对像素坐标裁剪区域（供 clipboard.writeImage / dialog.saveFile / fs.writeAuthorizedFile / ocr.recognize 等统一零拷贝复用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::plugin::gateway) struct FrameCropRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub(in crate::plugin::gateway) fn parse_frame_crop_region(
+    payload: &Value,
+) -> LukitResult<Option<FrameCropRegion>> {
+    let Some(reg) = payload.get("region") else {
+        return Ok(None);
+    };
+    if reg.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = reg.as_object() else {
+        return Err(LukitError::InvalidPluginAction(
+            "region 必须为包含 x/y/width/height 的对象".into(),
+        ));
+    };
+    let raw_x = obj
+        .get("x")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| LukitError::InvalidPluginAction("region 缺少数值参数 x".into()))?;
+    let raw_y = obj
+        .get("y")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| LukitError::InvalidPluginAction("region 缺少数值参数 y".into()))?;
+    let raw_w = obj
+        .get("width")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| LukitError::InvalidPluginAction("region 缺少数值参数 width".into()))?;
+    let raw_h = obj
+        .get("height")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| LukitError::InvalidPluginAction("region 缺少数值参数 height".into()))?;
+
+    if !raw_x.is_finite() || !raw_y.is_finite() || !raw_w.is_finite() || !raw_h.is_finite() {
+        return Err(LukitError::InvalidPluginAction("region 坐标参数必须为有限数值".into()));
+    }
+    let width = raw_w.round().max(0.0) as u32;
+    let height = raw_h.round().max(0.0) as u32;
+    if width == 0 || height == 0 {
+        return Err(LukitError::InvalidPluginAction("region 的 width 和 height 必须大于 0".into()));
+    }
+    let x = raw_x.round().max(0.0) as u32;
+    let y = raw_y.round().max(0.0) as u32;
+    Ok(Some(FrameCropRegion { x, y, width, height }))
+}
+
+/// 统一读取插件内存截屏帧并按需在 Rust 侧直接裁剪为 RGBA 像素（借用 Arc 零全帧克隆）
+pub(in crate::plugin::gateway) fn resolve_frame_rgba(
+    plugin_id: &str,
+    frame_id: &str,
+    region: Option<FrameCropRegion>,
+) -> LukitResult<(u32, u32, Vec<u8>)> {
+    let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
+        .ok_or_else(|| {
+            LukitError::InvalidPluginAction(format!("未找到或已过期的截屏帧：{frame_id}"))
+        })?;
+    if frame.format == "raw_rgba" {
+        if let Some(r) = region {
+            crate::plugin::capture_frames::crop_rgba_bytes(
+                frame.width,
+                frame.height,
+                &frame.bytes,
+                r.x,
+                r.y,
+                r.width,
+                r.height,
+            )
+            .map_err(LukitError::InvalidPluginAction)
+        } else {
+            Ok((frame.width, frame.height, (*frame.bytes).clone()))
+        }
+    } else {
+        let (src_w, src_h, src_rgba) = decode_png_bytes_to_rgba(&frame.bytes)?;
+        if let Some(r) = region {
+            crate::plugin::capture_frames::crop_rgba_bytes(
+                src_w, src_h, &src_rgba, r.x, r.y, r.width, r.height,
+            )
+            .map_err(LukitError::InvalidPluginAction)
+        } else {
+            Ok((src_w, src_h, src_rgba))
+        }
+    }
+}
+
+/// 统一读取插件内存截屏帧并按需裁剪 + 编码为 PNG 字节（无裁剪且原帧已是 PNG 时直接复用）
+pub(in crate::plugin::gateway) fn resolve_frame_png_bytes(
+    plugin_id: &str,
+    frame_id: &str,
+    region: Option<FrameCropRegion>,
+    compression: PngCompression,
+) -> LukitResult<Vec<u8>> {
+    let frame = crate::plugin::capture_frames::get_capture_frame(plugin_id, frame_id)
+        .ok_or_else(|| {
+            LukitError::InvalidPluginAction(format!("未找到或已过期的截屏帧：{frame_id}"))
+        })?;
+    if frame.format != "raw_rgba" && region.is_none() {
+        return Ok((*frame.bytes).clone());
+    }
+    if frame.format == "raw_rgba" {
+        if let Some(r) = region {
+            let (cw, ch, cropped) = crate::plugin::capture_frames::crop_rgba_bytes(
+                frame.width,
+                frame.height,
+                &frame.bytes,
+                r.x,
+                r.y,
+                r.width,
+                r.height,
+            )
+            .map_err(LukitError::InvalidPluginAction)?;
+            rgba_to_png_bytes_with_compression(cw, ch, &cropped, compression)
+        } else {
+            rgba_to_png_bytes_with_compression(
+                frame.width,
+                frame.height,
+                &frame.bytes,
+                compression,
+            )
+        }
+    } else {
+        let (src_w, src_h, src_rgba) = decode_png_bytes_to_rgba(&frame.bytes)?;
+        let r = region.expect("checked above");
+        let (cw, ch, cropped) = crate::plugin::capture_frames::crop_rgba_bytes(
+            src_w, src_h, &src_rgba, r.x, r.y, r.width, r.height,
+        )
+        .map_err(LukitError::InvalidPluginAction)?;
+        rgba_to_png_bytes_with_compression(cw, ch, &cropped, compression)
+    }
+}
+
 pub(in crate::plugin::gateway) fn parse_png_compression(payload: &Value, default: PngCompression) -> PngCompression {
     match payload
         .get("compression")
@@ -90,7 +227,11 @@ pub fn rgba_to_png_bytes_with_compression(
     rgba: &[u8],
     compression: PngCompression,
 ) -> LukitResult<Vec<u8>> {
-    let mut png_bytes = Vec::new();
+    let est_cap = ((width as usize)
+        .saturating_mul(height as usize)
+        / 3)
+        .clamp(4096, 16 * 1024 * 1024);
+    let mut png_bytes = Vec::with_capacity(est_cap);
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
         encoder.set_color(png::ColorType::Rgba);
@@ -194,5 +335,50 @@ pub(in crate::plugin::gateway) fn strip_base64_prefix(raw: &str) -> &str {
         rest
     } else {
         trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolve_frame_rgba_and_png_with_region_crop() {
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let idx = ((y * 4 + x) * 4) as usize;
+                src[idx] = (x * 40) as u8;
+                src[idx + 1] = (y * 50) as u8;
+                src[idx + 2] = 123;
+                src[idx + 3] = 255;
+            }
+        }
+        let (fid, _) = crate::plugin::capture_frames::put_capture_frame(
+            "test-crop-plugin",
+            4,
+            4,
+            "application/octet-stream",
+            "raw_rgba",
+            src,
+        );
+        let reg = parse_frame_crop_region(&json!({
+            "region": { "x": 1, "y": 2, "width": 2, "height": 2 }
+        }))
+        .unwrap();
+        assert_eq!(reg, Some(FrameCropRegion { x: 1, y: 2, width: 2, height: 2 }));
+
+        let (rw, rh, rgba) = resolve_frame_rgba("test-crop-plugin", &fid, reg).unwrap();
+        assert_eq!((rw, rh), (2, 2));
+        assert_eq!(&rgba[0..4], &[40, 100, 123, 255]);
+
+        let png_bytes =
+            resolve_frame_png_bytes("test-crop-plugin", &fid, reg, PngCompression::Fast).unwrap();
+        let (pw, ph, decoded) = decode_png_bytes_to_rgba(&png_bytes).unwrap();
+        assert_eq!((pw, ph), (2, 2));
+        assert_eq!(decoded, rgba);
+
+        let _ = crate::plugin::capture_frames::release_capture_frame("test-crop-plugin", Some(&fid));
     }
 }

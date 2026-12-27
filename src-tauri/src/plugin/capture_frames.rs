@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_CAPTURE_FRAMES: usize = 24;
@@ -14,7 +14,8 @@ pub struct CaptureFrameEntry {
     pub height: u32,
     pub mime: &'static str,
     pub format: &'static str,
-    pub bytes: Vec<u8>,
+    /// 使用 Arc 共享底层像素缓冲区，避免每次读取/裁剪/编码/写剪贴板都在锁内深拷贝整帧（4K ~33MB）
+    pub bytes: Arc<Vec<u8>>,
     pub created_at: Instant,
 }
 
@@ -81,6 +82,7 @@ pub fn put_capture_frame(
     let frame_id = format!("f{seq}");
     let incoming_len = bytes.len();
     let now = Instant::now();
+    let shared_bytes = Arc::new(bytes);
 
     if let Ok(mut guard) = store().lock() {
         guard.purge_expired(now);
@@ -95,7 +97,7 @@ pub fn put_capture_frame(
                 height,
                 mime,
                 format,
-                bytes,
+                bytes: shared_bytes,
                 created_at: now,
             },
         );
@@ -105,7 +107,7 @@ pub fn put_capture_frame(
     (frame_id, incoming_len)
 }
 
-/// 读取归属于指定插件的截屏帧（严格按 plugin_id 隔离）
+/// 读取归属于指定插件的截屏帧（严格按 plugin_id 隔离，O(1) Arc 零拷贝返回）
 pub fn get_capture_frame(plugin_id: &str, frame_id: &str) -> Option<CaptureFrameEntry> {
     let now = Instant::now();
     let mut guard = store().lock().ok()?;
@@ -149,7 +151,7 @@ pub fn release_capture_frame(plugin_id: &str, frame_id: Option<&str>) -> usize {
     count
 }
 
-/// 从指定 raw_rgba 截屏帧中原生裁剪出子区域并直接写入零拷贝帧缓存，返回 (new_frame_id, out_w, out_h, byte_len, total_bytes)
+/// 从指定 raw_rgba 截屏帧中原生裁剪出子区域，返回 (out_w, out_h, cropped_rgba)
 pub fn crop_rgba_bytes(
     src_width: u32,
     src_height: u32,
@@ -219,7 +221,10 @@ mod tests {
         let got = get_capture_frame("shot-a", &fid).expect("owner should read frame");
         assert_eq!(got.width, 100);
         assert_eq!(got.height, 50);
-        assert_eq!(got.bytes, vec![1, 2, 3, 4]);
+        assert_eq!(*got.bytes, vec![1, 2, 3, 4]);
+        // 验证 Arc 共享引用零拷贝
+        let got2 = get_capture_frame("shot-a", &fid).expect("owner should read frame again");
+        assert!(Arc::ptr_eq(&got.bytes, &got2.bytes));
 
         assert_eq!(release_capture_frame("shot-b", Some(&fid)), 0);
         assert_eq!(release_capture_frame("shot-a", Some(&fid)), 1);
