@@ -279,6 +279,55 @@
   text-overflow: ellipsis;
 }
 
+/* 发现页列表工具栏（计数 + 排序切换） */
+.store-list-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 1px;
+}
+
+.store-list-count {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.store-sort-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--stroke);
+  background: var(--control-bg);
+}
+
+.store-sort-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 5px 9px;
+  border-radius: calc(var(--r-ctrl) - 2px);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.store-sort-btn:hover {
+  color: var(--text-primary);
+  background: var(--control-bg-hover);
+}
+
+.store-sort-btn.is-active {
+  color: var(--accent);
+  background: var(--card-bg);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
 /* 双列插件卡片网格 */
 .store-card-grid {
   display: grid;
