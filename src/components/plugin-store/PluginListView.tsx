@@ -15,9 +15,11 @@ import type {
 } from "../../types/store";
 import {
   PluginIconView,
+  STORE_SORT_OPTIONS,
   formatDownloads,
   getCategoryLabel,
   type StoreNavKey,
+  type StoreSortMode,
   type UnifiedPluginModel,
 } from "./helpers";
 
@@ -27,6 +29,8 @@ const LOAD_MORE_BATCH_SIZE = 20;
 
 export interface PluginListViewProps {
   activeNav: StoreNavKey;
+  sortMode: StoreSortMode;
+  setSortMode: React.Dispatch<React.SetStateAction<StoreSortMode>>;
   keyword: string;
   catalog: StoreCatalogResponse;
   loading: boolean;
@@ -49,6 +53,8 @@ export interface PluginListViewProps {
 
 export const PluginListView: React.FC<PluginListViewProps> = ({
   activeNav,
+  sortMode,
+  setSortMode,
   keyword,
   catalog,
   loading,
@@ -107,7 +113,7 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
 
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_COUNT);
-  }, [activeNav, keyword]);
+  }, [activeNav, keyword, sortMode]);
 
   const hasMore = visibleCount < visibleList.length;
 
@@ -204,7 +210,7 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
               </div>
             )}
 
-            {/* 精选推荐轮播横幅（按 downloads 下载量最高自动评选，仅在「全部发现」且无搜索词时展示） */}
+            {/* 精选推荐轮播横幅（由插件商店 featured 配置单独维护，仅在「全部发现」且无搜索词时展示） */}
             {activeFeatured && (
               <div
                 className="store-featured-banner"
@@ -245,7 +251,7 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
                         <span>精选推荐</span>
                         {featuredCount > 1 && (
                           <span className="store-featured-rank">
-                            TOP {activeFeaturedIndex + 1}
+                            {activeFeaturedIndex + 1} / {featuredCount}
                           </span>
                         )}
                       </div>
@@ -339,6 +345,35 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+
+            {activeNav !== "installed" && (
+              <div className="store-list-toolbar">
+                <span className="store-list-count">
+                  共 {visibleList.length} 个插件
+                </span>
+                <div
+                  className="store-sort-segmented"
+                  role="tablist"
+                  aria-label="插件排序方式"
+                >
+                  {STORE_SORT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={sortMode === opt.id}
+                      title={opt.title}
+                      className={`store-sort-btn${
+                        sortMode === opt.id ? " is-active" : ""
+                      }`}
+                      onClick={() => setSortMode(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
 

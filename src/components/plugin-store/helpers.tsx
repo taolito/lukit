@@ -17,6 +17,29 @@ import type {
 } from "../../types/store";
 
 export type StoreNavKey = "all" | "installed" | string;
+export type StoreSortMode = "recommended" | "newest" | "downloads";
+
+export const STORE_SORT_OPTIONS: Array<{
+  id: StoreSortMode;
+  label: string;
+  title: string;
+}> = [
+  {
+    id: "recommended",
+    label: "综合",
+    title: "综合排序：结合上架时间冷启动加权与对数平滑下载量，新上架优先曝光，长期低下载自然降权",
+  },
+  {
+    id: "newest",
+    label: "最新上架",
+    title: "按插件上架时间从新到旧排序",
+  },
+  {
+    id: "downloads",
+    label: "下载量",
+    title: "按累计下载量从高到低排序",
+  },
+];
 
 export interface AutoUpdatedPluginInfo {
   id: string;
@@ -65,6 +88,9 @@ export interface UnifiedPluginModel {
   detailUrl: string | null;
   iconUrl: string | null;
   downloads: number | null;
+  listedAt: string | null;
+  publishedAt: string | null;
+  listedTimestamp: number | null;
   screenshots: string[];
   screenshotThumbs: string[];
   highlights: string[];
@@ -322,6 +348,116 @@ export function formatDownloads(count: number): string {
     return `${(count / 10000).toFixed(1).replace(/\.0$/, "")}万`;
   }
   return count.toLocaleString("zh-CN");
+}
+
+const MS_PER_DAY = 86_400_000;
+const COMPOSITE_FRESHNESS_HALF_LIFE_DAYS = 7;
+const COMPOSITE_MIN_COLD_START_BOOST = 4.0;
+const COMPOSITE_MAX_COLD_START_BOOST = 6.5;
+
+export function parseIsoTimestamp(raw?: string | null): number | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function resolveColdStartBoost(plugins: UnifiedPluginModel[]): number {
+  const logDownloads = plugins
+    .map((p) => (p.downloads !== null && p.downloads > 0 ? Math.log1p(p.downloads) : 0))
+    .sort((a, b) => a - b);
+  if (logDownloads.length === 0) {
+    return COMPOSITE_MIN_COLD_START_BOOST;
+  }
+  const p75Idx = Math.min(
+    logDownloads.length - 1,
+    Math.floor((logDownloads.length - 1) * 0.75)
+  );
+  const adaptive = logDownloads[p75Idx] * 0.85;
+  return Math.max(
+    COMPOSITE_MIN_COLD_START_BOOST,
+    Math.min(COMPOSITE_MAX_COLD_START_BOOST, adaptive)
+  );
+}
+
+/**
+ * 业内应用商店/插件市场通用的「对数热度 + 指数半衰期冷启动加权」综合评分模型：
+ *   score = ln(1 + downloads) + coldStartBoost * 0.5^(ageDays / halfLifeDays)
+ * - 新上架插件（ageDays ≈ 0）获得 coldStartBoost 冷启动曝光加权，优先展示在前列；
+ * - 随着时间推移（半衰期 7 天），冷启动加权指数衰减：若一段时间后下载量仍很少，综合分显著回落；
+ * - 优质高下载插件通过 ln(1 + downloads) 保持长期稳定排位，不会被老龄化彻底淹没。
+ */
+export function computeCompositeStoreScore(
+  plugin: UnifiedPluginModel,
+  nowMs: number,
+  coldStartBoost: number
+): number {
+  const dl = plugin.downloads !== null && plugin.downloads > 0 ? plugin.downloads : 0;
+  const popularity = Math.log1p(dl);
+  if (plugin.listedTimestamp === null) {
+    return popularity;
+  }
+  const ageDays = Math.max(0, (nowMs - plugin.listedTimestamp) / MS_PER_DAY);
+  const freshness =
+    coldStartBoost * Math.pow(0.5, ageDays / COMPOSITE_FRESHNESS_HALF_LIFE_DAYS);
+  return popularity + freshness;
+}
+
+export function sortStorePlugins(
+  plugins: UnifiedPluginModel[],
+  mode: StoreSortMode,
+  nowMs: number = Date.now()
+): UnifiedPluginModel[] {
+  const indexed = plugins.map((plugin, index) => ({ plugin, index }));
+
+  if (mode === "downloads") {
+    return indexed
+      .sort((a, b) => {
+        const da = a.plugin.downloads ?? -1;
+        const db = b.plugin.downloads ?? -1;
+        if (db !== da) return db - da;
+        const ta = a.plugin.listedTimestamp ?? -1;
+        const tb = b.plugin.listedTimestamp ?? -1;
+        if (tb !== ta) return tb - ta;
+        return a.index - b.index;
+      })
+      .map((item) => item.plugin);
+  }
+
+  if (mode === "newest") {
+    return indexed
+      .sort((a, b) => {
+        const ta = a.plugin.listedTimestamp ?? -1;
+        const tb = b.plugin.listedTimestamp ?? -1;
+        if (tb !== ta) return tb - ta;
+        const da = a.plugin.downloads ?? -1;
+        const db = b.plugin.downloads ?? -1;
+        if (db !== da) return db - da;
+        return a.index - b.index;
+      })
+      .map((item) => item.plugin);
+  }
+
+  const coldStartBoost = resolveColdStartBoost(plugins);
+  return indexed
+    .map((item) => ({
+      ...item,
+      score: computeCompositeStoreScore(item.plugin, nowMs, coldStartBoost),
+    }))
+    .sort((a, b) => {
+      if (Math.abs(b.score - a.score) > 1e-9) {
+        return b.score - a.score;
+      }
+      const ta = a.plugin.listedTimestamp ?? -1;
+      const tb = b.plugin.listedTimestamp ?? -1;
+      if (tb !== ta) return tb - ta;
+      const da = a.plugin.downloads ?? -1;
+      const db = b.plugin.downloads ?? -1;
+      if (db !== da) return db - da;
+      return a.index - b.index;
+    })
+    .map((item) => item.plugin);
 }
 
 export function renderInlineRichText(text: string): React.ReactNode[] {
