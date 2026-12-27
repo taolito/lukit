@@ -28,8 +28,11 @@ import type {
   NotificationSendOptions,
   ObserveAutoHeightOptions,
   OcrRecognizeOptions,
+  CaptureRegion,
   OpenFileDialogOptions,
   OpenPluginWindowOptions,
+  PickSavePathOptions,
+  PngCompression,
   PluginContextMenuItem,
   PluginRouteEvent,
   PluginTrayMenuItem,
@@ -50,7 +53,8 @@ import type {
   TrayMenuClickEvent,
   UiTreeSnapshotOptions,
   WindowBoundsChangeEvent,
-  WriteAuthorizedFileOptions
+  WriteAuthorizedFileOptions,
+  WriteSaveTargetOptions
 } from "./src/types/index";
 
 export const LUKIT_PROTOCOL_VERSION = 2 as const;
@@ -458,6 +462,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       const isInteractive =
         action === "dialog.openFile" ||
         action === "dialog.saveFile" ||
+        action === "dialog.pickSavePath" ||
         action === "secrets.requestInput" ||
         action === "screen.capture";
       const effectiveTimeout =
@@ -736,13 +741,19 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       read: () => invoke("clipboard.read"),
       write: (text: string) => invoke("clipboard.write", { text }),
       readImage: (opts?: ImageTransferOptions) => invoke("clipboard.readImage", opts),
-      writeImage: (payload: { frameId?: string; base64?: string; dataUrl?: string }) =>
-        invoke("clipboard.writeImage", payload),
+      writeImage: (payload: {
+        frameId?: string;
+        region?: CaptureRegion;
+        base64?: string;
+        dataUrl?: string;
+      }) => invoke("clipboard.writeImage", payload),
       readFiles: () => invoke("clipboard.readFiles"),
       writeFiles: (paths: string[]) => invoke("clipboard.writeFiles", { paths }),
       /** 将图片（frameId/base64/dataUrl）写入插件临时缓存目录并以文件形式写入系统剪贴板（支持直接粘贴为文件，免目录授权） */
       writeImageFile: (payload: {
         frameId?: string;
+        region?: CaptureRegion;
+        compression?: PngCompression;
         base64?: string;
         dataUrl?: string;
         fileName?: string;
@@ -773,6 +784,11 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     dialog: {
       openFile: (opts?: OpenFileDialogOptions) => invoke("dialog.openFile", opts),
       saveFile: (opts: SaveFileDialogOptions) => invoke("dialog.saveFile", opts),
+      /** 立即弹出系统保存路径选择框并返回插件隔离的 saveToken（不阻塞前端异步编码） */
+      pickSavePath: (opts?: PickSavePathOptions) => invoke("dialog.pickSavePath", opts),
+      /** 将内容（frameId+region / base64 / dataUrl / text）安全原子写入 pickSavePath 返回的 saveToken 目标 */
+      writeSaveTarget: (opts: WriteSaveTargetOptions) =>
+        invoke("dialog.writeSaveTarget", opts),
     },
 
     shell: {
@@ -862,6 +878,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       hideAndPaste: (payload: {
         text?: string;
         frameId?: string;
+        region?: CaptureRegion;
         base64?: string;
         dataUrl?: string;
         delayMs?: number;

@@ -1,4 +1,4 @@
-import type { FileDialogFilter, SidecarRestartPolicy } from "./media_screen";
+import type { CaptureRegion, FileDialogFilter, PngCompression, SidecarRestartPolicy } from "./media_screen";
 
 export interface AuthorizedDirEntry {
   dirId: string;
@@ -20,6 +20,10 @@ export interface WriteAuthorizedFileOptions {
   fileName: string;
   /** 直接将零拷贝截屏帧编码/落盘（推荐） */
   frameId?: string;
+  /** 配合 frameId 使用：在宿主侧直接裁剪帧内子区域后编码落盘 */
+  region?: CaptureRegion;
+  /** 配合 frameId（raw_rgba）使用：PNG 编码压缩策略（默认 balanced） */
+  compression?: PngCompression;
   base64?: string;
   dataUrl?: string;
   text?: string;
@@ -177,6 +181,14 @@ export interface SaveFileDialogOptions {
   filters?: FileDialogFilter[];
   /** 零拷贝截屏帧 ID（来自 screen.capture encoding:"frame"，若为 raw_rgba 宿主将自动编码为 PNG 写入） */
   frameId?: string;
+  /** 配合 frameId 使用：在宿主侧直接裁剪帧内子区域后编码落盘 */
+  region?: CaptureRegion;
+  /** 配合 frameId（raw_rgba）使用：PNG 编码压缩策略（默认 balanced） */
+  compression?: PngCompression;
+  /** 可选：来自 dialog.pickSavePath 的已授权保存目标令牌（传入时跳过再次弹窗直接写入） */
+  saveToken?: string;
+  /** 配合 saveToken 使用：写入后是否保留令牌供后续覆盖写入（默认 false，一次性消费） */
+  keepToken?: boolean;
   /** 二进制数据（支持纯 Base64 或 data:*;base64, 前缀），由宿主原子写入 */
   base64?: string;
   dataUrl?: string;
@@ -188,6 +200,41 @@ export interface SaveFileDialogResult {
   canceled: boolean;
   path?: string;
   bytesWritten?: number;
+}
+
+export interface PickSavePathOptions {
+  title?: string;
+  defaultName?: string;
+  filters?: FileDialogFilter[];
+}
+
+export interface PickSavePathResult {
+  canceled: boolean;
+  /** 一次性插件隔离保存目标令牌（10 分钟有效），供 dialog.writeSaveTarget 安全落盘 */
+  saveToken?: string;
+  path?: string;
+  fileName?: string;
+}
+
+export interface WriteSaveTargetOptions {
+  /** 来自 dialog.pickSavePath 的保存目标令牌 */
+  saveToken: string;
+  /** 写入后是否保留令牌供后续覆盖写入（默认 false，一次性消费） */
+  keepToken?: boolean;
+  /** 零拷贝截屏帧 ID（可配合 region 与 compression） */
+  frameId?: string;
+  region?: CaptureRegion;
+  compression?: PngCompression;
+  base64?: string;
+  dataUrl?: string;
+  text?: string;
+}
+
+export interface WriteSaveTargetResult {
+  ok: boolean;
+  path: string;
+  fileName: string;
+  bytesWritten: number;
 }
 
 export interface HttpFetchOptions {
@@ -261,4 +308,3 @@ export interface SecretRequestInputResult {
   maskedPreview?: string;
   updatedAt?: number;
 }
-

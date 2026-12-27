@@ -51,6 +51,8 @@ import type {
   OpenFileDialogOptions,
   OpenFileDialogResult,
   PickDirectoryResult,
+  PickSavePathOptions,
+  PickSavePathResult,
   SaveFileDialogOptions,
   SaveFileDialogResult,
   SecretMetadata,
@@ -67,7 +69,9 @@ import type {
   SystemPrivilegeStatus,
   ThemeInfo,
   WriteAuthorizedFileOptions,
-  WriteAuthorizedFileResult
+  WriteAuthorizedFileResult,
+  WriteSaveTargetOptions,
+  WriteSaveTargetResult
 } from "./sidecar_fs";
 import type {
   ConfigureHostInputOptions,
@@ -107,7 +111,7 @@ export interface LukitPluginPermissionMap {
     result: ClipboardImageResult;
   };
   "clipboard.writeImage": {
-    args: { frameId?: string; base64?: string; dataUrl?: string };
+    args: { frameId?: string; region?: CaptureRegion; base64?: string; dataUrl?: string };
     result: { ok: boolean; width: number; height: number };
   };
   "clipboard.readFiles": {
@@ -119,7 +123,14 @@ export interface LukitPluginPermissionMap {
     result: { ok: boolean; count: number };
   };
   "clipboard.writeImageFile": {
-    args: { frameId?: string; base64?: string; dataUrl?: string; fileName?: string };
+    args: {
+      frameId?: string;
+      region?: CaptureRegion;
+      compression?: PngCompression;
+      base64?: string;
+      dataUrl?: string;
+      fileName?: string;
+    };
     result: { ok: boolean; path: string; fileName: string; bytesWritten: number };
   };
   "dialog.openFile": {
@@ -129,6 +140,14 @@ export interface LukitPluginPermissionMap {
   "dialog.saveFile": {
     args: SaveFileDialogOptions;
     result: SaveFileDialogResult;
+  };
+  "dialog.pickSavePath": {
+    args: PickSavePathOptions;
+    result: PickSavePathResult;
+  };
+  "dialog.writeSaveTarget": {
+    args: WriteSaveTargetOptions;
+    result: WriteSaveTargetResult;
   };
   "shell.openExternal": { args: { url: string }; result: { ok: boolean } };
   "shell.revealInExplorer": { args: { path: string }; result: { ok: boolean } };
@@ -215,6 +234,7 @@ export interface LukitPluginPermissionMap {
     args: {
       text?: string;
       frameId?: string;
+      region?: CaptureRegion;
       base64?: string;
       dataUrl?: string;
       delayMs?: number;

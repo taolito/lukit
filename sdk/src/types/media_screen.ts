@@ -358,6 +358,8 @@ export interface OcrLine {
 export interface OcrRecognizeOptions {
   /** 来自 screen.capture({ encoding: "frame" }) 的零拷贝帧 ID（推荐） */
   frameId?: string;
+  /** 配合 frameId 使用：在宿主 Rust 侧直接裁剪帧内子区域，跳过额外 cropFrame IPC 往返 */
+  region?: CaptureRegion;
   /** 来自插件私有 Blob 存储的键名（需同时声明 storage.read） */
   blobKey?: string;
   base64?: string;

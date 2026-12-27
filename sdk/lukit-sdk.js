@@ -355,6 +355,7 @@ function createLukitClient(options = {}) {
             // 交互式弹窗（文件选择、凭证录入、交互截图）默认不强制超时
             const isInteractive = action === "dialog.openFile" ||
                 action === "dialog.saveFile" ||
+                action === "dialog.pickSavePath" ||
                 action === "secrets.requestInput" ||
                 action === "screen.capture";
             const effectiveTimeout = timeoutMs ?? (isInteractive ? 0 : defaultTimeoutMs);
@@ -632,6 +633,10 @@ function createLukitClient(options = {}) {
         dialog: {
             openFile: (opts) => invoke("dialog.openFile", opts),
             saveFile: (opts) => invoke("dialog.saveFile", opts),
+            /** 立即弹出系统保存路径选择框并返回插件隔离的 saveToken（不阻塞前端异步编码） */
+            pickSavePath: (opts) => invoke("dialog.pickSavePath", opts),
+            /** 将内容（frameId+region / base64 / dataUrl / text）安全原子写入 pickSavePath 返回的 saveToken 目标 */
+            writeSaveTarget: (opts) => invoke("dialog.writeSaveTarget", opts),
         },
         shell: {
             openExternal: (url) => invoke("shell.openExternal", { url }),
