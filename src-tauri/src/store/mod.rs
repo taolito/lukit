@@ -76,6 +76,15 @@ pub struct StorePluginEntry {
     /// 插件累计下载量（可由官方源定期汇总 Release 下载数写入）
     #[serde(default)]
     pub downloads: Option<u64>,
+    /// 插件首次上架时间（ISO-8601，可选；未提供时前端回退至 publishedAt）
+    #[serde(default)]
+    pub listed_at: Option<String>,
+    /// 插件最近版本发布时间（ISO-8601，来自 GitHub Release published_at）
+    #[serde(default)]
+    pub published_at: Option<String>,
+    /// 可选：单条目精选标记（作为顶层 featured 列表的补充兼容方式）
+    #[serde(default)]
+    pub featured: Option<bool>,
     /// 插件功能预览图高清 URL 列表（灯箱使用）
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub screenshots: Vec<String>,
@@ -138,6 +147,8 @@ const MAX_TOTAL_EXTRACTED_BYTES: u64 = 50 * 1024 * 1024;
 struct RemoteStoreDocument {
     #[serde(default)]
     name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    featured: Vec<String>,
     #[serde(default)]
     plugins: Vec<StorePluginEntry>,
 }
@@ -174,6 +185,7 @@ pub struct StoreFetchError {
 #[serde(rename_all = "camelCase")]
 pub struct StoreCatalogResponse {
     pub plugins: Vec<StorePluginView>,
+    pub featured: Vec<String>,
     pub errors: Vec<StoreFetchError>,
 }
 
@@ -184,6 +196,8 @@ struct DiskStoreCatalog {
     etag: Option<String>,
     active_base: Option<String>,
     saved_at_ms: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    featured: Vec<String>,
     plugins: Vec<StorePluginEntry>,
 }
 
@@ -195,6 +209,7 @@ struct CachedStoreCatalog {
     source_name: String,
     etag: Option<String>,
     active_base: Option<String>,
+    featured: Vec<String>,
     plugins: Vec<StorePluginEntry>,
 }
 
@@ -461,6 +476,7 @@ fn build_catalog_response(
     source_name: &str,
     active_base: Option<&str>,
     raw_entries: &[StorePluginEntry],
+    featured: &[String],
     installed_ids: &HashSet<String>,
     enabled_ids: &HashSet<String>,
     errors: Vec<StoreFetchError>,
@@ -480,7 +496,11 @@ fn build_catalog_response(
             }
         })
         .collect();
-    StoreCatalogResponse { plugins, errors }
+    StoreCatalogResponse {
+        plugins,
+        featured: featured.to_vec(),
+        errors,
+    }
 }
 
 fn disk_catalog_path(paths: &LukitPaths) -> PathBuf {
@@ -662,11 +682,24 @@ async fn fetch_remote_catalog_and_persist(
                 plugins.push(entry);
             }
 
+            let mut seen_featured = HashSet::new();
+            let mut featured = Vec::new();
+            for raw_id in doc.featured {
+                let id = raw_id.trim();
+                if id.is_empty() || validate_plugin_id(id).is_err() || !seen_ids.contains(id) {
+                    continue;
+                }
+                if seen_featured.insert(id.to_string()) {
+                    featured.push(id.to_string());
+                }
+            }
+
             let disk = DiskStoreCatalog {
                 source_name: source_name.clone(),
                 etag: etag.clone(),
                 active_base: Some(base.clone()),
                 saved_at_ms: now_epoch_ms(),
+                featured: featured.clone(),
                 plugins: plugins.clone(),
             };
             save_disk_catalog(paths, &disk);
@@ -676,6 +709,7 @@ async fn fetch_remote_catalog_and_persist(
                 source_name,
                 etag,
                 active_base: Some(base),
+                featured,
                 plugins,
             };
             if let Ok(mut guard) = catalog_cache().write() {
@@ -761,6 +795,7 @@ pub async fn fetch_default_store_catalog(
                 source_name: disk.source_name,
                 etag: disk.etag,
                 active_base: disk.active_base,
+                featured: disk.featured,
                 plugins: disk.plugins,
             };
             if let Ok(mut guard) = catalog_cache().write() {
@@ -787,6 +822,7 @@ pub async fn fetch_default_store_catalog(
                 &cached.source_name,
                 cached.active_base.as_deref(),
                 &cached.plugins,
+                &cached.featured,
                 installed_ids,
                 enabled_ids,
                 Vec::new(),
@@ -809,6 +845,7 @@ pub async fn fetch_default_store_catalog(
                 &updated.source_name,
                 updated.active_base.as_deref(),
                 &updated.plugins,
+                &updated.featured,
                 installed_ids,
                 enabled_ids,
                 Vec::new(),
@@ -827,6 +864,7 @@ pub async fn fetch_default_store_catalog(
                     &cached.source_name,
                     cached.active_base.as_deref(),
                     &cached.plugins,
+                    &cached.featured,
                     installed_ids,
                     enabled_ids,
                     Vec::new(),
@@ -834,6 +872,7 @@ pub async fn fetch_default_store_catalog(
             } else {
                 Ok(StoreCatalogResponse {
                     plugins: Vec::new(),
+                    featured: Vec::new(),
                     errors: Vec::new(),
                 })
             }
@@ -848,6 +887,7 @@ pub async fn fetch_default_store_catalog(
                     &cached.source_name,
                     cached.active_base.as_deref(),
                     &cached.plugins,
+                    &cached.featured,
                     installed_ids,
                     enabled_ids,
                     vec![err_item],
@@ -855,6 +895,7 @@ pub async fn fetch_default_store_catalog(
             } else {
                 Ok(StoreCatalogResponse {
                     plugins: Vec::new(),
+                    featured: Vec::new(),
                     errors: vec![err_item],
                 })
             }
