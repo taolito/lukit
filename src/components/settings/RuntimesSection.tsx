@@ -581,7 +581,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
           </div>
           <button
             type="button"
-            className={installedCount === 0 ? "win-btn win-btn-primary" : "win-btn"}
+            className={installedCount === 0 ? "win-btn-primary" : "win-btn-secondary"}
             onClick={() =>
               setModelModal({
                 capability,
@@ -664,7 +664,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
             {!installed && supportsModels && recommendedModel && (
               <button
                 type="button"
-                className="win-btn win-btn-primary"
+                className="win-btn-primary"
                 disabled={isBusy}
                 onClick={() =>
                   void handleInstallRuntimeWithRecommendedModel(pkg, recommendedModel)
@@ -689,8 +689,8 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                 type="button"
                 className={
                   installed || !supportsModels || !recommendedModel
-                    ? "win-btn win-btn-primary"
-                    : "win-btn"
+                    ? "win-btn-primary"
+                    : "win-btn-secondary"
                 }
                 disabled={isBusy}
                 onClick={() => void installSinglePackage(pkg)}
@@ -720,7 +720,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                 <div className="win-ocr-confirm-group">
                   <button
                     type="button"
-                    className="win-btn win-btn-danger"
+                    className="win-btn-warn"
                     disabled={removingKey === key}
                     onClick={() =>
                       void handleRemovePackage(pkg.category, pkg.id, pkg.name)
@@ -730,7 +730,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="win-btn"
+                    className="win-btn-secondary"
                     onClick={() => setConfirmRemoveKey(null)}
                   >
                     取消
@@ -795,7 +795,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
               <div className="win-ocr-confirm-group">
                 <button
                   type="button"
-                  className="win-btn win-btn-danger"
+                  className="win-btn-warn"
                   disabled={removingKey === key}
                   onClick={() =>
                     void handleRemovePackage(item.category, item.id, item.id)
@@ -805,7 +805,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                 </button>
                 <button
                   type="button"
-                  className="win-btn"
+                  className="win-btn-secondary"
                   onClick={() => setConfirmRemoveKey(null)}
                 >
                   取消
@@ -863,7 +863,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
         </div>
         <button
           type="button"
-          className="win-btn"
+          className="win-btn-secondary"
           disabled={refreshing || isBusy}
           onClick={() => void refreshState(true)}
         >
@@ -933,7 +933,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                     {capabilities?.sidecarRunning ? (
                       <button
                         type="button"
-                        className="win-btn"
+                        className="win-btn-secondary"
                         disabled={stoppingSidecar}
                         onClick={() => void handleShutdownSidecar()}
                       >
@@ -1097,7 +1097,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                               !isActiveModel && (
                                 <button
                                   type="button"
-                                  className="win-btn"
+                                  className="win-btn-secondary"
                                   disabled={isBusy}
                                   onClick={() =>
                                     void updateOcrConfig({ modelId: pkg.id })
@@ -1110,7 +1110,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                             {(!installed || hasUpdate) && (
                               <button
                                 type="button"
-                                className="win-btn win-btn-primary"
+                                className="win-btn-primary"
                                 disabled={isBusy}
                                 onClick={() => void installSinglePackage(pkg)}
                               >
@@ -1133,7 +1133,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                                 <div className="win-ocr-confirm-group">
                                   <button
                                     type="button"
-                                    className="win-btn win-btn-danger"
+                                    className="win-btn-warn"
                                     disabled={removingKey === key}
                                     onClick={() =>
                                       void handleRemovePackage(
@@ -1147,7 +1147,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                                   </button>
                                   <button
                                     type="button"
-                                    className="win-btn"
+                                    className="win-btn-secondary"
                                     onClick={() => setConfirmRemoveKey(null)}
                                   >
                                     取消
@@ -1194,7 +1194,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                             {modelModal.capability === "ocr" && !isActiveModel && (
                               <button
                                 type="button"
-                                className="win-btn"
+                                className="win-btn-secondary"
                                 disabled={isBusy}
                                 onClick={() =>
                                   void updateOcrConfig({ modelId: item.id })
