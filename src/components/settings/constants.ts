@@ -3,7 +3,7 @@ import type { LukitConfig, SyncProtocol } from "../../types/config";
 export type SettingsSection =
   | "appearance"
   | "behavior"
-  | "ocr"
+  | "runtimes"
   | "sync"
   | "config"
   | "shortcuts"
@@ -72,18 +72,25 @@ export const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[
     ],
   },
   {
-    section: "ocr",
+    section: "runtimes",
     keywords: [
+      "运行时",
+      "模型",
+      "runtime",
+      "model",
+      "sidecar",
+      "自动下载",
+      "插件依赖",
       "ocr",
       "文字识别",
       "识别",
       "rapidocr",
       "pp-ocr",
-      "模型",
-      "运行时",
-      "sidecar",
-      "runtime",
-      "model",
+      "tts",
+      "stt",
+      "asr",
+      "llm",
+      "embedding",
       "空闲",
       "超时",
       "sha256",

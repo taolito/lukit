@@ -221,6 +221,7 @@ export interface LukitConfig {
   ocr?: OcrConfig;
   launchAtLogin: boolean;
   autoUpdatePlugins: boolean;
+  autoInstallPluginRuntimes: boolean;
   pluginShortcuts: Record<string, string>;
   customApps: CustomAppEntry[];
   customRegexRules: CustomRegexRule[];
@@ -276,6 +277,7 @@ export const DEFAULT_CONFIG: LukitConfig = {
   },
   launchAtLogin: true,
   autoUpdatePlugins: true,
+  autoInstallPluginRuntimes: true,
   pluginShortcuts: {},
   customApps: [],
   customRegexRules: [],
