@@ -259,6 +259,9 @@ pub fn run() {
             commands::fetch_runtimes_manifest,
             commands::list_installed_runtimes,
             commands::install_runtime_package,
+            commands::pause_runtime_download,
+            commands::resume_runtime_download,
+            commands::cancel_runtime_download,
             commands::remove_runtime_package,
         ])
         .on_window_event(|win, event| {
@@ -492,7 +495,7 @@ pub fn run() {
                     MenuItem::with_id(app, "tray_toggle", &toggle_label, true, None::<&str>)
                 {
                     if let (Ok(settings_item), Ok(rescan_item), Ok(quit_item)) = (
-                        MenuItem::with_id(app, "tray_settings", "偏好设置", true, None::<&str>),
+                        MenuItem::with_id(app, "tray_settings", "软件设置", true, None::<&str>),
                         MenuItem::with_id(app, "tray_rescan", "重新扫描本地应用", true, None::<&str>),
                         MenuItem::with_id(app, "tray_quit", "退出 Lukit", true, None::<&str>),
                     ) {
