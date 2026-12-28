@@ -407,6 +407,12 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
     ) {
       return capabilities.activeModelId;
     }
+    if (
+      capabilities?.recommendedModelId &&
+      installedOcr.some((i) => i.id === capabilities.recommendedModelId)
+    ) {
+      return capabilities.recommendedModelId;
+    }
     const manifestRec = platformPackages.find(
       (p) =>
         p.category.toLowerCase() === "ocr-model" &&
@@ -416,7 +422,13 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
     if (manifestRec) return manifestRec.id;
     const localRec = installedOcr.find((i) => i.meta?.recommended === true);
     return localRec?.id ?? installedOcr[0].id;
-  }, [installedList, ocrCfg.modelId, capabilities?.activeModelId, platformPackages]);
+  }, [
+    installedList,
+    ocrCfg.modelId,
+    capabilities?.activeModelId,
+    capabilities?.recommendedModelId,
+    platformPackages,
+  ]);
 
   const installSinglePackage = useCallback(
     async (pkg: RuntimePackageSpec) => {
@@ -526,6 +538,38 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
     if (capabilities.activeEngine === "rapidocr") return "RapidOCR";
     if (capabilities.activeEngine === "system") return "系统原生";
     return "未就绪";
+  }, [capabilities]);
+
+  const executionModeBadge = useMemo(() => {
+    if (!capabilities || capabilities.activeEngine === "none") return null;
+    if (capabilities.executionMode === "directml") {
+      const gpuTip = capabilities.gpuName
+        ? `DirectML GPU 加速（${capabilities.gpuName}）${capabilities.executionModeVerified ? " · 运行中已确认" : " · 已就绪"}`
+        : "DirectML GPU 加速";
+      return {
+        label: "GPU · DirectML",
+        isGpu: true,
+        title: gpuTip,
+      };
+    }
+    if (capabilities.executionMode === "cpu") {
+      const cpuTip = capabilities.gpuAvailable
+        ? `当前为 CPU 推理（本机检测到 ${capabilities.gpuName ?? "GPU"}，更新运行时至 DirectML 版本可自动启用 GPU 加速）`
+        : "当前为 CPU 推理（未检测到可用硬件 GPU）";
+      return {
+        label: "CPU 推理",
+        isGpu: false,
+        title: cpuTip,
+      };
+    }
+    if (capabilities.executionMode === "system") {
+      return {
+        label: "系统原生",
+        isGpu: false,
+        title: "使用操作系统自带文字识别引擎",
+      };
+    }
+    return null;
   }, [capabilities]);
 
   const isBusy = Boolean(installingId || batchInstallingKey || removingKey);
@@ -728,7 +772,12 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
       matchingLocalModels.length > 0 ||
       pkg.meta?.requiresModel === true;
 
+    const hwRecommendedId =
+      group.capability === "ocr" ? capabilities?.recommendedModelId : undefined;
     const recommendedModel =
+      (hwRecommendedId
+        ? matchingModels.find((m) => m.id === hwRecommendedId)
+        : undefined) ??
       matchingModels.find((m) => m.meta?.recommended === true) ??
       matchingModels[0] ??
       null;
@@ -1023,6 +1072,18 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                         ? ` · ${capabilities.activeModelId}`
                         : ""}
                     </span>
+                    {executionModeBadge && (
+                      <span
+                        className={
+                          executionModeBadge.isGpu
+                            ? "win-ocr-badge is-active-model"
+                            : "win-tag-pill"
+                        }
+                        title={executionModeBadge.title}
+                      >
+                        {executionModeBadge.label}
+                      </span>
+                    )}
                   </div>
                   <div className="win-ocr-status-right">
                     {capabilities?.sidecarRunning ? (
@@ -1127,6 +1188,17 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
             </div>
 
             <div className="win-runtime-modal-body">
+              {modelModal.capability === "ocr" && capabilities && (
+                <div
+                  className="win-ocr-pkg-desc"
+                  style={{ marginBottom: 10 }}
+                  title={capabilities.recommendationReason}
+                >
+                  {capabilities.gpuAvailable && capabilities.gpuName
+                    ? `本机检测到硬件 GPU（${capabilities.gpuName}），推荐使用 ${capabilities.recommendedModelId}。`
+                    : `当前以 CPU 推理为主，推荐使用轻量模型 ${capabilities.recommendedModelId} 以兼顾响应速度。`}
+                </div>
+              )}
               {modalModels.length === 0 && modalLocalModels.length === 0 ? (
                 <div className="win-ocr-empty">
                   <AlertCircle size={14} />
@@ -1175,6 +1247,15 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                                   {hasUpdate ? `v${installed.version}` : "已安装"}
                                 </span>
                               )}
+                              {modelModal.capability === "ocr" &&
+                                capabilities?.recommendedModelId === pkg.id && (
+                                  <span
+                                    className="win-tag-pill"
+                                    title={capabilities.recommendationReason}
+                                  >
+                                    本机推荐
+                                  </span>
+                                )}
                               {isActiveModel && (
                                 <span className="win-ocr-badge is-active-model">
                                   当前
