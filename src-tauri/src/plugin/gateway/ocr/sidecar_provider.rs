@@ -93,9 +93,12 @@ fn resolve_model_package(
             return Some(pkg);
         }
     }
-    list_installed_runtime_packages(paths, Some(RUNTIME_CATEGORY_OCR_MODEL))
-        .into_iter()
-        .next()
+    let installed = list_installed_runtime_packages(paths, Some(RUNTIME_CATEGORY_OCR_MODEL));
+    installed
+        .iter()
+        .find(|p| p.meta.get("recommended").and_then(|v| v.as_bool()) == Some(true))
+        .cloned()
+        .or_else(|| installed.into_iter().next())
 }
 
 fn resolve_runtime_entry_binary(pkg: &InstalledRuntimePackage) -> Option<PathBuf> {

@@ -259,7 +259,7 @@ fn rebuild_lukit_tray_menu_on_main_thread(app: &AppHandle) -> LukitResult<()> {
     if let Ok(sep) = PredefinedMenuItem::separator(app) {
         let _ = menu.append(&sep);
     }
-    let settings_item = MenuItem::with_id(app, "tray_settings", "偏好设置", true, None::<&str>)
+    let settings_item = MenuItem::with_id(app, "tray_settings", "软件设置", true, None::<&str>)
         .map_err(|e| LukitError::InvalidPluginAction(e.to_string()))?;
     let rescan_item = MenuItem::with_id(app, "tray_rescan", "重新扫描本地应用", true, None::<&str>)
         .map_err(|e| LukitError::InvalidPluginAction(e.to_string()))?;
