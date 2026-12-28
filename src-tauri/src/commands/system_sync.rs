@@ -163,6 +163,16 @@ fn apply_synced_runtime_changes(
         engine.merge_custom_apps(&next_cfg.custom_apps);
         engine.set_custom_regex_rules(&next_cfg.custom_regex_rules);
     }
+    if next_cfg.ocr != prev_cfg.ocr {
+        crate::plugin::gateway::ocr::shutdown_ocr_sidecar();
+        if next_cfg.auto_install_plugin_runtimes && !next_cfg.ocr.model_id.trim().is_empty() {
+            crate::store::runtimes::spawn_background_provision_ocr_model_if_missing(
+                app.clone(),
+                state.paths.clone(),
+                next_cfg.ocr.model_id.clone(),
+            );
+        }
+    }
     #[cfg(desktop)]
     {
         if next_cfg.shortcut != prev_cfg.shortcut

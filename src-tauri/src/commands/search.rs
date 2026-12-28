@@ -304,7 +304,7 @@ pub async fn execute_item(
     if item.id == "cmd:settings" {
         return Ok(ExecuteResponse {
             item_id: item.id,
-            message: "已打开偏好设置".to_string(),
+            message: "已打开软件设置".to_string(),
             should_hide: false,
             open_view: Some("settings".to_string()),
             plugin_session: None,
