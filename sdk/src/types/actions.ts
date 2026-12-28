@@ -15,6 +15,9 @@ import type {
   FullscreenStateInfo,
   ImageEncoding,
   ImageTransferOptions,
+  OcrCapabilities,
+  OcrEngineId,
+  OcrEngineInfo,
   OcrLine,
   OcrRecognizeOptions,
   OcrResult,
@@ -455,6 +458,10 @@ export interface LukitPluginPermissionMap {
   "sidecar.list": {
     args: Record<string, never>;
     result: { items: SidecarSessionInfo[] };
+  };
+  "ocr.getCapabilities": {
+    args: Record<string, never>;
+    result: OcrCapabilities;
   };
   "ocr.recognize": {
     args: OcrRecognizeOptions;

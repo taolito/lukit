@@ -352,7 +352,41 @@ export interface OcrWord {
 export interface OcrLine {
   text: string;
   bounds: DisplayRect;
+  /** 识别行置信度（0~1，系统 WinRT 引擎不提供） */
+  confidence?: number;
   words: OcrWord[];
+}
+
+export type OcrEngineId = "auto" | "rapidocr" | "system" | string;
+
+export interface OcrEngineInfo {
+  id: OcrEngineId;
+  label: string;
+  kind: "sidecar" | "system" | string;
+  installed: boolean;
+  ready: boolean;
+  version?: string;
+  modelId?: string;
+  /** 是否建议调用方做前置放大/反色预处理（WinRT=true，RapidOCR/PP-OCR=false） */
+  needsPreprocessing: boolean;
+  supportsWordBoxes: boolean;
+  supportsMultiLanguage: boolean;
+}
+
+export interface OcrCapabilities {
+  /** 当前实际生效的主引擎 ID（"rapidocr" | "system" | "none"） */
+  activeEngine: OcrEngineId;
+  /** 用户配置的引擎策略（"auto" | "rapidocr" | "system"） */
+  configuredProvider: OcrEngineId;
+  /** 当前激活的高精度模型 ID（仅 Sidecar 就绪时存在） */
+  activeModelId?: string;
+  /** 当前主引擎是否需要插件在识别前做放大/反色预处理 */
+  needsPreprocessing: boolean;
+  /** OCR Sidecar 空闲自动退出超时（秒） */
+  idleTimeoutSeconds: number;
+  /** OCR Sidecar 当前是否处于常驻运行状态 */
+  sidecarRunning: boolean;
+  availableEngines: OcrEngineInfo[];
 }
 
 export interface OcrRecognizeOptions {
@@ -366,6 +400,12 @@ export interface OcrRecognizeOptions {
   dataUrl?: string;
   /** 可选 BCP-47 语言标签（如 "zh-Hans-CN"、"en-US"、"ja"），默认使用系统语言列表 */
   lang?: string;
+  /** 单次调用可选覆盖引擎策略："auto" | "rapidocr" | "system" */
+  engine?: OcrEngineId;
+  /** 是否跳过 180° 方向分类（默认跟随宿主配置，桌面截图建议 true） */
+  skipCls?: boolean;
+  /** 是否返回逐词坐标框（默认 true） */
+  returnWordBox?: boolean;
 }
 
 export interface OcrResult {
@@ -374,5 +414,11 @@ export interface OcrResult {
   textAngle: number | null;
   width: number;
   height: number;
+  /** 实际执行本次识别的引擎标识（如 "rapidocr" | "system"） */
+  engine: OcrEngineId;
+  /** 整图平均置信度（0~1，系统 WinRT 引擎不提供） */
+  confidence?: number;
+  /** 本次识别耗时（毫秒） */
+  elapsedMs: number;
   lines: OcrLine[];
 }
