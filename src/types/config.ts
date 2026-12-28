@@ -271,7 +271,7 @@ export const DEFAULT_CONFIG: LukitConfig = {
   },
   ocr: {
     provider: "auto",
-    modelId: "pp-ocrv5-zh-en-mobile",
+    modelId: "",
     idleTimeoutSeconds: 90,
     skipCls: true,
   },

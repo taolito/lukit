@@ -95,3 +95,18 @@ pub fn remove_runtime_package(
     runtimes::remove_runtime_package(&state.paths, &category, &package_id)
         .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub fn pause_runtime_download(category: String, package_id: String) -> Result<bool, String> {
+    Ok(runtimes::pause_runtime_download(&category, &package_id))
+}
+
+#[tauri::command]
+pub fn resume_runtime_download(category: String, package_id: String) -> Result<bool, String> {
+    Ok(runtimes::resume_runtime_download(&category, &package_id))
+}
+
+#[tauri::command]
+pub fn cancel_runtime_download(category: String, package_id: String) -> Result<bool, String> {
+    Ok(runtimes::cancel_runtime_download(&category, &package_id))
+}

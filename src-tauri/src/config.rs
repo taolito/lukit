@@ -73,7 +73,7 @@ fn default_ocr_provider() -> String {
 }
 
 fn default_ocr_model_id() -> String {
-    "pp-ocrv5-zh-en-mobile".to_string()
+    String::new()
 }
 
 fn default_ocr_idle_timeout_seconds() -> u64 {
@@ -86,7 +86,7 @@ pub struct OcrConfig {
     /// OCR 引擎策略："auto"（优先已安装的高精度 Sidecar，未安装时降级系统 WinRT）| "rapidocr" | "system"
     #[serde(default = "default_ocr_provider")]
     pub provider: String,
-    /// 启用的本地 OCR 模型包 ID（对应 ~/.lukit/runtimes/ocr-model/<model_id>/）
+    /// 启用的本地 OCR 模型包 ID（留空时自动跟随运行时清单中 recommended: true 的推荐模型）
     #[serde(default = "default_ocr_model_id")]
     pub model_id: String,
     /// OCR Sidecar 空闲自动退出超时秒数（默认 90 秒；设为 0 表示每次识别后立即退出释放内存）
