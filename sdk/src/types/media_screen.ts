@@ -230,6 +230,31 @@ export interface DesktopWindowInfo {
   isMinimized: boolean;
 }
 
+/** `screen.inspectElementAt` 可选扩展参数（向后兼容：未传时保持轻量单元素探测） */
+export interface InspectElementOptions {
+  /** 是否顺带返回命中元素的可见祖先链矩形（自底向上） */
+  includeAncestors?: boolean;
+  /** 是否顺带返回同父级（或最近多子项容器）可见兄弟节点矩形 */
+  includeSiblings?: boolean;
+  /** 最大祖先返回数量（默认 24，上限 64） */
+  maxAncestors?: number;
+  /** 最大兄弟返回数量（默认 48，上限 128） */
+  maxSiblings?: number;
+  /** 穿透自身遮罩向下钻取最大深度（默认 24，上限 64） */
+  maxDepth?: number;
+  /** 单次 UIA 扩展采集时间预算（毫秒，默认 35，上限 150） */
+  timeBudgetMs?: number;
+}
+
+/** 祖先链或同级兄弟元素的轻量候选矩形 */
+export interface ElementCandidateRect {
+  bounds: DisplayRect;
+  role?: UiElementRole | string;
+  controlTypeId?: number;
+  /** 相对命中元素的层级偏移：祖先为 -1/-2/...；兄弟为 0（同父级）或 -1/-2（自动上溯至最近多子项容器） */
+  depthOffset: number;
+}
+
 export interface ElementRectInfo {
   hwnd: string;
   title: string;
@@ -239,6 +264,10 @@ export interface ElementRectInfo {
   windowBounds: DisplayRect;
   /** 探测来源："uia"（Windows UI Automation）或 "win32"（HWND 子控件回退） */
   source?: "uia" | "win32" | string;
+  /** 可选：从命中元素向上追溯的可见祖先链矩形（仅 includeAncestors=true 时返回） */
+  ancestors?: ElementCandidateRect[];
+  /** 可选：同父级（或最近多子项容器）的可见兄弟节点矩形（仅 includeSiblings=true 时返回） */
+  siblings?: ElementCandidateRect[];
 }
 
 /** 跨平台归一化 UI 元素语义角色（Windows UIA / macOS AX / Linux AT-SPI 统一抽象） */

@@ -9,6 +9,7 @@ import type {
   DisplayRect,
   DisplaysSnapshot,
   ElementRectInfo,
+  InspectElementOptions,
   UiTreeSnapshotOptions,
   UiTreeSnapshotResult,
   FileDialogFilter,
@@ -398,7 +399,7 @@ export interface LukitPluginPermissionMap {
     result: { windows: DesktopWindowInfo[] };
   };
   "screen.inspectElementAt": {
-    args: { x: number; y: number };
+    args: { x: number; y: number } & InspectElementOptions;
     result: { element: ElementRectInfo | null };
   };
   "screen.getUiTreeSnapshot": {

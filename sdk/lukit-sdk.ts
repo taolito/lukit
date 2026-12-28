@@ -22,6 +22,7 @@ import type {
   HostPinnedChangedEvent,
   HttpFetchOptions,
   ImageTransferOptions,
+  InspectElementOptions,
   LukitAction,
   LukitClientOptions,
   LukitPluginPermissionMap,
@@ -979,8 +980,8 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         invoke("screen.releaseFrame", opts ?? { all: true }),
       listWindows: (opts?: { includeMinimized?: boolean }) =>
         invoke("screen.listWindows", opts ?? {}),
-      inspectElementAt: (x: number, y: number) =>
-        invoke("screen.inspectElementAt", { x, y }),
+      inspectElementAt: (x: number, y: number, opts?: InspectElementOptions) =>
+        invoke("screen.inspectElementAt", { x, y, ...(opts ?? {}) }),
       /** 一次性批量抓取全屏或指定视口内的可见窗口与 UI 控件树快照（Windows UIA Batch CacheRequest + Win32 回退） */
       getUiTreeSnapshot: (opts?: UiTreeSnapshotOptions) =>
         invoke("screen.getUiTreeSnapshot", opts ?? {}),

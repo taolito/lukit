@@ -45,4 +45,6 @@ pub(in crate::plugin::gateway) use input_sim::{
 pub(in crate::plugin::gateway) use uia_snapshot::{
     capture_ui_tree_snapshot, UiTreeSnapshotOptions,
 };
-pub(in crate::plugin::gateway) use window_inspect::{inspect_element_at, list_desktop_windows};
+pub(in crate::plugin::gateway) use window_inspect::{
+    inspect_element_at, list_desktop_windows, InspectElementOptions,
+};

@@ -14,6 +14,7 @@ use super::super::system_io::{
     attach_encoded_image, capture_screen_png_bytes, capture_screen_raw_rgba_bytes,
     capture_ui_tree_snapshot, decode_png_bytes_to_rgba, hide_windows_on_main_thread_sync,
     inspect_element_at, list_desktop_windows, parse_capture_format, parse_capture_region,
+    InspectElementOptions,
     parse_frame_crop_region, parse_image_encoding, parse_png_compression, resolve_frame_rgba,
     simulate_mouse_wheel, strip_base64_prefix, CaptureFormat, CaptureRegion, ImageEncoding,
     PngCompression, UiTreeSnapshotOptions,
@@ -373,9 +374,12 @@ pub(super) async fn handle(
                 .and_then(|v| v.as_i64())
                 .ok_or_else(|| LukitError::InvalidPluginAction("screen.inspectElementAt 缺少坐标 y".into()))?
                 as i32;
-            let element = tauri::async_runtime::spawn_blocking(move || inspect_element_at(x, y))
-                .await
-                .map_err(|e| LukitError::InvalidPluginAction(format!("元素探测任务异常：{e}")))?;
+            let opts: InspectElementOptions =
+                serde_json::from_value(payload.clone()).unwrap_or_default();
+            let element =
+                tauri::async_runtime::spawn_blocking(move || inspect_element_at(x, y, &opts))
+                    .await
+                    .map_err(|e| LukitError::InvalidPluginAction(format!("元素探测任务异常：{e}")))?;
             Ok(json!({ "element": element }))
         }
         "screen.getUiTreeSnapshot" => {
