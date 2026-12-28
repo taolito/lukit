@@ -1,8 +1,9 @@
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -346,12 +347,105 @@ fn emit_runtime_progress(
     }
 }
 
+
+#[derive(Default)]
+struct DownloadControl {
+    paused: AtomicBool,
+    canceled: AtomicBool,
+}
+
+impl DownloadControl {
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
+    }
+}
+
+static ACTIVE_DOWNLOAD_CONTROLS: OnceLock<Mutex<HashMap<String, Arc<DownloadControl>>>> =
+    OnceLock::new();
+
+fn active_download_controls() -> &'static Mutex<HashMap<String, Arc<DownloadControl>>> {
+    ACTIVE_DOWNLOAD_CONTROLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn download_control_key(category: &str, package_id: &str) -> String {
+    format!("{}:{}", category.trim().to_ascii_lowercase(), package_id.trim())
+}
+
+struct DownloadControlGuard {
+    key: String,
+    ctrl: Arc<DownloadControl>,
+}
+
+impl Drop for DownloadControlGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = active_download_controls().lock() {
+            if let Some(cur) = map.get(&self.key) {
+                if Arc::ptr_eq(cur, &self.ctrl) {
+                    map.remove(&self.key);
+                }
+            }
+        }
+    }
+}
+
+fn register_download_control(category: &str, package_id: &str) -> DownloadControlGuard {
+    let key = download_control_key(category, package_id);
+    let ctrl = Arc::new(DownloadControl::default());
+    if let Ok(mut map) = active_download_controls().lock() {
+        map.insert(key.clone(), Arc::clone(&ctrl));
+    }
+    DownloadControlGuard { key, ctrl }
+}
+
+pub fn pause_runtime_download(category: &str, package_id: &str) -> bool {
+    let key = download_control_key(category, package_id);
+    if let Ok(map) = active_download_controls().lock() {
+        if let Some(ctrl) = map.get(&key) {
+            ctrl.paused.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resume_runtime_download(category: &str, package_id: &str) -> bool {
+    let key = download_control_key(category, package_id);
+    if let Ok(map) = active_download_controls().lock() {
+        if let Some(ctrl) = map.get(&key) {
+            ctrl.paused.store(false, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn cancel_runtime_download(category: &str, package_id: &str) -> bool {
+    let key = download_control_key(category, package_id);
+    if let Ok(map) = active_download_controls().lock() {
+        if let Some(ctrl) = map.get(&key) {
+            ctrl.canceled.store(true, Ordering::Release);
+            ctrl.paused.store(false, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+async fn sleep_nonblocking(dur: Duration) {
+    let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(dur)).await;
+}
+
 async fn download_artifact_with_mirrors(
     app: Option<&AppHandle>,
     spec: &RuntimePackageSpec,
     file: &RuntimeArtifactFile,
     file_index: usize,
     total_files: usize,
+    ctrl: &DownloadControl,
 ) -> LukitResult<Vec<u8>> {
     if file.urls.is_empty() {
         return Err(LukitError::InvalidPluginAction(format!(
@@ -381,90 +475,216 @@ async fn download_artifact_with_mirrors(
 
     let mut last_err: Option<LukitError> = None;
     for url in candidates {
-        emit_runtime_progress(
-            app,
-            spec,
-            &file.name,
-            file_index,
-            total_files,
-            0,
-            file.size_bytes,
-            "downloading",
+        if ctrl.is_canceled() {
+            emit_runtime_progress(app, spec, &file.name, file_index, total_files, 0, file.size_bytes, "canceled");
+            return Err(LukitError::InvalidPluginAction("已取消下载".into()));
+        }
+
+        let mut buf: Vec<u8> = Vec::with_capacity(
+            file.size_bytes.unwrap_or(131_072).min(32 * 1024 * 1024) as usize,
         );
-        let resp = match client.get(&url).timeout(Duration::from_secs(90)).send().await {
-            Ok(r) => match r.error_for_status() {
-                Ok(ok) => ok,
+        let mut total = file.size_bytes;
+        let mut failed = false;
+        let mut resume_attempts: u8 = 0;
+
+        'resume_loop: loop {
+            if ctrl.is_canceled() {
+                emit_runtime_progress(app, spec, &file.name, file_index, total_files, buf.len() as u64, total, "canceled");
+                return Err(LukitError::InvalidPluginAction("已取消下载".into()));
+            }
+
+            let offset = buf.len() as u64;
+            emit_runtime_progress(
+                app,
+                spec,
+                &file.name,
+                file_index,
+                total_files,
+                offset,
+                total,
+                "downloading",
+            );
+
+            let mut req = client.get(&url).timeout(Duration::from_secs(90));
+            if offset > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => match r.error_for_status() {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        last_err = Some(err.into());
+                        failed = true;
+                        break 'resume_loop;
+                    }
+                },
                 Err(err) => {
                     last_err = Some(err.into());
-                    continue;
+                    failed = true;
+                    break 'resume_loop;
                 }
-            },
-            Err(err) => {
-                last_err = Some(err.into());
-                continue;
+            };
+
+            if ctrl.is_canceled() {
+                emit_runtime_progress(app, spec, &file.name, file_index, total_files, buf.len() as u64, total, "canceled");
+                return Err(LukitError::InvalidPluginAction("已取消下载".into()));
             }
-        };
 
-        let total = resp.content_length().or(file.size_bytes);
-        let mut resp = resp;
-        let cap = total.unwrap_or(131_072).min(32 * 1024 * 1024) as usize;
-        let mut buf = Vec::with_capacity(cap);
-        let mut last_emit = Instant::now();
-        let mut last_pct: Option<u8> = None;
-        let mut failed = false;
+            if offset > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                // 服务端不支持 Range 续传，清空已缓冲数据从头下载
+                buf.clear();
+                total = resp.content_length().or(file.size_bytes);
+            } else if offset == 0 {
+                total = resp.content_length().or(file.size_bytes);
+            } else if total.is_none() {
+                total = resp.content_length().map(|rem| offset.saturating_add(rem));
+            }
 
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    if (buf.len() as u64).saturating_add(chunk.len() as u64)
-                        > MAX_RUNTIME_SINGLE_FILE_BYTES
-                    {
-                        last_err = Some(LukitError::InvalidPluginAction(format!(
-                            "运行时文件 {} 超出单文件体积上限",
-                            file.name
-                        )));
-                        failed = true;
-                        break;
+            let mut resp = resp;
+            let mut last_emit = Instant::now();
+            let mut last_pct: Option<u8> = None;
+            let mut paused_during_stream = false;
+
+            loop {
+                if ctrl.is_canceled() {
+                    emit_runtime_progress(
+                        app,
+                        spec,
+                        &file.name,
+                        file_index,
+                        total_files,
+                        buf.len() as u64,
+                        total,
+                        "canceled",
+                    );
+                    return Err(LukitError::InvalidPluginAction("已取消下载".into()));
+                }
+
+                if ctrl.is_paused() {
+                    paused_during_stream = true;
+                    emit_runtime_progress(
+                        app,
+                        spec,
+                        &file.name,
+                        file_index,
+                        total_files,
+                        buf.len() as u64,
+                        total,
+                        "paused",
+                    );
+                    while ctrl.is_paused() && !ctrl.is_canceled() {
+                        sleep_nonblocking(Duration::from_millis(120)).await;
                     }
-                    buf.extend_from_slice(&chunk);
-                    let cur_len = buf.len() as u64;
-                    let cur_pct = total.and_then(|t| {
-                        if t > 0 {
-                            Some(((cur_len.saturating_mul(100)) / t).min(100) as u8)
-                        } else {
-                            None
-                        }
-                    });
-                    let should_emit = last_emit.elapsed() >= Duration::from_millis(120)
-                        || cur_pct
-                            .zip(last_pct)
-                            .map(|(a, b)| a.saturating_sub(b) >= 5)
-                            .unwrap_or(cur_pct.is_some());
-                    if should_emit {
+                    if ctrl.is_canceled() {
                         emit_runtime_progress(
                             app,
                             spec,
                             &file.name,
                             file_index,
                             total_files,
-                            cur_len,
+                            buf.len() as u64,
                             total,
-                            "downloading",
+                            "canceled",
                         );
-                        last_emit = Instant::now();
-                        last_pct = cur_pct;
+                        return Err(LukitError::InvalidPluginAction("已取消下载".into()));
                     }
+                    emit_runtime_progress(
+                        app,
+                        spec,
+                        &file.name,
+                        file_index,
+                        total_files,
+                        buf.len() as u64,
+                        total,
+                        "downloading",
+                    );
+                    last_emit = Instant::now();
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    last_err = Some(err.into());
-                    failed = true;
-                    break;
+
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if (buf.len() as u64).saturating_add(chunk.len() as u64)
+                            > MAX_RUNTIME_SINGLE_FILE_BYTES
+                        {
+                            last_err = Some(LukitError::InvalidPluginAction(format!(
+                                "运行时文件 {} 超出单文件体积上限",
+                                file.name
+                            )));
+                            failed = true;
+                            break 'resume_loop;
+                        }
+                        buf.extend_from_slice(&chunk);
+                        let cur_len = buf.len() as u64;
+                        let cur_pct = total.and_then(|t| {
+                            if t > 0 {
+                                Some(((cur_len.saturating_mul(100)) / t).min(100) as u8)
+                            } else {
+                                None
+                            }
+                        });
+                        let should_emit = last_emit.elapsed() >= Duration::from_millis(120)
+                            || cur_pct
+                                .zip(last_pct)
+                                .map(|(a, b)| a.saturating_sub(b) >= 5)
+                                .unwrap_or(cur_pct.is_some());
+                        if should_emit {
+                            emit_runtime_progress(
+                                app,
+                                spec,
+                                &file.name,
+                                file_index,
+                                total_files,
+                                cur_len,
+                                total,
+                                "downloading",
+                            );
+                            last_emit = Instant::now();
+                            last_pct = cur_pct;
+                        }
+                    }
+                    Ok(None) => break 'resume_loop,
+                    Err(err) => {
+                        if ctrl.is_canceled() {
+                            emit_runtime_progress(
+                                app,
+                                spec,
+                                &file.name,
+                                file_index,
+                                total_files,
+                                buf.len() as u64,
+                                total,
+                                "canceled",
+                            );
+                            return Err(LukitError::InvalidPluginAction("已取消下载".into()));
+                        }
+                        // 长时间暂停后若对端主动断开连接，自动尝试通过 HTTP Range 断点续传
+                        if paused_during_stream && !buf.is_empty() && resume_attempts < 2 {
+                            resume_attempts += 1;
+                            continue 'resume_loop;
+                        }
+                        last_err = Some(err.into());
+                        failed = true;
+                        break 'resume_loop;
+                    }
                 }
             }
         }
 
         if !failed && !buf.is_empty() {
+            if ctrl.is_canceled() {
+                emit_runtime_progress(
+                    app,
+                    spec,
+                    &file.name,
+                    file_index,
+                    total_files,
+                    buf.len() as u64,
+                    total,
+                    "canceled",
+                );
+                return Err(LukitError::InvalidPluginAction("已取消下载".into()));
+            }
             emit_runtime_progress(
                 app,
                 spec,
@@ -667,12 +887,24 @@ pub async fn download_and_install_runtime_package(
         )));
     }
 
+    let ctrl_guard = register_download_control(&spec.category, &spec.id);
     let total_files = spec.files.len();
     let mut verified = Vec::with_capacity(total_files);
     for (idx, file) in spec.files.iter().enumerate() {
-        let bytes =
-            download_artifact_with_mirrors(app, spec, file, idx + 1, total_files).await?;
+        let bytes = download_artifact_with_mirrors(
+            app,
+            spec,
+            file,
+            idx + 1,
+            total_files,
+            &ctrl_guard.ctrl,
+        )
+        .await?;
         verified.push((file.clone(), bytes));
+    }
+    if ctrl_guard.ctrl.is_canceled() {
+        emit_runtime_progress(app, spec, &spec.id, total_files, total_files, 0, None, "canceled");
+        return Err(LukitError::InvalidPluginAction("已取消下载".into()));
     }
 
     emit_runtime_progress(
@@ -963,13 +1195,9 @@ pub fn spawn_background_runtime_provision_for_plugin(
             }
 
             if !has_model {
-                let pref_model = if cap == "ocr" {
-                    preferred_ocr_model_id.as_deref()
-                } else {
-                    None
-                };
+                let _ = &preferred_ocr_model_id;
                 if let Some(model_pkg) =
-                    pick_recommended_package(&doc.packages, &model_cat, pref_model)
+                    pick_recommended_package(&doc.packages, &model_cat, None)
                 {
                     if download_and_install_runtime_package(Some(&app), &paths, model_pkg)
                         .await
@@ -983,6 +1211,55 @@ pub fn spawn_background_runtime_provision_for_plugin(
             if changed && cap == "ocr" {
                 crate::plugin::gateway::ocr::shutdown_ocr_sidecar();
             }
+        }
+    });
+}
+
+
+/// 跨设备同步拉取到新的 OCR 模型 ID 时，若本地已装 OCR 运行时但缺少该模型，则在后台按需拉取
+pub fn spawn_background_provision_ocr_model_if_missing(
+    app: AppHandle,
+    paths: LukitPaths,
+    model_id: String,
+) {
+    let target_id = model_id.trim().to_string();
+    if target_id.is_empty() {
+        return;
+    }
+    // 仅在本地已安装 OCR 运行时且目标模型尚未安装时触发，避免无 OCR 需求设备额外下载
+    if list_installed_runtime_packages(&paths, Some(RUNTIME_CATEGORY_OCR_ENGINE)).is_empty() {
+        return;
+    }
+    if find_installed_runtime_package(&paths, RUNTIME_CATEGORY_OCR_MODEL, &target_id).is_some() {
+        return;
+    }
+
+    let guard_key = format!("ocr-model:{target_id}");
+    tauri::async_runtime::spawn(async move {
+        let acquired = inflight_capability_provision()
+            .lock()
+            .map(|mut g| g.insert(guard_key.clone()))
+            .unwrap_or(false);
+        if !acquired {
+            return;
+        }
+        let _guard = InflightCapabilityGuard(guard_key);
+
+        let Ok(doc) = fetch_runtimes_manifest(&paths, false).await else {
+            return;
+        };
+        let Some(model_pkg) = doc.packages.iter().find(|p| {
+            p.category.eq_ignore_ascii_case(RUNTIME_CATEGORY_OCR_MODEL)
+                && p.id == target_id
+                && p.matches_current_platform()
+        }) else {
+            return;
+        };
+        if download_and_install_runtime_package(Some(&app), &paths, model_pkg)
+            .await
+            .is_ok()
+        {
+            crate::plugin::gateway::ocr::shutdown_ocr_sidecar();
         }
     });
 }
