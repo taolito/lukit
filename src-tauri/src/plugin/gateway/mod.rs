@@ -1,4 +1,4 @@
-mod ocr;
+pub mod ocr;
 mod attachment;
 mod dispatch_async;
 mod dispatch_sync;

@@ -68,6 +68,46 @@ fn default_max_plugin_sync_kb() -> usize {
     DEFAULT_MAX_PLUGIN_SYNC_KB
 }
 
+fn default_ocr_provider() -> String {
+    "auto".to_string()
+}
+
+fn default_ocr_model_id() -> String {
+    "pp-ocrv5-zh-en-mobile".to_string()
+}
+
+fn default_ocr_idle_timeout_seconds() -> u64 {
+    90
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrConfig {
+    /// OCR 引擎策略："auto"（优先已安装的高精度 Sidecar，未安装时降级系统 WinRT）| "rapidocr" | "system"
+    #[serde(default = "default_ocr_provider")]
+    pub provider: String,
+    /// 启用的本地 OCR 模型包 ID（对应 ~/.lukit/runtimes/ocr-model/<model_id>/）
+    #[serde(default = "default_ocr_model_id")]
+    pub model_id: String,
+    /// OCR Sidecar 空闲自动退出超时秒数（默认 90 秒；设为 0 表示每次识别后立即退出释放内存）
+    #[serde(default = "default_ocr_idle_timeout_seconds")]
+    pub idle_timeout_seconds: u64,
+    /// 是否跳过方向分类模型（桌面屏幕截图几乎无 180° 倒置文本，默认跳过可省约 20~30% 耗时）
+    #[serde(default = "default_true")]
+    pub skip_cls: bool,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_ocr_provider(),
+            model_id: default_ocr_model_id(),
+            idle_timeout_seconds: default_ocr_idle_timeout_seconds(),
+            skip_cls: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowConfig {
@@ -253,6 +293,8 @@ pub struct LukitConfig {
     pub window: WindowConfig,
     #[serde(default)]
     pub webdav: WebDavConfig,
+    #[serde(default)]
+    pub ocr: OcrConfig,
     /// 是否开启系统登录时自动静默启动（默认开启，用户可在设置中自由开关）
     #[serde(default = "default_true")]
     pub launch_at_login: bool,
@@ -295,6 +337,7 @@ impl Default for LukitConfig {
             color_scheme: default_color_scheme(),
             window: WindowConfig::default(),
             webdav: WebDavConfig::default(),
+            ocr: OcrConfig::default(),
             launch_at_login: true,
             auto_update_plugins: true,
             plugin_shortcuts: HashMap::new(),

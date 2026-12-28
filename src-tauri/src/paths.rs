@@ -103,4 +103,28 @@ impl LukitPaths {
     pub fn app_index_cache_path(&self) -> PathBuf {
         self.cache_dir.join("app-index.bin")
     }
+
+    /// 宿主级按需下载的运行时与模型目录（~/.lukit/runtimes/，永不上传到 WebDAV）
+    pub fn runtimes_dir(&self) -> PathBuf {
+        self.root.join("runtimes")
+    }
+
+    pub fn runtime_category_dir(&self, category: &str) -> PathBuf {
+        self.runtimes_dir().join(category)
+    }
+
+    pub fn runtime_package_dir(&self, category: &str, package_id: &str, version: &str) -> PathBuf {
+        self.runtime_category_dir(category)
+            .join(package_id)
+            .join(version)
+    }
+
+    pub fn runtime_manifest_cache_path(&self) -> PathBuf {
+        self.cache_dir.join("runtimes-manifest.json")
+    }
+
+    /// OCR Sidecar 临时像素帧交换目录（每次识别后立即删除）
+    pub fn ocr_ipc_dir(&self) -> PathBuf {
+        self.cache_dir.join("ocr-ipc")
+    }
 }
