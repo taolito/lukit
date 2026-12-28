@@ -8,6 +8,8 @@ import {
   Download,
   HardDrive,
   Loader2,
+  Pause,
+  Play,
   Power,
   RefreshCw,
   ScanText,
@@ -36,7 +38,7 @@ import {
 
 const DEFAULT_OCR_CONFIG: OcrConfig = {
   provider: "auto",
-  modelId: "pp-ocrv5-zh-en-mobile",
+  modelId: "",
   idleTimeoutSeconds: 90,
   skipCls: true,
 };
@@ -98,10 +100,16 @@ function phaseLabel(phase: string): string {
   switch (phase) {
     case "downloading":
       return "下载中";
+    case "paused":
+      return "已暂停";
+    case "canceled":
+      return "已取消";
     case "verifying":
       return "校验中";
     case "extracting":
       return "解压中";
+    case "installing":
+      return "安装中";
     case "done":
       return "已完成";
     default:
@@ -175,7 +183,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
   const ocrCfg: OcrConfig = useMemo(
     () => ({
       provider: config.ocr?.provider ?? DEFAULT_OCR_CONFIG.provider,
-      modelId: config.ocr?.modelId || DEFAULT_OCR_CONFIG.modelId,
+      modelId: (config.ocr?.modelId ?? "").trim(),
       idleTimeoutSeconds:
         typeof config.ocr?.idleTimeoutSeconds === "number"
           ? config.ocr.idleTimeoutSeconds
@@ -252,6 +260,12 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
     let unlisten: (() => void) | undefined;
     listen<RuntimeInstallProgressEvent>("lukit://runtime-install-progress", (e) => {
       const evt = e.payload;
+      if (evt.phase === "canceled") {
+        setProgress((cur) =>
+          cur && cur.packageId === evt.packageId ? null : cur
+        );
+        return;
+      }
       setProgress(evt);
       if (evt.phase === "done") {
         void refreshState(false);
@@ -381,6 +395,29 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
     (i) => i.category === "ocr-model"
   );
 
+  const effectiveOcrModelId = useMemo(() => {
+    const installedOcr = installedList.filter((i) => i.category === "ocr-model");
+    if (installedOcr.length === 0) return "";
+    if (ocrCfg.modelId && installedOcr.some((i) => i.id === ocrCfg.modelId)) {
+      return ocrCfg.modelId;
+    }
+    if (
+      capabilities?.activeModelId &&
+      installedOcr.some((i) => i.id === capabilities.activeModelId)
+    ) {
+      return capabilities.activeModelId;
+    }
+    const manifestRec = platformPackages.find(
+      (p) =>
+        p.category.toLowerCase() === "ocr-model" &&
+        p.meta?.recommended === true &&
+        installedOcr.some((i) => i.id === p.id)
+    );
+    if (manifestRec) return manifestRec.id;
+    const localRec = installedOcr.find((i) => i.meta?.recommended === true);
+    return localRec?.id ?? installedOcr[0].id;
+  }, [installedList, ocrCfg.modelId, capabilities?.activeModelId, platformPackages]);
+
   const installSinglePackage = useCallback(
     async (pkg: RuntimePackageSpec) => {
       setActionError(null);
@@ -407,7 +444,12 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
         await refreshState(false);
         setActionNotice(`已安装「${pkg.name}」`);
       } catch (err) {
-        setActionError(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("已取消下载")) {
+          setActionNotice(`已取消下载「${pkg.name}」`);
+        } else {
+          setActionError(msg);
+        }
         throw err;
       } finally {
         setInstallingId(null);
@@ -488,36 +530,92 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
 
   const isBusy = Boolean(installingId || batchInstallingKey || removingKey);
 
-  const renderProgressBox = (evt: RuntimeInstallProgressEvent) => (
-    <div className="win-ocr-progress-box">
-      <div className="win-ocr-progress-meta">
-        <span>
-          {phaseLabel(evt.phase)} · {evt.fileName}（
-          {Math.min(evt.fileIndex + 1, evt.totalFiles)}/{evt.totalFiles}）
-        </span>
-        <span className="win-ocr-progress-nums">
-          {formatBytes(evt.downloaded)}
-          {evt.total ? ` / ${formatBytes(evt.total)}` : ""}
-          {typeof evt.percent === "number" ? ` (${evt.percent}%)` : ""}
-        </span>
+  const handlePauseDownload = useCallback((evt: RuntimeInstallProgressEvent) => {
+    void invoke<boolean>("pause_runtime_download", {
+      category: evt.category,
+      packageId: evt.packageId,
+    });
+  }, []);
+
+  const handleResumeDownload = useCallback((evt: RuntimeInstallProgressEvent) => {
+    void invoke<boolean>("resume_runtime_download", {
+      category: evt.category,
+      packageId: evt.packageId,
+    });
+  }, []);
+
+  const handleCancelDownload = useCallback((evt: RuntimeInstallProgressEvent) => {
+    void invoke<boolean>("cancel_runtime_download", {
+      category: evt.category,
+      packageId: evt.packageId,
+    });
+  }, []);
+
+  const renderProgressBox = (evt: RuntimeInstallProgressEvent) => {
+    const canControl = evt.phase === "downloading" || evt.phase === "paused";
+    const isPaused = evt.phase === "paused";
+    return (
+      <div className="win-ocr-progress-box">
+        <div className="win-ocr-progress-meta">
+          <span className="win-ocr-progress-label">
+            {phaseLabel(evt.phase)} · {evt.fileName}（
+            {Math.min(Math.max(evt.fileIndex, 1), Math.max(evt.totalFiles, 1))}/
+            {Math.max(evt.totalFiles, 1)}）
+          </span>
+          <div className="win-ocr-progress-right">
+            <span className="win-ocr-progress-nums">
+              {formatBytes(evt.downloaded)}
+              {evt.total ? ` / ${formatBytes(evt.total)}` : ""}
+              {typeof evt.percent === "number" ? ` (${evt.percent}%)` : ""}
+            </span>
+            {canControl && (
+              <div className="win-ocr-progress-actions">
+                <button
+                  type="button"
+                  className="win-progress-ctrl-btn"
+                  title={isPaused ? "继续下载" : "暂停下载"}
+                  onClick={() =>
+                    isPaused
+                      ? handleResumeDownload(evt)
+                      : handlePauseDownload(evt)
+                  }
+                >
+                  {isPaused ? <Play size={11} /> : <Pause size={11} />}
+                  <span>{isPaused ? "继续" : "暂停"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="win-progress-ctrl-btn is-cancel"
+                  title="取消下载"
+                  onClick={() => handleCancelDownload(evt)}
+                >
+                  <X size={11} />
+                  <span>取消</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="win-ocr-progress-track">
+          <div
+            className={`win-ocr-progress-bar ${
+              evt.phase === "verifying" ||
+              evt.phase === "extracting" ||
+              evt.phase === "installing"
+                ? "is-indeterminate"
+                : ""
+            } ${isPaused ? "is-paused" : ""}`}
+            style={{
+              width:
+                typeof evt.percent === "number"
+                  ? `${Math.max(4, Math.min(100, evt.percent))}%`
+                  : "35%",
+            }}
+          />
+        </div>
       </div>
-      <div className="win-ocr-progress-track">
-        <div
-          className={`win-ocr-progress-bar ${
-            evt.phase === "verifying" || evt.phase === "extracting"
-              ? "is-indeterminate"
-              : ""
-          }`}
-          style={{
-            width:
-              typeof evt.percent === "number"
-                ? `${Math.max(4, Math.min(100, evt.percent))}%`
-                : "35%",
-          }}
-        />
-      </div>
-    </div>
-  );
+    );
+  };
 
   // 紧凑单行模型控制条（仅在“该运行时存在关联模型 且 运行时已安装”时显示）
   const renderCompactModelBar = (
@@ -548,8 +646,9 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
 
     const currentValue =
       capability === "ocr" &&
-      installedModelOptions.some((o) => o.id === ocrCfg.modelId)
-        ? ocrCfg.modelId
+      effectiveOcrModelId &&
+      installedModelOptions.some((o) => o.id === effectiveOcrModelId)
+        ? effectiveOcrModelId
         : installedModelOptions[0]?.id ?? "";
 
     return (
@@ -630,11 +729,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
       pkg.meta?.requiresModel === true;
 
     const recommendedModel =
-      matchingModels.find(
-        (m) =>
-          (group.capability === "ocr" && m.id === ocrCfg.modelId) ||
-          m.meta?.recommended === true
-      ) ??
+      matchingModels.find((m) => m.meta?.recommended === true) ??
       matchingModels[0] ??
       null;
 
@@ -1050,7 +1145,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                     const isActiveModel =
                       modelModal.capability === "ocr" &&
                       Boolean(installed) &&
-                      ocrCfg.modelId === pkg.id;
+                      effectiveOcrModelId === pkg.id;
                     const hasUpdate = Boolean(
                       installed && installed.version !== pkg.version
                     );
@@ -1174,7 +1269,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
                   {modalLocalModels.map((item) => {
                     const key = `${item.category}:${item.id}`;
                     const isActiveModel =
-                      modelModal.capability === "ocr" && ocrCfg.modelId === item.id;
+                      modelModal.capability === "ocr" && effectiveOcrModelId === item.id;
                     return (
                       <div key={key} className="win-runtime-model-row">
                         <div className="win-ocr-pkg-top">
