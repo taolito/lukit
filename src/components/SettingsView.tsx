@@ -6,7 +6,7 @@ import {
   Info,
   Keyboard,
   Palette,
-  ScanText,
+  Cpu,
   SlidersHorizontal,
 } from "lucide-react";
 import type {
@@ -39,7 +39,7 @@ import {
 } from "./settings/constants";
 import { AppearanceSection } from "./settings/AppearanceSection";
 import { BehaviorSection } from "./settings/BehaviorSection";
-import { OcrSection } from "./settings/OcrSection";
+import { RuntimesSection } from "./settings/RuntimesSection";
 import { SyncSection } from "./settings/SyncSection";
 import { ShortcutsSection } from "./settings/ShortcutsSection";
 import { AboutSection, ConfigSection } from "./settings/AboutAndConfigSections";
@@ -804,11 +804,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
           <button
             type="button"
-            className={`win-nav-item ${section === "ocr" ? "is-active" : ""}`}
-            onClick={() => setSection("ocr")}
+            className={`win-nav-item ${section === "runtimes" ? "is-active" : ""}`}
+            onClick={() => setSection("runtimes")}
           >
-            <ScanText size={15} />
-            <span>OCR 与模型</span>
+            <Cpu size={15} />
+            <span>本地运行时</span>
           </button>
         </div>
 
@@ -894,8 +894,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         )}
 
-        {section === "ocr" && (
-          <OcrSection
+        {section === "runtimes" && (
+          <RuntimesSection
             config={config}
             appInfo={appInfo}
             onUpdateConfig={onUpdateConfig}

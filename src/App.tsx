@@ -919,6 +919,9 @@ export function App() {
           setClipboardAttachment(null);
           setPluginInputImmediate("");
           scheduleInputFocus();
+          void invoke("execute_item", { id: "cmd:settings" })
+            .then(() => loadRecent())
+            .catch(() => {});
         }}
         onOpenStore={() => {
           if (modeRef.current === "plugin") unpinAndResetPinnedPlugin();
@@ -930,6 +933,9 @@ export function App() {
           setClipboardAttachment(null);
           setPluginInputImmediate("");
           scheduleInputFocus();
+          void invoke("execute_item", { id: "cmd:plugin-store" })
+            .then(() => loadRecent())
+            .catch(() => {});
         }}
         onOpenTaskManager={() => {
           if (modeRef.current === "plugin") unpinAndResetPinnedPlugin();
@@ -941,6 +947,9 @@ export function App() {
           setClipboardAttachment(null);
           setPluginInputImmediate("");
           scheduleInputFocus();
+          void invoke("execute_item", { id: "cmd:task-manager" })
+            .then(() => loadRecent())
+            .catch(() => {});
         }}
       />
 
