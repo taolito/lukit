@@ -388,8 +388,9 @@ impl OcrSidecarManager {
                                     drop(guard);
                                     expired.graceful_shutdown();
                                 }
-                                mgr.watchdog_running.store(false, Ordering::SeqCst);
-                                return;
+                                // 回到循环顶部重新加锁检查：若 graceful_shutdown 期间有新请求拉起了新进程，
+                                // 则继续监控新进程；若仍为 None，则在持锁状态下安全清零 watchdog_running 后退出。
+                                continue;
                             }
                             let remaining = proc.idle_timeout.saturating_sub(elapsed);
                             remaining.min(Duration::from_secs(5)).max(Duration::from_millis(25))
@@ -718,6 +719,94 @@ for raw in sys.stdin:
         assert!(
             !mgr.is_running(),
             "sidecar with 0s idle timeout should exit immediately"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_watchdog_continues_monitoring_respawn_during_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "lukit-ocr-sidecar-race-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ipc_dir = tmp.join("ipc");
+        let model_dir = tmp.join("model");
+        fs::create_dir_all(&model_dir).unwrap();
+
+        // 模拟收到 shutdown 后耗时 180ms 释放 ONNX Session 的真实退出窗口
+        let script_path = tmp.join("mock-slow-shutdown-sidecar.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+pid = os.getpid()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("method") == "shutdown":
+        time.sleep(0.18)
+        sys.exit(0)
+    if req.get("method") == "recognize":
+        resp = {
+            "id": req.get("id", 0),
+            "ok": True,
+            "result": {
+                "text": f"pid={pid}",
+                "language": "zh-en",
+                "textAngle": 0.0,
+                "width": 4,
+                "height": 4,
+                "confidence": 0.99,
+                "lines": []
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+        fs::write(&script_path, script).unwrap();
+        let mut perms = fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).unwrap();
+
+        let mgr = Arc::new(OcrSidecarManager::new());
+        let rgba = vec![255u8; 4 * 4 * 4];
+        let req = OcrRequest {
+            width: 4,
+            height: 4,
+            rgba: &rgba,
+            lang: Some("zh-Hans"),
+            skip_cls: true,
+            return_word_box: false,
+        };
+
+        // 1. 首次调用（idle_timeout = 120ms）
+        let r1 = mgr
+            .recognize(&script_path, &model_dir, &ipc_dir, Duration::from_millis(120), &req)
+            .expect("first recognize should succeed");
+        assert!(mgr.is_running());
+
+        // 2. 等待 160ms，使看门狗已取出旧进程并处于 180ms 的 graceful_shutdown 窗口内
+        std::thread::sleep(Duration::from_millis(160));
+
+        // 3. 在旧进程尚在优雅退出期间发起新请求，应立刻拉起新进程完成识别
+        let r2 = mgr
+            .recognize(&script_path, &model_dir, &ipc_dir, Duration::from_millis(150), &req)
+            .expect("second recognize during shutdown window should succeed");
+        assert_ne!(r1.text, r2.text, "should spawn a fresh sidecar process");
+        assert!(mgr.is_running());
+
+        // 4. 等待超过旧进程退出 + 新进程 150ms 空闲超时，新进程必须仍被看门狗回收
+        std::thread::sleep(Duration::from_millis(480));
+        assert!(
+            !mgr.is_running(),
+            "respawned sidecar during shutdown window must still be reaped by watchdog"
         );
 
         let _ = fs::remove_dir_all(&tmp);
