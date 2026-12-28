@@ -150,6 +150,10 @@ export const PERMISSION_DESCRIPTIONS: Record<
   string,
   { title: string; desc: string }
 > = {
+  "selection.read": {
+    title: "读取当前选中文本",
+    desc: "读取当前前台应用中所选中的文本内容（优先通过系统无障碍接口无感读取，必要时受控回退并自动恢复剪贴板）",
+  },
   "clipboard.read": {
     title: "读取剪贴板",
     desc: "读取当前系统剪贴板中的文本内容",
@@ -606,4 +610,3 @@ export const PluginIconView: React.FC<{
   }
   return <FluentIcon kind={fallbackKind} size={size} />;
 };
-

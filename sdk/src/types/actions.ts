@@ -1,4 +1,8 @@
 import type {
+  SelectionReadOptions,
+  SelectionReadResult,
+} from "./selection";
+import type {
   CodecCompressOptions,
   CodecDecompressOptions,
   CodecTransformResult,
@@ -117,6 +121,7 @@ import type {
 
 export interface LukitPluginPermissionMap {
   // === P0 基础能力 ===
+  "selection.read": { args: SelectionReadOptions | undefined; result: SelectionReadResult };
   "clipboard.read": { args: Record<string, never>; result: { text: string } };
   "clipboard.write": { args: { text: string }; result: { ok: boolean } };
   "clipboard.readImage": {
