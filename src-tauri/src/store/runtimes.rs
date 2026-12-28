@@ -1195,9 +1195,23 @@ pub fn spawn_background_runtime_provision_for_plugin(
             }
 
             if !has_model {
-                let _ = &preferred_ocr_model_id;
+                let preferred_model = if cap == "ocr" {
+                    preferred_ocr_model_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            Some(
+                                crate::plugin::gateway::ocr::detect_ocr_hardware()
+                                    .recommended_model_id
+                                    .as_str(),
+                            )
+                        })
+                } else {
+                    None
+                };
                 if let Some(model_pkg) =
-                    pick_recommended_package(&doc.packages, &model_cat, None)
+                    pick_recommended_package(&doc.packages, &model_cat, preferred_model)
                 {
                     if download_and_install_runtime_package(Some(&app), &paths, model_pkg)
                         .await
