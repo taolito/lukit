@@ -241,7 +241,7 @@ export function App() {
     if (mode === "settings") {
       return {
         id: "cmd:settings",
-        name: "偏好设置",
+        name: "软件设置",
         iconKind: "settings",
         placeholder: "搜索设置",
       };
