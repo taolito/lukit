@@ -1,4 +1,5 @@
 pub mod media_cache;
+pub mod runtimes;
 
 use std::collections::HashSet;
 use std::fs;
@@ -527,7 +528,7 @@ fn save_disk_catalog(paths: &LukitPaths, catalog: &DiskStoreCatalog) {
     }
 }
 
-enum CdnFetchOutcome {
+pub(crate) enum CdnFetchOutcome {
     NotModified {
         base: String,
     },
@@ -539,7 +540,7 @@ enum CdnFetchOutcome {
 }
 
 /// 错峰多源 CDN 竞速拉取：主节点立即可达直接返回，1.2s 无响应则并发唤醒下一节点
-async fn fetch_from_cdn_race(
+pub(crate) async fn fetch_from_cdn_race(
     rel_paths: &[&str],
     etag: Option<&str>,
 ) -> Result<CdnFetchOutcome, String> {
@@ -1027,7 +1028,7 @@ fn emit_install_progress(
     }
 }
 
-fn build_download_candidates(raw_url: &str) -> Vec<String> {
+pub(crate) fn build_download_candidates(raw_url: &str) -> Vec<String> {
     let trimmed = raw_url.trim();
     let mut urls = vec![trimmed.to_string()];
     if trimmed.starts_with("https://github.com/") && trimmed.contains("/releases/download/") {
