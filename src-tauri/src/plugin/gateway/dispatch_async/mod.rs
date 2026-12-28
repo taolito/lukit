@@ -1,6 +1,7 @@
 mod clipboard;
 mod fs;
 mod screen_ocr;
+mod selection;
 mod shortcuts_tray;
 mod sidecar;
 mod window;
@@ -65,6 +66,7 @@ pub async fn dispatch_plugin_action_async(
         | "autostart.openSettings" => {
             shortcuts_tray::handle(app, paths, plugin_id, action, payload).await
         }
+        "selection.read" => selection::handle(app, paths, plugin_id, action, payload).await,
         "clipboard.writeImage"
         | "clipboard.writeImageFile"
         | "clipboardHistory.list"

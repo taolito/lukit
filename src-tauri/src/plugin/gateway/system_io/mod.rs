@@ -4,6 +4,7 @@ mod dxgi_capture;
 mod file_dialog;
 mod image_codec;
 mod input_sim;
+mod selection;
 mod uia_snapshot;
 mod watchers;
 mod window_inspect;
@@ -48,3 +49,5 @@ pub(in crate::plugin::gateway) use uia_snapshot::{
 pub(in crate::plugin::gateway) use window_inspect::{
     inspect_element_at, list_desktop_windows, InspectElementOptions,
 };
+
+pub(in crate::plugin::gateway) use selection::{read_selection, SelectionReadOptions};
