@@ -610,6 +610,10 @@ function createLukitClient(options = {}) {
             displayChangeListeners.clear();
             powerEventListeners.clear();
         },
+        selection: {
+            /** 读取当前前台应用所选中的文本（需声明 `selection.read` 权限） */
+            read: (opts) => invoke("selection.read", opts),
+        },
         clipboard: {
             read: () => invoke("clipboard.read"),
             write: (text) => invoke("clipboard.write", { text }),
