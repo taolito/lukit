@@ -1192,7 +1192,7 @@ pub fn builtin_items() -> Vec<SearchItem> {
         },
         SearchItem {
             id: "cmd:settings".into(),
-            title: "偏好设置".into(),
+            title: "软件设置".into(),
             subtitle: "外观材质、启动与检索、本地配置与快捷键".into(),
             category: ItemCategory::Command,
             icon: "settings".into(),
@@ -1758,7 +1758,7 @@ mod tests {
 
         // 3. 粘贴 URL 或 JSON：被 over.exclude 排除，不触发翻译
         assert!(engine.search("https://github.com/taolito/lukit", 10).is_empty());
-        assert!(engine.search("{"hello": "world"}", 10).is_empty());
+        assert!(engine.search("{\"hello\": \"world\"}", 10).is_empty());
 
         // 4. 搜精确插件名「翻译」：按标题正常命中，不标记 matched_by_over
         let res_title = engine.search("翻译", 10);
