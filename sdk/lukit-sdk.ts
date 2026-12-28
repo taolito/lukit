@@ -1021,6 +1021,7 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     },
 
     ocr: {
+      getCapabilities: () => invoke("ocr.getCapabilities"),
       recognize: (opts: OcrRecognizeOptions) => invoke("ocr.recognize", opts),
     },
 

@@ -794,6 +794,7 @@ function createLukitClient(options = {}) {
             get: (key) => invoke("secrets.get", { key }),
         },
         ocr: {
+            getCapabilities: () => invoke("ocr.getCapabilities"),
             recognize: (opts) => invoke("ocr.recognize", opts),
         },
         mouse: {
