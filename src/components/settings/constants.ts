@@ -3,6 +3,7 @@ import type { LukitConfig, SyncProtocol } from "../../types/config";
 export type SettingsSection =
   | "appearance"
   | "behavior"
+  | "ocr"
   | "sync"
   | "config"
   | "shortcuts"
@@ -68,6 +69,24 @@ export const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[
       "pinyin",
       "regex",
       "scan",
+    ],
+  },
+  {
+    section: "ocr",
+    keywords: [
+      "ocr",
+      "文字识别",
+      "识别",
+      "rapidocr",
+      "pp-ocr",
+      "模型",
+      "运行时",
+      "sidecar",
+      "runtime",
+      "model",
+      "空闲",
+      "超时",
+      "sha256",
     ],
   },
   {
@@ -157,4 +176,3 @@ export function formatTimestamp(unixSecs: number | null): string {
     return "最近同步：已完成";
   }
 }
-

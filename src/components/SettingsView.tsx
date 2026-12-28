@@ -6,6 +6,7 @@ import {
   Info,
   Keyboard,
   Palette,
+  ScanText,
   SlidersHorizontal,
 } from "lucide-react";
 import type {
@@ -38,6 +39,7 @@ import {
 } from "./settings/constants";
 import { AppearanceSection } from "./settings/AppearanceSection";
 import { BehaviorSection } from "./settings/BehaviorSection";
+import { OcrSection } from "./settings/OcrSection";
 import { SyncSection } from "./settings/SyncSection";
 import { ShortcutsSection } from "./settings/ShortcutsSection";
 import { AboutSection, ConfigSection } from "./settings/AboutAndConfigSections";
@@ -800,6 +802,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <SlidersHorizontal size={15} />
             <span>检索与索引</span>
           </button>
+          <button
+            type="button"
+            className={`win-nav-item ${section === "ocr" ? "is-active" : ""}`}
+            onClick={() => setSection("ocr")}
+          >
+            <ScanText size={15} />
+            <span>OCR 与模型</span>
+          </button>
         </div>
 
         <div className="win-nav-group">
@@ -881,6 +891,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             handleSaveRegexRule={handleSaveRegexRule}
             handleToggleRegexRule={handleToggleRegexRule}
             handleDeleteRegexRule={handleDeleteRegexRule}
+          />
+        )}
+
+        {section === "ocr" && (
+          <OcrSection
+            config={config}
+            appInfo={appInfo}
+            onUpdateConfig={onUpdateConfig}
           />
         )}
 

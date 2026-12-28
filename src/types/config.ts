@@ -17,6 +17,87 @@ export interface SearchConfig {
   clipboardAutoFillSeconds: number;
 }
 
+export type OcrProviderMode = "auto" | "rapidocr" | "system";
+
+export interface OcrConfig {
+  provider: OcrProviderMode;
+  modelId: string;
+  idleTimeoutSeconds: number;
+  skipCls: boolean;
+}
+
+export interface OcrEngineInfo {
+  id: string;
+  label: string;
+  kind: "sidecar" | "system" | string;
+  installed: boolean;
+  ready: boolean;
+  version?: string;
+  modelId?: string;
+  needsPreprocessing: boolean;
+  supportsWordBoxes: boolean;
+  supportsMultiLanguage: boolean;
+}
+
+export interface OcrCapabilities {
+  activeEngine: string;
+  configuredProvider: string;
+  activeModelId?: string;
+  needsPreprocessing: boolean;
+  idleTimeoutSeconds: number;
+  sidecarRunning: boolean;
+  availableEngines: OcrEngineInfo[];
+}
+
+export interface RuntimeArtifactFile {
+  name: string;
+  urls: string[];
+  sha256: string;
+  sizeBytes?: number | null;
+  extractZip?: boolean;
+}
+
+export interface RuntimePackageSpec {
+  id: string;
+  category: string;
+  name: string;
+  version: string;
+  description: string;
+  platforms: string[];
+  arches: string[];
+  entryBinary?: string | null;
+  meta?: Record<string, unknown>;
+  files: RuntimeArtifactFile[];
+}
+
+export interface RuntimesManifestDocument {
+  schemaVersion: number;
+  updatedAt?: string | null;
+  packages: RuntimePackageSpec[];
+}
+
+export interface InstalledRuntimePackage {
+  id: string;
+  category: string;
+  version: string;
+  dir: string;
+  entryBinaryPath?: string | null;
+  installedAtMs: number;
+  meta?: Record<string, unknown>;
+}
+
+export interface RuntimeInstallProgressEvent {
+  packageId: string;
+  category: string;
+  fileName: string;
+  fileIndex: number;
+  totalFiles: number;
+  downloaded: number;
+  total?: number | null;
+  percent?: number | null;
+  phase: string;
+}
+
 export interface WebDavConfig {
   enabled: boolean;
   protocol: SyncProtocol;
@@ -137,6 +218,7 @@ export interface LukitConfig {
   colorScheme: string;
   window: WindowConfig;
   webdav: WebDavConfig;
+  ocr?: OcrConfig;
   launchAtLogin: boolean;
   autoUpdatePlugins: boolean;
   pluginShortcuts: Record<string, string>;
@@ -185,6 +267,12 @@ export const DEFAULT_CONFIG: LukitConfig = {
     s3Region: "auto",
     s3AccessKey: "",
     s3SecretKey: "",
+  },
+  ocr: {
+    provider: "auto",
+    modelId: "pp-ocrv5-zh-en-mobile",
+    idleTimeoutSeconds: 90,
+    skipCls: true,
   },
   launchAtLogin: true,
   autoUpdatePlugins: true,
