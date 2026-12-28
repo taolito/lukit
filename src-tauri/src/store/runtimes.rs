@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use zip::ZipArchive;
 
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
-use crate::plugin::manifest::validate_plugin_id;
+use crate::plugin::manifest::{validate_plugin_id, PluginManifest};
 use crate::store::{
     build_download_candidates, fetch_from_cdn_race, remove_dir_all_with_retry,
     rename_dir_with_retry, shared_http_client, verify_sha256, CdnFetchOutcome,
@@ -833,6 +834,157 @@ pub fn remove_runtime_package(
     }
     remove_dir_all_with_retry(&pkg_root)?;
     Ok(true)
+}
+
+
+static INFLIGHT_CAPABILITY_PROVISION: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn inflight_capability_provision() -> &'static Mutex<HashSet<String>> {
+    INFLIGHT_CAPABILITY_PROVISION.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InflightCapabilityGuard(String);
+impl Drop for InflightCapabilityGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = inflight_capability_provision().lock() {
+            guard.remove(&self.0);
+        }
+    }
+}
+
+/// 根据插件 manifest 的显式 `runtimes` 声明与 `permissions` 推导其依赖的本地运行时能力列表（如 "ocr" / "tts" / "stt"）
+pub fn infer_required_capabilities_for_plugin(manifest: &PluginManifest) -> Vec<String> {
+    let mut caps: Vec<String> = Vec::new();
+    let mut push_unique = |cap: &str| {
+        let norm = cap.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !caps.iter().any(|c| c == &norm) {
+            caps.push(norm);
+        }
+    };
+
+    for declared in &manifest.runtimes {
+        let trimmed = declared.trim().to_ascii_lowercase();
+        let stripped = trimmed
+            .strip_suffix("-runtime")
+            .or_else(|| trimmed.strip_suffix("-model"))
+            .unwrap_or(&trimmed);
+        push_unique(stripped);
+    }
+
+    const KNOWN_PERMISSION_CAPS: &[&str] = &["ocr", "tts", "stt", "llm", "embedding", "asr"];
+    for perm in &manifest.permissions {
+        let norm = perm.trim().to_ascii_lowercase();
+        for cap in KNOWN_PERMISSION_CAPS {
+            if norm == *cap || norm.starts_with(&format!("{cap}.")) {
+                push_unique(cap);
+            }
+        }
+    }
+
+    caps
+}
+
+fn pick_recommended_package<'a>(
+    packages: &'a [RuntimePackageSpec],
+    category: &str,
+    preferred_id: Option<&str>,
+) -> Option<&'a RuntimePackageSpec> {
+    let candidates: Vec<&RuntimePackageSpec> = packages
+        .iter()
+        .filter(|p| p.category.eq_ignore_ascii_case(category) && p.matches_current_platform())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(pref) = preferred_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = candidates.iter().find(|p| p.id == pref) {
+            return Some(*found);
+        }
+    }
+    candidates
+        .iter()
+        .find(|p| p.meta.get("recommended").and_then(|v| v.as_bool()) == Some(true))
+        .copied()
+        .or_else(|| candidates.first().copied())
+}
+
+/// 安装依赖本地运行时的插件后，在后台静默下载缺失的对应运行时与默认模型（不阻塞插件安装）
+pub fn spawn_background_runtime_provision_for_plugin(
+    app: AppHandle,
+    paths: LukitPaths,
+    manifest: PluginManifest,
+    preferred_ocr_model_id: Option<String>,
+) {
+    let capabilities = infer_required_capabilities_for_plugin(&manifest);
+    if capabilities.is_empty() {
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        for cap in capabilities {
+            let runtime_cat = format!("{cap}-runtime");
+            let model_cat = format!("{cap}-model");
+
+            let has_runtime = !list_installed_runtime_packages(&paths, Some(&runtime_cat)).is_empty();
+            let has_model = !list_installed_runtime_packages(&paths, Some(&model_cat)).is_empty();
+            if has_runtime && has_model {
+                continue;
+            }
+
+            // 同一能力去重，避免连续安装多个插件时并发重复拉取同一运行时
+            let acquired = inflight_capability_provision()
+                .lock()
+                .map(|mut g| g.insert(cap.clone()))
+                .unwrap_or(false);
+            if !acquired {
+                continue;
+            }
+            let _guard = InflightCapabilityGuard(cap.clone());
+
+            let Ok(doc) = fetch_runtimes_manifest(&paths, false).await else {
+                continue;
+            };
+
+            let mut changed = false;
+            if !has_runtime {
+                if let Some(rt_pkg) = pick_recommended_package(&doc.packages, &runtime_cat, None) {
+                    if download_and_install_runtime_package(Some(&app), &paths, rt_pkg)
+                        .await
+                        .is_ok()
+                    {
+                        changed = true;
+                    } else {
+                        // 运行时安装失败时不继续拉取模型，保持“先有运行时，再装模型”一致
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+
+            if !has_model {
+                let pref_model = if cap == "ocr" {
+                    preferred_ocr_model_id.as_deref()
+                } else {
+                    None
+                };
+                if let Some(model_pkg) =
+                    pick_recommended_package(&doc.packages, &model_cat, pref_model)
+                {
+                    if download_and_install_runtime_package(Some(&app), &paths, model_pkg)
+                        .await
+                        .is_ok()
+                    {
+                        changed = true;
+                    }
+                }
+            }
+
+            if changed && cap == "ocr" {
+                crate::plugin::gateway::ocr::shutdown_ocr_sidecar();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

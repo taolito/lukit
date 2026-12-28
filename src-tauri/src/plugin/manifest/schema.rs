@@ -434,6 +434,9 @@ pub struct PluginManifest {
     pub styles: Option<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// 可选：显式声明插件依赖的宿主本地运行时能力列表（如 ["ocr"]、["tts"]、["stt"]）
+    #[serde(default)]
+    pub runtimes: Vec<String>,
     #[serde(default)]
     pub features: Vec<PluginFeature>,
     #[serde(default)]
@@ -539,4 +542,3 @@ pub struct InstalledPluginSummary {
     pub features: Vec<InstalledPluginFeatureSummary>,
     pub pages: Vec<InstalledPluginPageSummary>,
 }
-
