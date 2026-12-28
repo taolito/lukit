@@ -254,6 +254,12 @@ pub fn run() {
             commands::set_plugin_secret_from_host,
             commands::list_plugin_secrets_meta,
             commands::delete_plugin_secret_from_host,
+            commands::get_ocr_capabilities,
+            commands::shutdown_ocr_sidecar,
+            commands::fetch_runtimes_manifest,
+            commands::list_installed_runtimes,
+            commands::install_runtime_package,
+            commands::remove_runtime_package,
         ])
         .on_window_event(|win, event| {
             if win.label() != window::MAIN_WINDOW_LABEL {
@@ -619,6 +625,7 @@ pub fn run() {
             app.run(|_app_handle, event| {
                 if let tauri::RunEvent::Exit = event {
                     plugin::sidecar_sessions::kill_all_sidecar_sessions("host-exit");
+                    plugin::gateway::ocr::shutdown_ocr_sidecar();
                 }
             });
         }

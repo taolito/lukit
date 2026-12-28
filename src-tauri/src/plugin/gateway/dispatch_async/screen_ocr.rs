@@ -390,6 +390,17 @@ pub(super) async fn handle(
             .map_err(|e| LukitError::InvalidPluginAction(format!("UI 树快照采集任务异常：{e}")))?;
             Ok(serde_json::to_value(snapshot)?)
         }
+        "ocr.getCapabilities" => {
+            verify_plugin_permission(paths, plugin_id, "ocr.read")?;
+            let ocr_cfg = app
+                .state::<crate::commands::AppState>()
+                .config
+                .lock()
+                .map(|c| c.ocr.clone())
+                .unwrap_or_default();
+            let caps = ocr::get_capabilities(paths, &ocr_cfg);
+            Ok(serde_json::to_value(caps)?)
+        }
         "ocr.recognize" => {
             verify_plugin_permission(paths, plugin_id, "ocr.read")?;
             let lang = payload
@@ -398,6 +409,26 @@ pub(super) async fn handle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let engine_override = payload
+                .get("engine")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let return_word_box = payload
+                .get("returnWordBox")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let ocr_cfg = app
+                .state::<crate::commands::AppState>()
+                .config
+                .lock()
+                .map(|c| c.ocr.clone())
+                .unwrap_or_default();
+            let skip_cls = payload
+                .get("skipCls")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(ocr_cfg.skip_cls);
 
             // 支持四种输入来源：零拷贝 frameId（支持可选 region 原生裁剪）| 私有 Blob blobKey | base64 | dataUrl
             let crop_region = parse_frame_crop_region(&payload)?;
@@ -438,8 +469,22 @@ pub(super) async fn handle(
                 ));
             };
 
+            let paths_cloned = paths.clone();
             let res = tauri::async_runtime::spawn_blocking(move || {
-                ocr::recognize_rgba(width, height, &rgba, lang.as_deref())
+                let req = ocr::OcrRequest {
+                    width,
+                    height,
+                    rgba: &rgba,
+                    lang: lang.as_deref(),
+                    skip_cls,
+                    return_word_box,
+                };
+                ocr::recognize_with_fallback(
+                    &paths_cloned,
+                    &ocr_cfg,
+                    &req,
+                    engine_override.as_deref(),
+                )
             })
             .await
             .map_err(|e| LukitError::InvalidPluginAction(format!("OCR 后台任务异常：{e}")))??;
