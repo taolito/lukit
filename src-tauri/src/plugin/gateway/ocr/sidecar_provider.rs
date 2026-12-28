@@ -45,6 +45,21 @@ pub fn is_sidecar_running() -> bool {
         .unwrap_or(false)
 }
 
+/// 返回最近一次活跃 Sidecar 实例上报的实际推理后端（如 "onnxruntime-directml" | "onnxruntime-cpu"）
+pub fn last_known_sidecar_backend() -> Option<String> {
+    GLOBAL_SIDECAR_MANAGER
+        .get()
+        .and_then(|m| m.last_known_backend())
+}
+
+/// 检查已安装的 OCR 运行时目录是否随包携带 DirectML.dll（用于启动前静态判断加速能力）
+pub fn runtime_has_directml_dll(binary_path: &Path) -> bool {
+    binary_path
+        .parent()
+        .map(|dir| dir.join("DirectML.dll").is_file())
+        .unwrap_or(false)
+}
+
 /// 解析已安装的 OCR Sidecar 运行时与模型目录
 #[derive(Debug, Clone)]
 pub struct ResolvedOcrSidecarAssets {
@@ -269,6 +284,35 @@ impl RunningSidecar {
         Ok(resp)
     }
 
+    /// 启动后轻量探测一次 Sidecar `info` 方法以确认实际激活的推理后端（DirectML 或 CPU）
+    fn probe_backend(&mut self) -> Option<String> {
+        let req = SidecarRequest {
+            id: 0,
+            method: "info",
+            params: serde_json::json!({}),
+        };
+        let mut line = serde_json::to_string(&req).ok()?;
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).ok()?;
+        self.stdin.flush().ok()?;
+
+        let mut resp_line = String::new();
+        let n = self.stdout.read_line(&mut resp_line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(resp_line.trim()).ok()?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+        self.last_used = Instant::now();
+        val.get("result")
+            .and_then(|r| r.get("backend"))
+            .and_then(|b| b.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
     fn graceful_shutdown(mut self) {
         let shutdown_req = SidecarRequest {
             id: 0,
@@ -325,6 +369,7 @@ impl Drop for TempRgbaFileGuard {
 pub struct OcrSidecarManager {
     inner: Mutex<Option<RunningSidecar>>,
     watchdog_running: AtomicBool,
+    last_known_backend: Mutex<Option<String>>,
 }
 
 impl OcrSidecarManager {
@@ -332,6 +377,17 @@ impl OcrSidecarManager {
         Self {
             inner: Mutex::new(None),
             watchdog_running: AtomicBool::new(false),
+            last_known_backend: Mutex::new(None),
+        }
+    }
+
+    pub fn last_known_backend(&self) -> Option<String> {
+        self.last_known_backend.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set_last_known_backend(&self, backend: Option<String>) {
+        if let Ok(mut g) = self.last_known_backend.lock() {
+            *g = backend;
         }
     }
 
@@ -349,6 +405,7 @@ impl OcrSidecarManager {
     }
 
     pub fn shutdown(&self) {
+        self.set_last_known_backend(None);
         let taken = self.inner.lock().ok().and_then(|mut g| g.take());
         if let Some(proc) = taken {
             proc.graceful_shutdown();
@@ -449,7 +506,9 @@ impl OcrSidecarManager {
                 if let Some(old) = guard.take() {
                     old.graceful_shutdown();
                 }
-                let fresh = RunningSidecar::spawn(binary_path, model_dir, idle_timeout)?;
+                let mut fresh = RunningSidecar::spawn(binary_path, model_dir, idle_timeout)?;
+                let detected_backend = fresh.probe_backend();
+                self.set_last_known_backend(detected_backend);
                 *guard = Some(fresh);
             } else if let Some(proc) = guard.as_mut() {
                 proc.idle_timeout = idle_timeout;
