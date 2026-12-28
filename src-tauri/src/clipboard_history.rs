@@ -1408,6 +1408,28 @@ impl ClipboardHistoryStore {
     }
 }
 
+static CLIPBOARD_WATCHER_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static CLIPBOARD_WATCHER_RESYNC_NEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// RAII 守卫：在宿主执行受控模拟复制并恢复剪贴板期间，临时暂停剪贴板历史监听，防止污染历史记录
+pub struct ClipboardWatcherSuppressGuard;
+
+impl Drop for ClipboardWatcherSuppressGuard {
+    fn drop(&mut self) {
+        let prev = CLIPBOARD_WATCHER_SUPPRESS_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev <= 1 {
+            CLIPBOARD_WATCHER_RESYNC_NEEDED.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+pub fn suppress_clipboard_watcher() -> ClipboardWatcherSuppressGuard {
+    CLIPBOARD_WATCHER_SUPPRESS_DEPTH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ClipboardWatcherSuppressGuard
+}
+
 /// 启动 Rust 宿主级剪贴板后台监听线程（仅在内容哈希变化时写盘，空闲零磁盘 IO；同步采集文件/图片/文本并支持占锁重试）
 pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore, app: tauri::AppHandle) {
     std::thread::Builder::new()
@@ -1432,6 +1454,25 @@ pub fn spawn_clipboard_watcher(store: ClipboardHistoryStore, app: tauri::AppHand
             let mut busy_retries: u8 = 0;
 
             loop {
+                if CLIPBOARD_WATCHER_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                if CLIPBOARD_WATCHER_RESYNC_NEEDED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    #[cfg(target_os = "windows")]
+                    {
+                        last_seq = unsafe {
+                            windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+                        };
+                    }
+                    if let ClipboardReadOutcome::Captured(cap) = capture_system_clipboard() {
+                        last_captured_hash = cap.content_hash().to_string();
+                    }
+                    busy_retries = 0;
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+
                 #[cfg(target_os = "windows")]
                 let current_seq: u32 = unsafe {
                     windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
@@ -1590,7 +1631,7 @@ mod tests {
 
         let files = vec![
             ClipboardFileEntry::from_path(r"C:\docs\quarterly_report.pdf"),
-            ClipboardFileEntry::from_path(r"C:\docsudget.xlsx"),
+            ClipboardFileEntry::from_path(r"C:\docs\budget.xlsx"),
         ];
         let item = store.record_files(files.clone()).unwrap().unwrap();
         assert_eq!(item.kind, "files");
