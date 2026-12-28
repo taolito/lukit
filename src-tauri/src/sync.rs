@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::{CustomRegexRule, 
+use crate::config::{CustomRegexRule, OcrConfig, 
     load_enabled_plugins, save_config, save_enabled_plugins, write_json_atomic, LukitConfig,
     SearchConfig, WebDavConfig, WindowConfig,
 };
@@ -43,6 +43,10 @@ fn file_mtime_unix_secs(path: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
+fn default_sync_true() -> bool {
+    true
+}
+
 /// 仅包含可安全跨设备同步的软件配置（不包含本地 WebDAV 凭据）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +62,10 @@ pub struct SyncableAppConfig {
     pub plugin_shortcuts: BTreeMap<String, String>,
     #[serde(default)]
     pub custom_regex_rules: Vec<CustomRegexRule>,
+    #[serde(default)]
+    pub ocr: OcrConfig,
+    #[serde(default = "default_sync_true")]
+    pub auto_install_plugin_runtimes: bool,
 }
 
 impl From<&LukitConfig> for SyncableAppConfig {
@@ -77,6 +85,8 @@ impl From<&LukitConfig> for SyncableAppConfig {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             custom_regex_rules: cfg.custom_regex_rules.clone(),
+            ocr: cfg.ocr.clone(),
+            auto_install_plugin_runtimes: cfg.auto_install_plugin_runtimes,
         }
     }
 }
@@ -696,6 +706,43 @@ pub fn merge_sync_bundles(
             prefer_remote,
             &mut merged_fields,
         ),
+        ocr: OcrConfig {
+            provider: merge_scalar(
+                bc.map(|c| &c.ocr.provider),
+                &lc.ocr.provider,
+                &rc.ocr.provider,
+                prefer_remote,
+                &mut merged_fields,
+            ),
+            model_id: merge_scalar(
+                bc.map(|c| &c.ocr.model_id),
+                &lc.ocr.model_id,
+                &rc.ocr.model_id,
+                prefer_remote,
+                &mut merged_fields,
+            ),
+            idle_timeout_seconds: merge_scalar(
+                bc.map(|c| &c.ocr.idle_timeout_seconds),
+                &lc.ocr.idle_timeout_seconds,
+                &rc.ocr.idle_timeout_seconds,
+                prefer_remote,
+                &mut merged_fields,
+            ),
+            skip_cls: merge_scalar(
+                bc.map(|c| &c.ocr.skip_cls),
+                &lc.ocr.skip_cls,
+                &rc.ocr.skip_cls,
+                prefer_remote,
+                &mut merged_fields,
+            ),
+        },
+        auto_install_plugin_runtimes: merge_scalar(
+            bc.map(|c| &c.auto_install_plugin_runtimes),
+            &lc.auto_install_plugin_runtimes,
+            &rc.auto_install_plugin_runtimes,
+            prefer_remote,
+            &mut merged_fields,
+        ),
     };
 
     let enabled_plugins = merge_enabled_plugins(
@@ -790,6 +837,8 @@ fn apply_syncable_config(current_cfg: &LukitConfig, syncable: &SyncableAppConfig
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     merged.custom_regex_rules = syncable.custom_regex_rules.clone();
+    merged.ocr = syncable.ocr.clone();
+    merged.auto_install_plugin_runtimes = syncable.auto_install_plugin_runtimes;
     merged
 }
 
@@ -1383,6 +1432,8 @@ mod tests {
                 window: WindowConfig::default(),
                 plugin_shortcuts,
                 custom_regex_rules: Vec::new(),
+                ocr: OcrConfig::default(),
+                auto_install_plugin_runtimes: true,
             },
             enabled_plugins: vec!["p-base".to_string(), "p-old".to_string()],
             plugin_sync_data,
@@ -1437,6 +1488,7 @@ mod tests {
         let mut local = base.clone();
         local.updated_at = 200;
         local.config.shortcut = "Ctrl+Space".to_string();
+        local.config.ocr.model_id = "pp-ocrv6-tiny".to_string();
         local
             .config
             .plugin_shortcuts
@@ -1451,6 +1503,8 @@ mod tests {
         let mut remote = base.clone();
         remote.updated_at = 250;
         remote.config.theme = "light".to_string();
+        remote.config.ocr.idle_timeout_seconds = 300;
+        remote.config.auto_install_plugin_runtimes = false;
         remote
             .config
             .plugin_shortcuts
@@ -1470,6 +1524,9 @@ mod tests {
         // 两边分别修改的不同字段全部保留
         assert_eq!(merged.config.shortcut, "Ctrl+Space");
         assert_eq!(merged.config.theme, "light");
+        assert_eq!(merged.config.ocr.model_id, "pp-ocrv6-tiny");
+        assert_eq!(merged.config.ocr.idle_timeout_seconds, 300);
+        assert!(!merged.config.auto_install_plugin_runtimes);
         assert_eq!(
             merged.config.plugin_shortcuts.get("p-local").map(String::as_str),
             Some("Alt+2")
