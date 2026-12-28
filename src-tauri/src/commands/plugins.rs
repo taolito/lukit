@@ -81,11 +81,25 @@ pub async fn install_store_plugin(
     hot_reload_plugins(&app, &state)?;
     window::invalidate_plugin_runtime(&app, &manifest.id);
 
-    let shortcuts = state
+    let (shortcuts, auto_install_runtimes, preferred_ocr_model) = state
         .config
         .lock()
-        .map(|c| c.plugin_shortcuts.clone())
-        .unwrap_or_default();
+        .map(|c| {
+            (
+                c.plugin_shortcuts.clone(),
+                c.auto_install_plugin_runtimes,
+                c.ocr.model_id.clone(),
+            )
+        })
+        .unwrap_or_else(|_| (Default::default(), true, String::new()));
+    if auto_install_runtimes {
+        crate::store::runtimes::spawn_background_runtime_provision_for_plugin(
+            app.clone(),
+            paths.clone(),
+            manifest.clone(),
+            Some(preferred_ocr_model),
+        );
+    }
     Ok(build_installed_summary(manifest, true, &shortcuts))
 }
 
@@ -423,11 +437,25 @@ pub async fn import_local_plugin_package(
     hot_reload_plugins(&app, &state)?;
     window::invalidate_plugin_runtime(&app, &manifest.id);
 
-    let shortcuts = state
+    let (shortcuts, auto_install_runtimes, preferred_ocr_model) = state
         .config
         .lock()
-        .map(|c| c.plugin_shortcuts.clone())
-        .unwrap_or_default();
+        .map(|c| {
+            (
+                c.plugin_shortcuts.clone(),
+                c.auto_install_plugin_runtimes,
+                c.ocr.model_id.clone(),
+            )
+        })
+        .unwrap_or_else(|_| (Default::default(), true, String::new()));
+    if auto_install_runtimes {
+        crate::store::runtimes::spawn_background_runtime_provision_for_plugin(
+            app.clone(),
+            paths.clone(),
+            manifest.clone(),
+            Some(preferred_ocr_model),
+        );
+    }
 
     Ok(LocalImportResult {
         canceled: false,

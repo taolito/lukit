@@ -20,13 +20,14 @@ pub fn get_config(state: State<'_, AppState>) -> LukitResult<LukitConfig> {
 
 #[tauri::command]
 pub fn update_config(
-    config: LukitConfig,
+    mut config: LukitConfig,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
-    save_config(&state.paths, &config)?;
     let (custom_apps_changed, regex_rules_changed, appearance_changed, auto_update_enabled_now) = {
         let mut guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
+        // 保留后端权威的 recent_ids，防止前端设置页保存配置时用旧状态覆盖最近访问记录
+        config.recent_ids = guard.recent_ids.clone();
         let apps_changed = guard.custom_apps != config.custom_apps;
         let rules_changed = guard.custom_regex_rules != config.custom_regex_rules;
         let appear_changed = guard.theme != config.theme || guard.material != config.material;
@@ -34,6 +35,7 @@ pub fn update_config(
         *guard = config.clone();
         (apps_changed, rules_changed, appear_changed, auto_update_now)
     };
+    save_config(&state.paths, &config)?;
     if appearance_changed {
         window::broadcast_theme_changed(&app, &config.theme, &config.material);
     }

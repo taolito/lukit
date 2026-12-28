@@ -301,6 +301,9 @@ pub struct LukitConfig {
     /// 是否在检测到商店插件存在新版本时自动静默更新（默认开启，关闭时由用户手动更新）
     #[serde(default = "default_true")]
     pub auto_update_plugins: bool,
+    /// 安装依赖本地运行时能力的插件时，是否自动在后台下载对应的运行时与默认模型（默认开启）
+    #[serde(default = "default_true")]
+    pub auto_install_plugin_runtimes: bool,
     /// 插件专属全局快捷键映射：plugin_id -> 规范化快捷键（如 "Ctrl+Shift+V"）
     #[serde(default)]
     pub plugin_shortcuts: HashMap<String, String>,
@@ -340,6 +343,7 @@ impl Default for LukitConfig {
             ocr: OcrConfig::default(),
             launch_at_login: true,
             auto_update_plugins: true,
+            auto_install_plugin_runtimes: true,
             plugin_shortcuts: HashMap::new(),
             custom_apps: Vec::new(),
             custom_regex_rules: Vec::new(),
