@@ -1606,3 +1606,216 @@
 .win-spin {
   animation: win-spin 0.9s linear infinite;
 }
+
+
+/* ── 统一运行时与嵌套模型层级卡片 ───────────────────────────── */
+.win-runtime-ocr-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+:root[data-resolved-theme="light"] .win-runtime-ocr-controls {
+  border-bottom-color: rgba(0, 0, 0, 0.07);
+}
+
+.win-runtime-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+:root[data-resolved-theme="light"] .win-runtime-card {
+  background: rgba(0, 0, 0, 0.02);
+  border-color: rgba(0, 0, 0, 0.08);
+}
+
+.win-runtime-models-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+:root[data-resolved-theme="light"] .win-runtime-models-panel {
+  background: rgba(0, 0, 0, 0.03);
+  border-color: rgba(0, 0, 0, 0.06);
+}
+
+.win-runtime-models-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.win-runtime-models-locked {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-tertiary, var(--text-secondary));
+  opacity: 0.85;
+  padding: 4px 2px;
+}
+
+.win-runtime-models-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.win-runtime-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+:root[data-resolved-theme="light"] .win-runtime-model-row {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(0, 0, 0, 0.06);
+}
+
+
+/* ── 紧凑模型选择条与模型管理弹窗 ────────────────────────────── */
+.win-runtime-model-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+:root[data-resolved-theme="light"] .win-runtime-model-bar {
+  border-top-color: rgba(0, 0, 0, 0.07);
+}
+
+.win-runtime-model-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.win-runtime-model-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  color: var(--text-secondary);
+}
+
+.win-runtime-model-label {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.win-runtime-model-select {
+  flex: 1;
+  max-width: 240px;
+  min-width: 120px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  outline: none;
+}
+
+:root[data-resolved-theme="light"] .win-runtime-model-select {
+  background: rgba(255, 255, 255, 0.85);
+  border-color: rgba(0, 0, 0, 0.14);
+}
+
+.win-runtime-model-select option {
+  background: #202020;
+  color: #f3f3f3;
+}
+
+:root[data-resolved-theme="light"] .win-runtime-model-select option {
+  background: #ffffff;
+  color: #1a1a1a;
+}
+
+.win-runtime-model-empty {
+  font-size: 12px;
+  color: var(--text-tertiary, var(--text-secondary));
+  opacity: 0.8;
+}
+
+.win-runtime-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(4px);
+}
+
+.win-runtime-modal {
+  width: min(520px, 100%);
+  max-height: min(440px, 82vh);
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  background: var(--surface-elevated, #252526);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+  overflow: hidden;
+}
+
+:root[data-resolved-theme="light"] .win-runtime-modal {
+  background: #f9f9fb;
+  border-color: rgba(0, 0, 0, 0.12);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
+}
+
+.win-runtime-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+:root[data-resolved-theme="light"] .win-runtime-modal-header {
+  border-bottom-color: rgba(0, 0, 0, 0.08);
+}
+
+.win-runtime-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.win-runtime-modal-body {
+  padding: 12px 16px 16px;
+  overflow-y: auto;
+}
