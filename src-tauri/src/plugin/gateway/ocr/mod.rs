@@ -1,3 +1,4 @@
+pub mod hardware;
 pub mod sidecar_provider;
 pub mod system_provider;
 
@@ -8,8 +9,10 @@ use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::window::DisplayRect;
 
+pub use hardware::detect_ocr_hardware;
 pub use sidecar_provider::{
-    is_sidecar_running, shutdown_sidecar as shutdown_ocr_sidecar, SidecarOcrProvider,
+    is_sidecar_running, last_known_sidecar_backend, runtime_has_directml_dll,
+    shutdown_sidecar as shutdown_ocr_sidecar, SidecarOcrProvider,
 };
 pub use system_provider::SystemOcrProvider;
 
@@ -95,6 +98,19 @@ pub struct OcrCapabilities {
     pub idle_timeout_seconds: u64,
     /// OCR Sidecar 当前是否处于常驻运行状态
     pub sidecar_running: bool,
+    /// 当前推理加速模式（"directml" | "cpu" | "system" | "none"）
+    pub execution_mode: String,
+    /// execution_mode 是否已由实际运行过的 Sidecar 进程回报确认（false 表示启动前基于硬件与运行时的静态预判）
+    pub execution_mode_verified: bool,
+    /// 本机是否检测到支持 DirectML 的硬件 GPU
+    pub gpu_available: bool,
+    /// 检测到的主硬件 GPU 名称
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
+    /// 基于本机硬件能力推荐的 OCR 模型 ID（"pp-ocrv6-small" | "pp-ocrv6-tiny"）
+    pub recommended_model_id: String,
+    /// 模型推荐理由
+    pub recommendation_reason: String,
     /// 当前宿主已注册的全部 OCR 引擎清单
     pub available_engines: Vec<OcrEngineInfo>,
 }
@@ -201,6 +217,31 @@ pub fn get_capabilities(paths: &LukitPaths, ocr_cfg: &OcrConfig) -> OcrCapabilit
         },
     ];
 
+    let hw = detect_ocr_hardware();
+    let (execution_mode, execution_mode_verified) = match active_engine.as_str() {
+        "rapidocr" => {
+            if let Some(backend) = last_known_sidecar_backend() {
+                let mode = if backend.to_ascii_lowercase().contains("directml") {
+                    "directml".to_string()
+                } else {
+                    "cpu".to_string()
+                };
+                (mode, true)
+            } else {
+                let has_dml = sidecar_assets
+                    .map(|a| runtime_has_directml_dll(&a.binary_path))
+                    .unwrap_or(false);
+                if hw.gpu_available && has_dml {
+                    ("directml".to_string(), false)
+                } else {
+                    ("cpu".to_string(), false)
+                }
+            }
+        }
+        "system" => ("system".to_string(), true),
+        _ => ("none".to_string(), false),
+    };
+
     OcrCapabilities {
         active_engine,
         configured_provider: if configured.is_empty() {
@@ -212,6 +253,12 @@ pub fn get_capabilities(paths: &LukitPaths, ocr_cfg: &OcrConfig) -> OcrCapabilit
         needs_preprocessing,
         idle_timeout_seconds: ocr_cfg.idle_timeout_seconds,
         sidecar_running: is_sidecar_running(),
+        execution_mode,
+        execution_mode_verified,
+        gpu_available: hw.gpu_available,
+        gpu_name: hw.gpu_name.clone(),
+        recommended_model_id: hw.recommended_model_id.clone(),
+        recommendation_reason: hw.recommendation_reason.clone(),
         available_engines,
     }
 }

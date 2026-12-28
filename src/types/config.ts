@@ -46,6 +46,12 @@ export interface OcrCapabilities {
   needsPreprocessing: boolean;
   idleTimeoutSeconds: number;
   sidecarRunning: boolean;
+  executionMode: "directml" | "cpu" | "system" | "none" | string;
+  executionModeVerified: boolean;
+  gpuAvailable: boolean;
+  gpuName?: string;
+  recommendedModelId: string;
+  recommendationReason: string;
   availableEngines: OcrEngineInfo[];
 }
 
