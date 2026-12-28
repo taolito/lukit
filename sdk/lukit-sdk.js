@@ -832,6 +832,16 @@ function createLukitClient(options = {}) {
         crypto: {
             encrypt: (plaintext) => invoke("crypto.encrypt", { plaintext }),
             decrypt: (ciphertext) => invoke("crypto.decrypt", { ciphertext }),
+            /** 跨平台无状态哈希/校验和（md5 / sha1 / sha256 / sha384 / sha512 / crc32），不依赖浏览器 Secure Context */
+            hash: (opts) => invoke("crypto.hash", opts),
+            /** 跨平台无状态 HMAC（md5 / sha1 / sha256 / sha384 / sha512），支持 hex / base64 / base64url 输出 */
+            hmac: (opts) => invoke("crypto.hmac", opts),
+        },
+        codec: {
+            /** 跨平台通用压缩（gzip / deflate / deflate-raw），不依赖 WebView CompressionStream */
+            compress: (opts) => invoke("codec.compress", opts),
+            /** 跨平台通用解压（gzip / deflate / deflate-raw，带 Zip Bomb 体积保护） */
+            decompress: (opts) => invoke("codec.decompress", opts),
         },
     };
 }

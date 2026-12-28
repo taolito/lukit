@@ -169,6 +169,15 @@ interface PendingSecretPrompt {
   placeholder: string;
 }
 
+/** 按插件 manifest 声明权限动态映射 iframe Permissions-Policy（最小权限原则） */
+function buildPluginIframeAllowPolicy(permissions: string[] | undefined): string | undefined {
+  if (!permissions || permissions.length === 0) return undefined;
+  const policies: string[] = [];
+  if (permissions.includes("clipboard.read")) policies.push("clipboard-read");
+  if (permissions.includes("clipboard.write")) policies.push("clipboard-write");
+  return policies.length > 0 ? policies.join("; ") : undefined;
+}
+
 export const PluginHostView = forwardRef<
   PluginHostViewHandle,
   PluginHostViewProps
@@ -960,6 +969,7 @@ export const PluginHostView = forwardRef<
         title={session.name}
         src={session.entryUrl}
         sandbox="allow-scripts allow-forms allow-same-origin allow-downloads"
+        allow={buildPluginIframeAllowPolicy(session.permissions)}
         onLoad={() => {
           loadedRef.current = true;
           if (activeRef.current) {

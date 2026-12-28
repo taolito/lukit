@@ -1,4 +1,13 @@
 import type {
+  CodecCompressOptions,
+  CodecDecompressOptions,
+  CodecTransformResult,
+  CryptoHashOptions,
+  CryptoHashResult,
+  CryptoHmacOptions,
+  CryptoHmacResult,
+} from "./codec_crypto";
+import type {
   CaptureRegion,
   ClipboardFileEntry,
   ClipboardHistoryItem,
@@ -520,6 +529,22 @@ export interface LukitPluginPermissionMap {
   "crypto.decrypt": {
     args: { ciphertext: string };
     result: { plaintext: string };
+  };
+  "crypto.hash": {
+    args: CryptoHashOptions;
+    result: CryptoHashResult;
+  };
+  "crypto.hmac": {
+    args: CryptoHmacOptions;
+    result: CryptoHmacResult;
+  };
+  "codec.compress": {
+    args: CodecCompressOptions;
+    result: CodecTransformResult;
+  };
+  "codec.decompress": {
+    args: CodecDecompressOptions;
+    result: CodecTransformResult;
   };
   "shell.exec": {
     args: { command: string; args?: string[] };

@@ -566,6 +566,159 @@ pub fn dispatch_plugin_action(
             let plaintext = decrypt_secret(paths, ciphertext)?;
             Ok(json!({ "plaintext": plaintext }))
         }
+        // 无状态跨平台哈希/校验和（不访问宿主主密钥，不依赖 WebView Secure Context）
+        "crypto.hash" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let algorithm = payload
+                .get("algorithm")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("crypto.hash 缺少字符串参数 algorithm".into())
+                })?;
+            let data = payload
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("crypto.hash 缺少字符串参数 data".into())
+                })?;
+            let input_encoding = payload
+                .get("inputEncoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("utf8");
+            let output_encoding = payload
+                .get("outputEncoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hex");
+            let input_bytes = super::codec_crypto::decode_input_bytes(data, input_encoding)?;
+            let (norm_algo, digest_bytes) =
+                super::codec_crypto::compute_hash(algorithm, &input_bytes)?;
+            let (norm_out, digest) =
+                super::codec_crypto::encode_output_bytes(&digest_bytes, output_encoding)?;
+            Ok(json!({
+                "digest": digest,
+                "algorithm": norm_algo,
+                "outputEncoding": norm_out,
+                "byteLength": digest_bytes.len(),
+            }))
+        }
+        // 无状态跨平台 HMAC（不访问宿主主密钥，不依赖 WebView Secure Context）
+        "crypto.hmac" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let algorithm = payload
+                .get("algorithm")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("crypto.hmac 缺少字符串参数 algorithm".into())
+                })?;
+            let data = payload
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("crypto.hmac 缺少字符串参数 data".into())
+                })?;
+            let key = payload
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("crypto.hmac 缺少字符串参数 key".into())
+                })?;
+            let input_encoding = payload
+                .get("inputEncoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("utf8");
+            let key_encoding = payload
+                .get("keyEncoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("utf8");
+            let output_encoding = payload
+                .get("outputEncoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hex");
+            let input_bytes = super::codec_crypto::decode_input_bytes(data, input_encoding)?;
+            let key_bytes = super::codec_crypto::decode_input_bytes(key, key_encoding)?;
+            let (norm_algo, mac_bytes) =
+                super::codec_crypto::compute_hmac(algorithm, &key_bytes, &input_bytes)?;
+            let (norm_out, mac) =
+                super::codec_crypto::encode_output_bytes(&mac_bytes, output_encoding)?;
+            Ok(json!({
+                "mac": mac,
+                "algorithm": norm_algo,
+                "outputEncoding": norm_out,
+                "byteLength": mac_bytes.len(),
+            }))
+        }
+        // 跨平台通用压缩原语（不依赖 WebView CompressionStream 支持）
+        "codec.compress" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let algorithm = payload
+                .get("algorithm")
+                .and_then(|v| v.as_str())
+                .unwrap_or("gzip");
+            let data = payload
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("codec.compress 缺少字符串参数 data".into())
+                })?;
+            let input_encoding = payload
+                .get("inputEncoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("utf8");
+            let output_encoding = payload
+                .get("outputEncoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("base64");
+            let level = payload
+                .get("level")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let input_bytes = super::codec_crypto::decode_input_bytes(data, input_encoding)?;
+            let (norm_algo, compressed) =
+                super::codec_crypto::compress_bytes(algorithm, &input_bytes, level)?;
+            let (norm_out, encoded) =
+                super::codec_crypto::encode_output_bytes(&compressed, output_encoding)?;
+            Ok(json!({
+                "data": encoded,
+                "algorithm": norm_algo,
+                "outputEncoding": norm_out,
+                "inputBytes": input_bytes.len(),
+                "outputBytes": compressed.len(),
+            }))
+        }
+        // 跨平台通用解压原语（带 Zip Bomb 体积保护）
+        "codec.decompress" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let algorithm = payload
+                .get("algorithm")
+                .and_then(|v| v.as_str())
+                .unwrap_or("gzip");
+            let data = payload
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    LukitError::InvalidPluginAction("codec.decompress 缺少字符串参数 data".into())
+                })?;
+            let input_encoding = payload
+                .get("inputEncoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("base64");
+            let output_encoding = payload
+                .get("outputEncoding")
+                .and_then(|v| v.as_str())
+                .unwrap_or("utf8");
+            let input_bytes = super::codec_crypto::decode_input_bytes(data, input_encoding)?;
+            let (norm_algo, decompressed) =
+                super::codec_crypto::decompress_bytes(algorithm, &input_bytes)?;
+            let (norm_out, encoded) =
+                super::codec_crypto::encode_output_bytes(&decompressed, output_encoding)?;
+            Ok(json!({
+                "data": encoded,
+                "algorithm": norm_algo,
+                "outputEncoding": norm_out,
+                "inputBytes": input_bytes.len(),
+                "outputBytes": decompressed.len(),
+            }))
+        }
         "shell.exec" => {
             verify_plugin_permission(paths, plugin_id, "shell.exec")?;
             let command = payload

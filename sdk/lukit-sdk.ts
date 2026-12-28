@@ -30,6 +30,10 @@ import type {
   ObserveAutoHeightOptions,
   OcrRecognizeOptions,
   CaptureRegion,
+  CodecCompressOptions,
+  CodecDecompressOptions,
+  CryptoHashOptions,
+  CryptoHmacOptions,
   OpenFileDialogOptions,
   OpenPluginWindowOptions,
   PickSavePathOptions,
@@ -1089,6 +1093,17 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     crypto: {
       encrypt: (plaintext: string) => invoke("crypto.encrypt", { plaintext }),
       decrypt: (ciphertext: string) => invoke("crypto.decrypt", { ciphertext }),
+      /** 跨平台无状态哈希/校验和（md5 / sha1 / sha256 / sha384 / sha512 / crc32），不依赖浏览器 Secure Context */
+      hash: (opts: CryptoHashOptions) => invoke("crypto.hash", opts),
+      /** 跨平台无状态 HMAC（md5 / sha1 / sha256 / sha384 / sha512），支持 hex / base64 / base64url 输出 */
+      hmac: (opts: CryptoHmacOptions) => invoke("crypto.hmac", opts),
+    },
+
+    codec: {
+      /** 跨平台通用压缩（gzip / deflate / deflate-raw），不依赖 WebView CompressionStream */
+      compress: (opts: CodecCompressOptions) => invoke("codec.compress", opts),
+      /** 跨平台通用解压（gzip / deflate / deflate-raw，带 Zip Bomb 体积保护） */
+      decompress: (opts: CodecDecompressOptions) => invoke("codec.decompress", opts),
     },
   };
 }

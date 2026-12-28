@@ -2,8 +2,13 @@ name: Publish Lukit Plugin SDK
 
 on:
   push:
+    branches:
+      - "main"
+    paths:
+      - "sdk/package.json"
     tags:
       - "sdk-v*"
+      - "v*"
   workflow_dispatch:
     inputs:
       version:
@@ -42,7 +47,7 @@ jobs:
         shell: bash
         run: |
           PKG_VERSION=$(node -p "require('./sdk/package.json').version")
-          if [[ "${{ github.event_name }}" == "push" ]]; then
+          if [[ "${{ github.event_name }}" == "push" && "${GITHUB_REF}" == refs/tags/sdk-v* ]]; then
             TAG_VERSION="${GITHUB_REF_NAME#sdk-v}"
             if [[ "$TAG_VERSION" != "$PKG_VERSION" ]]; then
               echo "Syncing sdk/package.json version from $PKG_VERSION to tag version $TAG_VERSION"
@@ -57,10 +62,22 @@ jobs:
           echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
           echo "Resolved @taolito/lukit-plugin-sdk version: $PKG_VERSION"
 
+          # 幂等检查：若 npm 公共源已存在该版本则跳过发布，避免 main / v* tag 重复触发报错
+          if [[ "${{ inputs.dry_run }}" != "true" ]]; then
+            if npm view "@taolito/lukit-plugin-sdk@${PKG_VERSION}" version >/dev/null 2>&1; then
+              echo "already_published=true" >> "$GITHUB_OUTPUT"
+              echo "Version ${PKG_VERSION} is already published on npm; skipping publish."
+            else
+              echo "already_published=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build @taolito/lukit-plugin-sdk
         run: |
-          npx tsc -p sdk/tsconfig.json
-          ls -la sdk/dist/
+          npm --prefix sdk run build
+          ls -la sdk/dist/ sdk/lukit-sdk.js
 
       - name: Smoke test ESM export and scaffolding CLI
         run: |
@@ -81,7 +98,7 @@ jobs:
         run: npm publish --access public --dry-run
 
       - name: Publish @taolito/lukit-plugin-sdk to npm
-        if: ${{ inputs.dry_run != true }}
+        if: ${{ inputs.dry_run != true && steps.version.outputs.already_published != 'true' }}
         working-directory: sdk
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

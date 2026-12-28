@@ -1,5 +1,6 @@
 pub mod ocr;
 mod attachment;
+mod codec_crypto;
 mod dispatch_async;
 mod dispatch_sync;
 mod http;
