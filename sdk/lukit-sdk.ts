@@ -48,6 +48,7 @@ import type {
   SaveFileDialogOptions,
   ScreenCaptureOptions,
   SecretRequestInputOptions,
+  SelectionReadOptions,
   SetHostHeightOptions,
   SetHostInputOptions,
   ShortcutOpenMode,
@@ -740,6 +741,11 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       trayMenuClickListeners.clear();
       displayChangeListeners.clear();
       powerEventListeners.clear();
+    },
+
+    selection: {
+      /** 读取当前前台应用所选中的文本（需声明 `selection.read` 权限） */
+      read: (opts?: SelectionReadOptions) => invoke("selection.read", opts),
     },
 
     clipboard: {
