@@ -1,9 +1,11 @@
+mod file_associations;
 mod plugins;
 mod runtimes;
 mod search;
 mod shortcuts;
 mod system_sync;
 
+pub use file_associations::*;
 pub use plugins::*;
 pub use runtimes::*;
 pub use search::*;
