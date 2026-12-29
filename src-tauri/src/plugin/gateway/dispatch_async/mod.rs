@@ -1,5 +1,6 @@
 mod clipboard;
 mod fs;
+mod media_fs;
 mod screen_ocr;
 mod selection;
 mod shortcuts_tray;
@@ -50,6 +51,13 @@ pub async fn dispatch_plugin_action_async(
         | "window.getLayout"
         | "window.openMain"
         | "window.hideAndPaste"
+        | "window.setFullscreen"
+        | "window.isFullscreen"
+        | "window.maximize"
+        | "window.unmaximize"
+        | "window.isMaximized"
+        | "window.minimize"
+        | "window.setTitle"
         | "theme.get" => window::handle(app, paths, plugin_id, action, payload).await,
         "shortcuts.list"
         | "shortcuts.bind"
@@ -86,6 +94,10 @@ pub async fn dispatch_plugin_action_async(
         | "screen.listWindows"
         | "screen.inspectElementAt"
         | "screen.getUiTreeSnapshot"
+        | "ui.inspectAt"
+        | "ui.probeSnapshot"
+        | "ui.hitTest"
+        | "ui.clearSnapshot"
         | "ocr.getCapabilities"
         | "ocr.recognize"
         | "input.sendWheel" => screen_ocr::handle(app, paths, plugin_id, action, payload).await,
@@ -96,6 +108,27 @@ pub async fn dispatch_plugin_action_async(
         | "fs.listAuthorizedDirs"
         | "fs.revokeDirectory"
         | "fs.writeAuthorizedFile" => fs::handle(paths, plugin_id, action, payload).await,
+        "dialog.openFile"
+        | "media.getUrls"
+        | "fs.grantSiblingScope"
+        | "fs.listDir"
+        | "fs.watchDir"
+        | "fs.unwatchDir"
+        | "fs.trashFile"
+        | "fs.renameFile"
+        | "fs.copyFile"
+        | "fs.moveFile"
+        | "image.getMetadata"
+        | "image.save"
+        | "shell.showFileProperties"
+        | "shell.openWith"
+        | "system.setWallpaper"
+        | "fileAssociations.getStatus"
+        | "fileAssociations.register"
+        | "fileAssociations.unregister"
+        | "fileAssociations.openDefaultApps" => {
+            media_fs::handle(app, paths, plugin_id, action, payload).await
+        }
         "sidecar.spawn" | "sidecar.ensure" | "sidecar.send" | "sidecar.kill" | "sidecar.list" => {
             sidecar::handle(app, paths, plugin_id, action, payload).await
         }

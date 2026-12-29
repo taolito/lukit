@@ -13,7 +13,7 @@ use super::super::ocr;
 use super::super::system_io::{
     attach_encoded_image, capture_screen_png_bytes, capture_screen_raw_rgba_bytes,
     capture_ui_tree_snapshot, decode_png_bytes_to_rgba, hide_windows_on_main_thread_sync,
-    inspect_element_at, list_desktop_windows, parse_capture_format, parse_capture_region,
+    clear_ui_snapshot, hit_test_snapshot, inspect_element_at, list_desktop_windows, probe_element_at_latest, store_ui_snapshot, parse_capture_format, parse_capture_region,
     InspectElementOptions,
     parse_frame_crop_region, parse_image_encoding, parse_png_compression, resolve_frame_rgba,
     simulate_mouse_wheel, strip_base64_prefix, CaptureFormat, CaptureRegion, ImageEncoding,
@@ -172,6 +172,43 @@ pub(super) async fn handle(
             };
 
             let app_for_cap = app.clone();
+            let include_initial_element = payload
+                .get("includeInitialElement")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let preload_ui_snapshot = payload
+                .get("preloadUiSnapshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let initial_cursor = snapshot.cursor;
+            let initial_viewport = snapshot.virtual_bounds;
+
+            // P0-1: 在抓屏的同一时刻并行探测初始光标最深层元素（此时无全屏遮罩遮挡，一步命中）
+            let initial_elem_handle = if include_initial_element {
+                initial_cursor.map(|(cx, cy)| {
+                    let elem_opts = InspectElementOptions {
+                        include_ancestors: payload.get("includeAncestors").and_then(|v| v.as_bool()).unwrap_or(false),
+                        include_siblings: payload.get("includeSiblings").and_then(|v| v.as_bool()).unwrap_or(false),
+                        ..Default::default()
+                    };
+                    tauri::async_runtime::spawn_blocking(move || {
+                        probe_element_at_latest(cx, cy, elem_opts)
+                    })
+                })
+            } else {
+                None
+            };
+
+            // P1: 可选后台预热内存空间索引，供遮罩显示后鼠标移动微秒级 hit-test
+            if preload_ui_snapshot {
+                let pid_snap = plugin_id.to_string();
+                let snap_opts = UiTreeSnapshotOptions::default();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let snap = capture_ui_tree_snapshot(&snap_opts, initial_viewport);
+                    let _ = store_ui_snapshot(&pid_snap, snap);
+                });
+            }
+
             let result = tauri::async_runtime::spawn_blocking(move || {
                 if was_visible {
                     // 仅当隐藏前确实可见时才轮询等待窗口隐藏完成，并留出极短合成器刷新余量（默认 40ms，替代硬编码 160ms）
@@ -257,6 +294,22 @@ pub(super) async fn handle(
                 obj.insert("frameTotalBytes".into(), json!(total_bytes));
             } else {
                 attach_encoded_image(&mut obj, mime, &cap_bytes, encoding);
+            }
+            if let Some(handle) = initial_elem_handle {
+                if let Ok(elem_opt) = handle.await {
+                    obj.insert("initialElement".into(), json!(elem_opt));
+                }
+            }
+            if include_initial_element {
+                obj.insert(
+                    "cursor".into(),
+                    initial_cursor
+                        .map(|(cx, cy)| json!({ "x": cx, "y": cy }))
+                        .unwrap_or(Value::Null),
+                );
+            }
+            if preload_ui_snapshot {
+                obj.insert("uiSnapshotPreloading".into(), json!(true));
             }
             Ok(Value::Object(obj))
         }
@@ -376,10 +429,19 @@ pub(super) async fn handle(
                 as i32;
             let opts: InspectElementOptions =
                 serde_json::from_value(payload.clone()).unwrap_or_default();
-            let element =
-                tauri::async_runtime::spawn_blocking(move || inspect_element_at(x, y, &opts))
-                    .await
-                    .map_err(|e| LukitError::InvalidPluginAction(format!("元素探测任务异常：{e}")))?;
+            let latest_wins = payload
+                .get("latestWins")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let element = tauri::async_runtime::spawn_blocking(move || {
+                if latest_wins {
+                    probe_element_at_latest(x, y, opts)
+                } else {
+                    inspect_element_at(x, y, &opts)
+                }
+            })
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("元素探测任务异常：{e}")))?;
             Ok(json!({ "element": element }))
         }
         "screen.getUiTreeSnapshot" => {
@@ -393,6 +455,119 @@ pub(super) async fn handle(
             .await
             .map_err(|e| LukitError::InvalidPluginAction(format!("UI 树快照采集任务异常：{e}")))?;
             Ok(serde_json::to_value(snapshot)?)
+        }
+        "ui.inspectAt" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            let x = payload
+                .get("x")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| LukitError::InvalidPluginAction("ui.inspectAt 缺少坐标 x".into()))?
+                as i32;
+            let y = payload
+                .get("y")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| LukitError::InvalidPluginAction("ui.inspectAt 缺少坐标 y".into()))?
+                as i32;
+            let opts: InspectElementOptions =
+                serde_json::from_value(payload.clone()).unwrap_or_default();
+            let element = tauri::async_runtime::spawn_blocking(move || {
+                probe_element_at_latest(x, y, opts)
+            })
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("UI 探测任务异常：{e}")))?;
+            Ok(json!({ "element": element, "source": "uia" }))
+        }
+        "ui.probeSnapshot" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            let opts: UiTreeSnapshotOptions =
+                serde_json::from_value(payload.clone()).unwrap_or_default();
+            let include_nodes = payload
+                .get("includeNodes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let default_viewport = window::list_displays_snapshot(app).virtual_bounds;
+            let pid_owned = plugin_id.to_string();
+            let (meta, raw_opt) = tauri::async_runtime::spawn_blocking(move || {
+                let snap = capture_ui_tree_snapshot(&opts, default_viewport);
+                let raw = if include_nodes {
+                    Some(snap.clone())
+                } else {
+                    None
+                };
+                let meta = store_ui_snapshot(&pid_owned, snap);
+                (meta, raw)
+            })
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("UI 快照索引异常：{e}")))?;
+            let mut out = json!({
+                "snapshotId": meta.snapshot_id,
+                "nodeCount": meta.node_count,
+                "windowCount": meta.window_count,
+                "elapsedMs": meta.elapsed_ms,
+                "source": meta.source,
+                "truncated": meta.truncated,
+            });
+            if let Some(raw) = raw_opt {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("snapshot".into(), serde_json::to_value(raw)?);
+                }
+            }
+            Ok(out)
+        }
+        "ui.hitTest" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            let x = payload
+                .get("x")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| LukitError::InvalidPluginAction("ui.hitTest 缺少坐标 x".into()))?
+                as i32;
+            let y = payload
+                .get("y")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| LukitError::InvalidPluginAction("ui.hitTest 缺少坐标 y".into()))?
+                as i32;
+            let include_ancestors = payload
+                .get("includeAncestors")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let max_ancestors = payload
+                .get("maxAncestors")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(6)
+                .clamp(0, 16) as usize;
+            let fallback_to_uia = payload
+                .get("fallbackToUia")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            if let Some((snap_id, elem)) =
+                hit_test_snapshot(plugin_id, x, y, include_ancestors, max_ancestors)
+            {
+                return Ok(json!({
+                    "element": elem,
+                    "source": "snapshot",
+                    "snapshotId": snap_id,
+                }));
+            }
+            if fallback_to_uia {
+                let opts: InspectElementOptions =
+                    serde_json::from_value(payload.clone()).unwrap_or_default();
+                let elem = tauri::async_runtime::spawn_blocking(move || {
+                    probe_element_at_latest(x, y, opts)
+                })
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("UI 回退探测异常：{e}")))?;
+                return Ok(json!({
+                    "element": elem,
+                    "source": "uia",
+                }));
+            }
+            Ok(json!({ "element": Value::Null, "source": "miss" }))
+        }
+        "ui.clearSnapshot" => {
+            verify_plugin_permission(paths, plugin_id, "screen.capture")?;
+            clear_ui_snapshot(plugin_id);
+            Ok(json!({ "ok": true }))
         }
         "ocr.getCapabilities" => {
             verify_plugin_permission(paths, plugin_id, "ocr.read")?;
@@ -443,6 +618,27 @@ pub(super) async fn handle(
                 .filter(|s| !s.is_empty())
             {
                 resolve_frame_rgba(plugin_id, frame_id, crop_region)?
+            } else if let Some(file_path_raw) = payload
+                .get("filePath")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let canonical = super::super::media_scope::verify_path_authorized(plugin_id, file_path_raw)?;
+                let (dw, dh, drgba) = super::super::system_io::decode_image_file_to_rgba(&canonical)?;
+                if let Some(r) = crop_region {
+                    super::super::system_io::transform_rgba(
+                        dw,
+                        dh,
+                        &drgba,
+                        0,
+                        false,
+                        false,
+                        Some((r.x.max(0) as u32, r.y.max(0) as u32, r.width, r.height)),
+                    )
+                } else {
+                    (dw, dh, drgba)
+                }
             } else if let Some(blob_key) = payload
                 .get("blobKey")
                 .and_then(|v| v.as_str())
@@ -469,7 +665,7 @@ pub(super) async fn handle(
                 decode_png_bytes_to_rgba(&bytes)?
             } else {
                 return Err(LukitError::InvalidPluginAction(
-                    "ocr.recognize 必须传入 frameId、blobKey、base64 或 dataUrl 之一".into(),
+                    "ocr.recognize 必须传入 frameId、filePath、blobKey、base64 或 dataUrl 之一".into(),
                 ));
             };
 
