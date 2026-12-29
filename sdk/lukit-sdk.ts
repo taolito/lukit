@@ -57,11 +57,43 @@ import type {
   StandaloneWindowContext,
   ThemeInfo,
   TrayMenuClickEvent,
+  UiProbeHitTestOptions,
   UiTreeSnapshotOptions,
   WindowBoundsChangeEvent,
   WriteAuthorizedFileOptions,
   WriteSaveTargetOptions
 } from "./src/types/index";
+
+
+export interface LukitMediaFileItem {
+  path: string;
+  name: string;
+  ext: string;
+  dir: string;
+  token?: string | null;
+  fileUrl?: string | null;
+  thumbUrl?: string | null;
+}
+
+export interface LukitOpenFilesEvent {
+  pluginId: string;
+  featureCode?: string | null;
+  files: LukitMediaFileItem[];
+}
+
+export interface LukitFileDropEvent {
+  pluginId: string;
+  position?: { x: number; y: number };
+  files: LukitMediaFileItem[];
+}
+
+export interface LukitFsDirChangedEvent {
+  dir: string;
+  pluginId?: string;
+  added?: string[];
+  removed?: string[];
+  modified?: string[];
+}
 
 export const LUKIT_PROTOCOL_VERSION = 2 as const;
 
@@ -580,6 +612,70 @@ export function createLukitClient(options: LukitClientOptions = {}) {
     },
 
     /** 订阅同插件其他独立窗口通过 window.postMessage 发来的点对点消息 */
+
+    /** 订阅外部双击/“打开方式”传入的已授权文件列表（热复用窗口触发；冷启动通过 onEnter params 传入） */
+    onOpenFiles(listener: (event: LukitOpenFilesEvent) => void): () => void {
+      const onMsg = (ev: MessageEvent) => {
+        if (ev.data && typeof ev.data === "object" && ev.data.type === "lukit://open-files") {
+          listener(ev.data.payload ?? ev.data);
+        }
+      };
+      window.addEventListener("message", onMsg);
+      let unlistenTauri: (() => void) | null = null;
+      const tauriListen = (window as unknown as { __TAURI__?: { event?: { listen?: (name: string, cb: (e: { payload: LukitOpenFilesEvent }) => void) => Promise<() => void> } } }).__TAURI__?.event?.listen;
+      if (typeof tauriListen === "function") {
+        tauriListen("lukit://open-files", (e) => listener(e.payload)).then((fn) => {
+          unlistenTauri = fn;
+        }).catch(() => {});
+      }
+      return () => {
+        window.removeEventListener("message", onMsg);
+        if (unlistenTauri) unlistenTauri();
+      };
+    },
+
+    /** 订阅窗口原生文件拖放事件（宿主自动授予拖入文件同级目录作用域并生成 lukitmedia:// URL） */
+    onFileDrop(listener: (event: LukitFileDropEvent) => void): () => void {
+      const onMsg = (ev: MessageEvent) => {
+        if (ev.data && typeof ev.data === "object" && ev.data.type === "lukit://file-drop") {
+          listener(ev.data.payload ?? ev.data);
+        }
+      };
+      window.addEventListener("message", onMsg);
+      let unlistenTauri: (() => void) | null = null;
+      const tauriListen = (window as unknown as { __TAURI__?: { event?: { listen?: (name: string, cb: (e: { payload: LukitFileDropEvent }) => void) => Promise<() => void> } } }).__TAURI__?.event?.listen;
+      if (typeof tauriListen === "function") {
+        tauriListen("lukit://file-drop", (e) => listener(e.payload)).then((fn) => {
+          unlistenTauri = fn;
+        }).catch(() => {});
+      }
+      return () => {
+        window.removeEventListener("message", onMsg);
+        if (unlistenTauri) unlistenTauri();
+      };
+    },
+
+    /** 订阅 fs.watchDir 目录变更事件 */
+    onFsDirChanged(listener: (event: LukitFsDirChangedEvent) => void): () => void {
+      const onMsg = (ev: MessageEvent) => {
+        if (ev.data && typeof ev.data === "object" && ev.data.type === "lukit://fs-dir-changed") {
+          listener(ev.data.payload ?? ev.data);
+        }
+      };
+      window.addEventListener("message", onMsg);
+      let unlistenTauri: (() => void) | null = null;
+      const tauriListen = (window as unknown as { __TAURI__?: { event?: { listen?: (name: string, cb: (e: { payload: LukitFsDirChangedEvent }) => void) => Promise<() => void> } } }).__TAURI__?.event?.listen;
+      if (typeof tauriListen === "function") {
+        tauriListen("lukit://fs-dir-changed", (e) => listener(e.payload)).then((fn) => {
+          unlistenTauri = fn;
+        }).catch(() => {});
+      }
+      return () => {
+        window.removeEventListener("message", onMsg);
+        if (unlistenTauri) unlistenTauri();
+      };
+    },
+
     onWindowMessage(listener: (event: PluginWindowMessageEvent) => void): () => void {
       windowMessageListeners.add(listener);
       return () => windowMessageListeners.delete(listener);
@@ -806,6 +902,10 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       openExternal: (url: string) => invoke("shell.openExternal", { url }),
       revealInExplorer: (path: string) =>
         invoke("shell.revealInExplorer", { path }),
+      showFileProperties: (filePath: string) =>
+        invoke("shell.showFileProperties", { filePath }),
+      openWith: (filePath: string) =>
+        invoke("shell.openWith", { filePath }),
       exec: (command: string, args?: string[]) =>
         invoke("shell.exec", { command, args }),
     },
@@ -839,6 +939,20 @@ export function createLukitClient(options: LukitClientOptions = {}) {
       open: (opts?: OpenPluginWindowOptions) => invoke("window.open", opts),
       prewarm: (opts?: OpenPluginWindowOptions) => invoke("window.prewarm", opts),
       close: (label?: string) => invoke("window.close", label ? { label } : {}),
+      setFullscreen: (fullscreen: boolean, label?: string) =>
+        invoke("window.setFullscreen", label ? { fullscreen, label } : { fullscreen }),
+      isFullscreen: (label?: string) =>
+        invoke("window.isFullscreen", label ? { label } : {}),
+      maximize: (label?: string) =>
+        invoke("window.maximize", label ? { label } : {}),
+      unmaximize: (label?: string) =>
+        invoke("window.unmaximize", label ? { label } : {}),
+      isMaximized: (label?: string) =>
+        invoke("window.isMaximized", label ? { label } : {}),
+      minimize: (label?: string) =>
+        invoke("window.minimize", label ? { label } : {}),
+      setTitle: (title: string, label?: string) =>
+        invoke("window.setTitle", label ? { title, label } : { title }),
       setBounds: (bounds: {
         label?: string;
         x?: number;
@@ -997,7 +1111,20 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         invoke("screen.getUiTreeSnapshot", opts ?? {}),
     },
 
+    /** 通用宿主 UI 探测服务（常驻 UIA 线程 latest-wins + 内存空间索引 hit-test，需 screen.capture 权限） */
+    uiProbe: {
+      inspectAt: (x: number, y: number, opts?: InspectElementOptions) =>
+        invoke("ui.inspectAt", { x, y, ...(opts ?? {}) }),
+      probeSnapshot: (opts?: UiTreeSnapshotOptions & { includeNodes?: boolean }) =>
+        invoke("ui.probeSnapshot", opts ?? {}),
+      hitTest: (x: number, y: number, opts?: UiProbeHitTestOptions) =>
+        invoke("ui.hitTest", { x, y, ...(opts ?? {}) }),
+      clearSnapshot: () => invoke("ui.clearSnapshot", {}),
+    },
+
     system: {
+      setWallpaper: (filePath: string, fitMode?: "fill" | "fit" | "stretch" | "tile" | "center") =>
+        invoke("system.setWallpaper", fitMode ? { filePath, fitMode } : { filePath }),
       getFullscreenState: () => invoke("system.getFullscreenState"),
       getTaskbarAppearance: () => invoke("system.getTaskbarAppearance"),
       getPrivilegeStatus: () => invoke("system.getPrivilegeStatus"),
@@ -1072,6 +1199,43 @@ export function createLukitClient(options: LukitClientOptions = {}) {
         invoke("fs.revokeDirectory", { dirId }),
       writeAuthorizedFile: (opts: WriteAuthorizedFileOptions) =>
         invoke("fs.writeAuthorizedFile", opts),
+      grantSiblingScope: (filePath: string, thumbWidth?: number) =>
+        invoke("fs.grantSiblingScope", thumbWidth ? { filePath, thumbWidth } : { filePath }),
+      listDir: (opts: LukitPluginPermissionMap["fs.listDir"]["args"]) =>
+        invoke("fs.listDir", opts),
+      watchDir: (dirPath: string, extensions?: string[]) =>
+        invoke("fs.watchDir", extensions ? { dirPath, extensions } : { dirPath }),
+      unwatchDir: (dirPath?: string) =>
+        invoke("fs.unwatchDir", dirPath ? { dirPath } : {}),
+      trashFile: (filePath: string) =>
+        invoke("fs.trashFile", { filePath }),
+      renameFile: (filePath: string, newName: string) =>
+        invoke("fs.renameFile", { filePath, newName }),
+      copyFile: (srcPath: string, destPath: string, overwrite?: boolean) =>
+        invoke("fs.copyFile", { srcPath, destPath, overwrite }),
+      moveFile: (srcPath: string, destPath: string, overwrite?: boolean) =>
+        invoke("fs.moveFile", { srcPath, destPath, overwrite }),
+    },
+
+    media: {
+      getUrls: (filePath: string, thumbWidth?: number) =>
+        invoke("media.getUrls", thumbWidth ? { filePath, thumbWidth } : { filePath }),
+    },
+
+    image: {
+      getMetadata: (filePath: string) =>
+        invoke("image.getMetadata", { filePath }),
+      save: (opts: LukitPluginPermissionMap["image.save"]["args"]) =>
+        invoke("image.save", opts),
+    },
+
+
+    fileAssociations: {
+      getStatus: () => invoke("fileAssociations.getStatus", {}),
+      register: (extensions?: string[]) =>
+        invoke("fileAssociations.register", extensions ? { extensions } : {}),
+      unregister: () => invoke("fileAssociations.unregister", {}),
+      openDefaultApps: () => invoke("fileAssociations.openDefaultApps", {}),
     },
 
     sync: {
