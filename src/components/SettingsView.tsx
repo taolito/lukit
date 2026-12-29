@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   Cloud,
   FileCode2,
+  FileType,
   Info,
   Keyboard,
   Palette,
@@ -42,6 +43,7 @@ import { BehaviorSection } from "./settings/BehaviorSection";
 import { RuntimesSection } from "./settings/RuntimesSection";
 import { SyncSection } from "./settings/SyncSection";
 import { ShortcutsSection } from "./settings/ShortcutsSection";
+import { FileAssociationsSection } from "./settings/FileAssociationsSection";
 import { AboutSection, ConfigSection } from "./settings/AboutAndConfigSections";
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -832,6 +834,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
           <button
             type="button"
+            className={`win-nav-item ${section === "fileAssociations" ? "is-active" : ""}`}
+            onClick={() => setSection("fileAssociations")}
+          >
+            <FileType size={15} />
+            <span>文件关联</span>
+          </button>
+          <button
+            type="button"
             className={`win-nav-item ${section === "shortcuts" ? "is-active" : ""}`}
             onClick={() => setSection("shortcuts")}
           >
@@ -893,6 +903,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             handleDeleteRegexRule={handleDeleteRegexRule}
           />
         )}
+
+        {section === "fileAssociations" && <FileAssociationsSection />}
 
         {section === "runtimes" && (
           <RuntimesSection

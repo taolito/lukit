@@ -6,6 +6,7 @@ export type SettingsSection =
   | "runtimes"
   | "sync"
   | "config"
+  | "fileAssociations"
   | "shortcuts"
   | "about";
 
@@ -20,6 +21,10 @@ export interface SettingsViewProps {
 }
 
 export const KEYWORD_ROUTES: Array<{ section: SettingsSection; keywords: string[] }> = [
+  {
+    section: "fileAssociations",
+    keywords: ["文件关联", "默认打开", "默认应用", "打开方式", "扩展名", "仲裁", "file association"],
+  },
   {
     section: "appearance",
     keywords: [

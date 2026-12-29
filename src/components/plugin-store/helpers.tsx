@@ -610,3 +610,4 @@ export const PluginIconView: React.FC<{
   }
   return <FluentIcon kind={fallbackKind} size={size} />;
 };
+
