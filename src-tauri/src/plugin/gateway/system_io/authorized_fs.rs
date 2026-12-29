@@ -142,6 +142,7 @@ pub(in crate::plugin::gateway) fn register_authorized_dir(
         .to_string();
     let mut items = list_authorized_dirs(paths, plugin_id)?;
     if let Some(existing) = items.iter().find(|i| i.path == path_str) {
+        let _ = crate::plugin::gateway::media_scope::grant_dir(plugin_id, &canonical);
         return Ok(existing.clone());
     }
     let ts = SystemTime::now()
@@ -160,6 +161,7 @@ pub(in crate::plugin::gateway) fn register_authorized_dir(
         items.drain(0..excess);
     }
     save_authorized_dirs(paths, plugin_id, &items)?;
+    let _ = crate::plugin::gateway::media_scope::grant_dir(plugin_id, &canonical);
     Ok(entry)
 }
 
@@ -169,11 +171,19 @@ pub(in crate::plugin::gateway) fn revoke_authorized_dir(
     dir_id: &str,
 ) -> LukitResult<bool> {
     let mut items = list_authorized_dirs(paths, plugin_id)?;
+    let removed_paths: Vec<String> = items
+        .iter()
+        .filter(|i| i.dir_id == dir_id)
+        .map(|i| i.path.clone())
+        .collect();
     let before = items.len();
     items.retain(|i| i.dir_id != dir_id);
     let removed = items.len() < before;
     if removed {
         save_authorized_dirs(paths, plugin_id, &items)?;
+        for p in removed_paths {
+            crate::plugin::gateway::media_scope::revoke_dir(plugin_id, Path::new(&p));
+        }
     }
     Ok(removed)
 }

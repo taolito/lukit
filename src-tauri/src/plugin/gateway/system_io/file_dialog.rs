@@ -408,3 +408,118 @@ pub(in crate::plugin::gateway) fn pick_directory(title: Option<&str>) -> LukitRe
     #[allow(unreachable_code)]
     Ok(None)
 }
+
+
+/// 多选打开文件对话框（`multiple = false` 时退化为单文件选择）
+pub(crate) fn pick_open_files(
+    title: Option<&str>,
+    filters: &[FileDialogFilter],
+    multiple: bool,
+) -> LukitResult<Vec<PathBuf>> {
+    if !multiple {
+        return Ok(pick_open_file(title, filters)?.into_iter().collect());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+            OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+        let _modal_guard = crate::window::enter_modal_dialog();
+        let mut buffer = vec![0u16; 65536];
+        let filter_w = build_win_filter(filters);
+        let title_w = title.map(to_wide_null);
+        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = crate::window::active_dialog_owner_hwnd();
+        ofn.lpstrFilter = filter_w.as_ptr();
+        ofn.lpstrFile = buffer.as_mut_ptr();
+        ofn.nMaxFile = buffer.len() as u32;
+        ofn.lpstrTitle = title_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        ofn.Flags = OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_ALLOWMULTISELECT
+            | OFN_EXPLORER;
+        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+            return Ok(Vec::new());
+        }
+        // Windows 多选返回双 null 结尾的列表：若仅 1 个文件则直接是完整路径；否则第 1 项为目录，后续为文件名
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        while start < buffer.len() {
+            if buffer[start] == 0 {
+                break;
+            }
+            let rel_end = buffer[start..].iter().position(|&c| c == 0).unwrap_or(0);
+            parts.push(String::from_utf16_lossy(&buffer[start..start + rel_end]));
+            start += rel_end + 1;
+        }
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if parts.len() == 1 {
+            return Ok(vec![PathBuf::from(&parts[0])]);
+        }
+        let dir = PathBuf::from(&parts[0]);
+        return Ok(parts[1..].iter().map(|name| dir.join(name)).collect());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _modal_guard = crate::window::enter_modal_dialog();
+        let prompt = title.unwrap_or("选择文件").replace('"', "\\\"");
+        let script = format!(
+            r#"set picked to choose file with prompt "{prompt}" with multiple selections allowed
+set out to ""
+repeat with f in picked
+  set out to out & POSIX path of f & linefeed
+end repeat
+return out"#
+        );
+        let out = Command::new("osascript").args(["-e", &script]).output()?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        return Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _modal_guard = crate::window::enter_modal_dialog();
+        let mut cmd = Command::new("zenity");
+        cmd.args(["--file-selection", "--multiple", "--separator=\n"]);
+        if let Some(t) = title {
+            cmd.arg(format!("--title={t}"));
+        }
+        for f in filters {
+            let pats = f
+                .extensions
+                .iter()
+                .map(|e| format!("*.{e}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            cmd.arg(format!("--file-filter={} | {}", f.name, pats));
+        }
+        let out = cmd.output().map_err(|_| {
+            LukitError::InvalidPluginAction("Linux 文件选择框需要安装 zenity".into())
+        })?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        return Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (title, filters);
+        Ok(Vec::new())
+    }
+}

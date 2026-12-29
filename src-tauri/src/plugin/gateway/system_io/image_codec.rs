@@ -338,6 +338,253 @@ pub(in crate::plugin::gateway) fn strip_base64_prefix(raw: &str) -> &str {
     }
 }
 
+
+/// 跨平台读取图片文件并解码为 RGBA8（Windows 优先使用 WIC 支持 JPEG/PNG/WebP/GIF/BMP/TIFF/HEIC/RAW，其他平台回退 PNG）
+pub fn decode_image_file_to_rgba(path: &std::path::Path) -> LukitResult<(u32, u32, Vec<u8>)> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("读取图片文件失败：{e}")))?;
+    decode_image_bytes_to_rgba(&bytes)
+}
+
+pub fn decode_image_bytes_to_rgba(bytes: &[u8]) -> LukitResult<(u32, u32, Vec<u8>)> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(res) = decode_image_bytes_wic_to_rgba(bytes) {
+            return Ok(res);
+        }
+    }
+    decode_png_bytes_to_rgba(bytes)
+}
+
+#[cfg(target_os = "windows")]
+fn decode_image_bytes_wic_to_rgba(bytes: &[u8]) -> LukitResult<(u32, u32, Vec<u8>)> {
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, ColorManagementMode,
+        ExifOrientationMode,
+    };
+    use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+
+    let stream = InMemoryRandomAccessStream::new()
+        .map_err(|e| LukitError::InvalidPluginAction(format!("创建内存流失败：{e}")))?;
+    let writer = DataWriter::CreateDataWriter(&stream)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("创建 DataWriter 失败：{e}")))?;
+    writer
+        .WriteBytes(bytes)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("写入图片字节失败：{e}")))?;
+    writer
+        .StoreAsync()
+        .and_then(|op| op.join())
+        .map_err(|e| LukitError::InvalidPluginAction(format!("提交图片字节失败：{e}")))?;
+    writer
+        .FlushAsync()
+        .and_then(|op| op.join())
+        .map_err(|e| LukitError::InvalidPluginAction(format!("刷新图片流失败：{e}")))?;
+    let _ = writer.DetachStream();
+    stream
+        .Seek(0)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("重置流游标失败：{e}")))?;
+
+    let decoder = BitmapDecoder::CreateAsync(&stream)
+        .and_then(|op| op.join())
+        .map_err(|e| LukitError::InvalidPluginAction(format!("WIC 解码器初始化失败：{e}")))?;
+    let width = decoder
+        .OrientedPixelWidth()
+        .map_err(|e| LukitError::InvalidPluginAction(format!("获取图片宽度失败：{e}")))?;
+    let height = decoder
+        .OrientedPixelHeight()
+        .map_err(|e| LukitError::InvalidPluginAction(format!("获取图片高度失败：{e}")))?;
+    let pixel_data = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Rgba8,
+            BitmapAlphaMode::Straight,
+            &windows::Graphics::Imaging::BitmapTransform::new()
+                .map_err(|e| LukitError::InvalidPluginAction(format!("创建 Transform 失败：{e}")))?,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::ColorManageToSRgb,
+        )
+        .and_then(|op| op.join())
+        .map_err(|e| LukitError::InvalidPluginAction(format!("WIC 提取像素失败：{e}")))?;
+    let rgba = pixel_data
+        .DetachPixelData()
+        .map_err(|e| LukitError::InvalidPluginAction(format!("读取像素数组失败：{e}")))?;
+    Ok((width, height, rgba.to_vec()))
+}
+
+/// 纯 Rust 像素级裁剪、旋转（90° 步进）与水平/垂直翻转
+pub fn transform_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    rotate_deg: i32,
+    flip_h: bool,
+    flip_v: bool,
+    crop: Option<(u32, u32, u32, u32)>,
+) -> (u32, u32, Vec<u8>) {
+    let (mut cw, mut ch, mut buf) = if let Some((cx, cy, rw, rh)) = crop {
+        let sx = cx.min(width.saturating_sub(1));
+        let sy = cy.min(height.saturating_sub(1));
+        let ew = rw.min(width.saturating_sub(sx)).max(1);
+        let eh = rh.min(height.saturating_sub(sy)).max(1);
+        let mut out = vec![0u8; (ew as usize) * (eh as usize) * 4];
+        for y in 0..eh {
+            let src_start = (((sy + y) as usize) * (width as usize) + (sx as usize)) * 4;
+            let dst_start = (y as usize) * (ew as usize) * 4;
+            let row_len = (ew as usize) * 4;
+            if src_start + row_len <= rgba.len() {
+                out[dst_start..dst_start + row_len]
+                    .copy_from_slice(&rgba[src_start..src_start + row_len]);
+            }
+        }
+        (ew, eh, out)
+    } else {
+        (width, height, rgba.to_vec())
+    };
+
+    if flip_h {
+        let mut next = vec![0u8; buf.len()];
+        for y in 0..ch as usize {
+            for x in 0..cw as usize {
+                let si = (y * cw as usize + x) * 4;
+                let di = (y * cw as usize + (cw as usize - 1 - x)) * 4;
+                next[di..di + 4].copy_from_slice(&buf[si..si + 4]);
+            }
+        }
+        buf = next;
+    }
+
+    if flip_v {
+        let row_len = cw as usize * 4;
+        let mut next = vec![0u8; buf.len()];
+        for y in 0..ch as usize {
+            let si = y * row_len;
+            let di = (ch as usize - 1 - y) * row_len;
+            next[di..di + row_len].copy_from_slice(&buf[si..si + row_len]);
+        }
+        buf = next;
+    }
+
+    let steps = ((rotate_deg.rem_euclid(360)) + 45) / 90 % 4;
+    for _ in 0..steps {
+        let nw = ch;
+        let nh = cw;
+        let mut next = vec![0u8; buf.len()];
+        for y in 0..ch as usize {
+            for x in 0..cw as usize {
+                let si = (y * cw as usize + x) * 4;
+                let nx = ch as usize - 1 - y;
+                let ny = x;
+                let di = (ny * nw as usize + nx) * 4;
+                next[di..di + 4].copy_from_slice(&buf[si..si + 4]);
+            }
+        }
+        cw = nw;
+        ch = nh;
+        buf = next;
+    }
+
+    (cw, ch, buf)
+}
+
+/// 编码 RGBA8 为目标图片格式（跨平台支持 PNG；Windows 额外通过 WIC 支持 JPEG/BMP/GIF/TIFF）
+pub fn encode_rgba_to_format(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    format: &str,
+    quality: f32,
+) -> LukitResult<Vec<u8>> {
+    let norm = format.trim().trim_start_matches('.').to_ascii_lowercase();
+    if norm == "png" {
+        return rgba_to_png_bytes(width, height, rgba);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return encode_rgba_wic(width, height, rgba, &norm, quality);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = quality;
+        Err(LukitError::InvalidPluginAction(format!(
+            "当前平台暂不支持编码导出为 {norm} 格式（仅支持 png）"
+        )))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn encode_rgba_wic(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    format: &str,
+    quality: f32,
+) -> LukitResult<Vec<u8>> {
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+
+    let encoder_id = match format {
+        "jpg" | "jpeg" => BitmapEncoder::JpegEncoderId(),
+        "bmp" => BitmapEncoder::BmpEncoderId(),
+        "gif" => BitmapEncoder::GifEncoderId(),
+        "tif" | "tiff" => BitmapEncoder::TiffEncoderId(),
+        _ => BitmapEncoder::PngEncoderId(),
+    }
+    .map_err(|e| LukitError::InvalidPluginAction(format!("获取 WIC 编码器失败：{e}")))?;
+
+    let stream = InMemoryRandomAccessStream::new()
+        .map_err(|e| LukitError::InvalidPluginAction(format!("创建输出流失败：{e}")))?;
+    let encoder = if matches!(format, "jpg" | "jpeg") {
+        let props = windows::Graphics::Imaging::BitmapPropertySet::new()
+            .map_err(|e| LukitError::InvalidPluginAction(format!("创建属性集失败：{e}")))?;
+        let boxed = windows::Foundation::PropertyValue::CreateSingle(quality.clamp(0.1, 1.0))
+            .map_err(|e| LukitError::InvalidPluginAction(format!("创建质量参数失败：{e}")))?;
+        let val = windows::Graphics::Imaging::BitmapTypedValue::Create(
+            &boxed,
+            windows::Foundation::PropertyType::Single,
+        )
+        .map_err(|e| LukitError::InvalidPluginAction(format!("设置质量参数失败：{e}")))?;
+        let _ = props.Insert(&windows_core::HSTRING::from("ImageQuality"), &val);
+        BitmapEncoder::CreateWithEncodingOptionsAsync(encoder_id, &stream, &props)
+    } else {
+        BitmapEncoder::CreateAsync(encoder_id, &stream)
+    }
+    .and_then(|op| op.join())
+    .map_err(|e| LukitError::InvalidPluginAction(format!("初始化 WIC 编码器失败：{e}")))?;
+
+    encoder.SetPixelData(
+        BitmapPixelFormat::Rgba8,
+        BitmapAlphaMode::Straight,
+        width,
+        height,
+        96.0,
+        96.0,
+        rgba,
+    )
+    .map_err(|e| LukitError::InvalidPluginAction(format!("写入编码像素失败：{e}")))?;
+    encoder
+        .FlushAsync()
+        .and_then(|op| op.join())
+        .map_err(|e| LukitError::InvalidPluginAction(format!("完成图片编码失败：{e}")))?;
+
+    let size = stream
+        .Size()
+        .map_err(|e| LukitError::InvalidPluginAction(format!("获取输出大小失败：{e}")))?
+        as usize;
+    stream
+        .Seek(0)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("重置输出流失败：{e}")))?;
+    let reader = DataReader::CreateDataReader(&stream)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("创建 DataReader 失败：{e}")))?;
+    reader
+        .LoadAsync(size as u32)
+        .and_then(|op| op.join())
+        .map_err(|e| LukitError::InvalidPluginAction(format!("读取输出字节失败：{e}")))?;
+    let mut out = vec![0u8; size];
+    reader
+        .ReadBytes(&mut out)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("拷贝输出字节失败：{e}")))?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
