@@ -14,7 +14,7 @@ pub(in crate::plugin::gateway) struct UiTreeSnapshotOptions {
     /// 按 Z-Order 最多遍历的可见顶层窗口数量（默认 8，范围 1..=32）
     #[serde(default)]
     pub max_windows: Option<usize>,
-    /// 单窗口 UIA 树最大遍历深度（默认 8，范围 1..=20）
+    /// 单窗口 UIA 树最大遍历深度（默认 16，范围 1..=32）
     #[serde(default)]
     pub max_depth: Option<u8>,
     /// 全局最大返回节点数上限（默认 1200，范围 64..=5000）
@@ -71,9 +71,9 @@ impl UiTreeSnapshotOptions {
         SanitizedOptions {
             viewport: self.bounds.unwrap_or(default_viewport),
             max_windows: self.max_windows.unwrap_or(8).clamp(1, 32),
-            max_depth: self.max_depth.unwrap_or(8).clamp(1, 20),
-            max_nodes: self.max_nodes.unwrap_or(1200).clamp(64, 5000),
-            timeout_ms: self.timeout_ms.unwrap_or(120).clamp(20, 2000),
+            max_depth: self.max_depth.unwrap_or(16).clamp(1, 32),
+            max_nodes: self.max_nodes.unwrap_or(2400).clamp(64, 6000),
+            timeout_ms: self.timeout_ms.unwrap_or(180).clamp(20, 2000),
             include_names: self.include_names.unwrap_or(false),
             include_offscreen: self.include_offscreen.unwrap_or(false),
             min_size: self.min_size.unwrap_or(4).clamp(1, 64),
@@ -521,21 +521,20 @@ fn capture_ui_tree_snapshot_windows(
         let uia_opt: Option<(IUIAutomation, IUIAutomationCacheRequest)> = (|| {
             let uia: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let cache_req: IUIAutomationCacheRequest = uia.CreateCacheRequest().ok()?;
-            cache_req.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
-            cache_req.AddProperty(UIA_ControlTypePropertyId).ok()?;
-            cache_req.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
+            let req: IUIAutomationCacheRequest = uia.CreateCacheRequest().ok()?;
+            req.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+            req.AddProperty(UIA_ControlTypePropertyId).ok()?;
+            req.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
             if cfg.include_names {
-                let _ = cache_req.AddProperty(UIA_NamePropertyId);
-                let _ = cache_req.AddProperty(UIA_ClassNamePropertyId);
+                let _ = req.AddProperty(UIA_NamePropertyId);
+                let _ = req.AddProperty(UIA_ClassNamePropertyId);
             }
-            cache_req
-                .SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
+            req.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
                 .ok()?;
             if let Ok(cond) = uia.ControlViewCondition() {
-                let _ = cache_req.SetTreeFilter(&cond);
+                let _ = req.SetTreeFilter(&cond);
             }
-            Some((uia, cache_req))
+            Some((uia, req))
         })();
 
         for (win_idx, cand) in candidates.iter().enumerate() {
@@ -572,19 +571,25 @@ fn capture_ui_tree_snapshot_windows(
                     uia.ElementFromHandleBuildCache(WinHwnd(cand.hwnd as _), cache_req)
                 {
                     used_uia = true;
-                    // BFS 队列：(元素, 父节点在 nodes 中的下标, 当前深度, 父节点裁剪矩形, 是否已缓存子列表)
-                    let mut queue: VecDeque<(IUIAutomationElement, i32, u8, window::DisplayRect, bool)> =
+                    // 前景首窗口（win_idx == 0）使用完整深度预算；次要背景窗口限制深度避免挤压预算
+                    let win_max_depth = if win_idx == 0 {
+                        cfg.max_depth
+                    } else {
+                        cfg.max_depth.min(6)
+                    };
+                    // BFS 队列：(元素, 父节点在 nodes 中的下标, 有效深度, 实际步数防环, 父节点裁剪矩形, 是否已缓存子列表)
+                    let mut queue: VecDeque<(IUIAutomationElement, i32, u8, u8, window::DisplayRect, bool)> =
                         VecDeque::with_capacity(64);
-                    queue.push_back((root_elem, root_id as i32, 0, cand.clipped_bounds, true));
+                    queue.push_back((root_elem, root_id as i32, 0, 0, cand.clipped_bounds, true));
 
-                    while let Some((elem, parent_idx, depth, parent_bounds, children_cached)) =
+                    while let Some((elem, parent_idx, depth, raw_steps, parent_bounds, children_cached)) =
                         queue.pop_front()
                     {
                         if nodes.len() >= cfg.max_nodes || Instant::now() >= deadline {
                             truncated = true;
                             break;
                         }
-                        if depth >= cfg.max_depth {
+                        if depth >= win_max_depth || raw_steps >= 64 {
                             continue;
                         }
 
@@ -646,10 +651,12 @@ fn capture_ui_tree_snapshot_windows(
                             let role = map_uia_control_type_to_role(ctrl_type_id);
                             let next_depth = depth.saturating_add(1);
 
-                            // 若子节点与父节点尺寸完全一致且仅为纯布局容器（pane/group/custom），跳过冗余节点但继续下钻
+                            let next_raw_steps = raw_steps.saturating_add(1);
+
+                            // 若子节点与父节点尺寸完全一致且仅为纯布局容器（pane/group/custom），跳过冗余节点但不消耗有效深度
                             if clipped == parent_bounds && is_layout_wrapper_role(role) {
-                                if next_depth < cfg.max_depth {
-                                    queue.push_back((child, parent_idx, next_depth, parent_bounds, false));
+                                if depth < win_max_depth && next_raw_steps < 64 {
+                                    queue.push_back((child, parent_idx, depth, next_raw_steps, parent_bounds, false));
                                 }
                                 continue;
                             }
@@ -686,8 +693,8 @@ fn capture_ui_tree_snapshot_windows(
                                 class_name,
                             });
 
-                            if next_depth < cfg.max_depth && !is_leaf_prune_role(role) {
-                                queue.push_back((child, node_id as i32, next_depth, clipped, false));
+                            if next_depth < win_max_depth && next_raw_steps < 64 && !is_leaf_prune_role(role) {
+                                queue.push_back((child, node_id as i32, next_depth, next_raw_steps, clipped, false));
                             }
                         }
                     }

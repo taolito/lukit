@@ -51,7 +51,8 @@ pub(in crate::plugin::gateway) use input_sim::{
     simulate_mouse_wheel, simulate_paste,
 };
 pub(in crate::plugin::gateway) use ui_probe::{
-    clear_ui_snapshot, hit_test_snapshot, probe_element_at_latest, store_ui_snapshot,
+    clear_ui_snapshot, hit_test_snapshot, is_coarse_container_role, probe_element_at_latest,
+    store_ui_snapshot,
 };
 pub(in crate::plugin::gateway) use uia_snapshot::{
     capture_ui_tree_snapshot, UiTreeSnapshotOptions,

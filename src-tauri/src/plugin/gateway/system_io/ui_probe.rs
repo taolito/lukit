@@ -13,9 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::window;
 
 use super::uia_snapshot::{UiTreeNode, UiTreeSnapshotResult};
+#[cfg(not(target_os = "windows"))]
+use super::window_inspect::inspect_element_at;
 use super::window_inspect::{
-    inspect_element_at, DesktopWindowInfo, ElementCandidateRect, ElementRectInfo,
-    InspectElementOptions,
+    DesktopWindowInfo, ElementCandidateRect, ElementRectInfo, InspectElementOptions,
 };
 
 struct PendingProbe {
@@ -90,22 +91,21 @@ fn run_generic_worker(slot: Arc<LatestWinsSlot>) {
 
 #[cfg(target_os = "windows")]
 fn run_windows_uia_worker(slot: Arc<LatestWinsSlot>) {
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED,
-    };
-    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-    // 线程生命周期内仅初始化一次 COM 与 CUIAutomation，避免每次探测重复创建代理
+    // 线程生命周期内仅初始化一次 COM、IUIAutomation 与 CacheRequest，并在每次探测中直接复用
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _com_ok = hr.is_ok();
-    let _warm_uia: Option<IUIAutomation> = unsafe {
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
-    };
+    let warm_uia = super::window_inspect::WarmUiaContext::new();
 
     loop {
         let req = slot.take_blocking();
-        let res = inspect_element_at(req.x, req.y, &req.opts);
+        let res = super::window_inspect::inspect_element_at_with_uia(
+            req.x,
+            req.y,
+            &req.opts,
+            warm_uia.as_ref(),
+        );
         let _ = req.reply.send(res);
     }
 
@@ -149,8 +149,32 @@ pub(in crate::plugin::gateway) struct StoredSnapshotMeta {
     pub truncated: bool,
 }
 
+pub(in crate::plugin::gateway) struct SnapshotHitResult {
+    pub snapshot_id: String,
+    pub element: ElementRectInfo,
+    pub role: String,
+    pub truncated: bool,
+}
+
+pub(in crate::plugin::gateway) fn is_coarse_container_role(role: &str) -> bool {
+    matches!(
+        role,
+        "window"
+            | "document"
+            | "pane"
+            | "group"
+            | "list"
+            | "custom"
+            | "tree"
+            | "dataGrid"
+            | "table"
+            | "unknown"
+    )
+}
+
 struct IndexedUiSnapshot {
     snapshot_id: String,
+    truncated: bool,
     windows: Vec<DesktopWindowInfo>,
     nodes: Vec<UiTreeNode>,
     sorted_indices: Vec<IndexedNode>,
@@ -200,6 +224,7 @@ pub(in crate::plugin::gateway) fn store_ui_snapshot(
 
     let entry = IndexedUiSnapshot {
         snapshot_id: snapshot_id.clone(),
+        truncated,
         windows: snapshot.windows,
         nodes: snapshot.nodes,
         sorted_indices,
@@ -226,7 +251,7 @@ pub(in crate::plugin::gateway) fn hit_test_snapshot(
     y: i32,
     include_ancestors: bool,
     max_ancestors: usize,
-) -> Option<(String, ElementRectInfo)> {
+) -> Option<SnapshotHitResult> {
     let map = snapshot_store().lock().ok()?;
     let snap = map.get(plugin_id)?;
 
@@ -275,7 +300,12 @@ pub(in crate::plugin::gateway) fn hit_test_snapshot(
         siblings: None,
     };
 
-    Some((snap.snapshot_id.clone(), info))
+    Some(SnapshotHitResult {
+        snapshot_id: snap.snapshot_id.clone(),
+        element: info,
+        role: node.role.clone(),
+        truncated: snap.truncated,
+    })
 }
 
 /// 释放指定插件缓存的 UI 快照索引
@@ -303,11 +333,10 @@ mod tests {
         let win0 = DesktopWindowInfo {
             hwnd: "0x1".into(),
             title: "Front".into(),
-            class_name: "Win0".into(),
             process_name: "app.exe".into(),
             bounds: mk_rect(0, 0, 800, 600),
             is_minimized: false,
-            z_order: 0,
+            z_index: 0,
         };
         let snap = UiTreeSnapshotResult {
             platform: "test".into(),
@@ -345,10 +374,12 @@ mod tests {
         let meta = store_ui_snapshot("test-probe", snap);
         assert_eq!(meta.node_count, 2);
 
-        let (_, hit) = hit_test_snapshot("test-probe", 150, 120, true, 4).expect("should hit button");
-        assert_eq!(hit.bounds.width, 200);
-        assert_eq!(hit.source, "snapshot");
-        assert_eq!(hit.ancestors.as_ref().map(|v| v.len()), Some(1));
+        let res = hit_test_snapshot("test-probe", 150, 120, true, 4).expect("should hit button");
+        assert_eq!(res.element.bounds.width, 200);
+        assert_eq!(res.element.source, "snapshot");
+        assert_eq!(res.role, "button");
+        assert!(!res.truncated);
+        assert_eq!(res.element.ancestors.as_ref().map(|v| v.len()), Some(1));
 
         clear_ui_snapshot("test-probe");
         assert!(hit_test_snapshot("test-probe", 150, 120, false, 0).is_none());
