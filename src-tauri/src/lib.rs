@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod crypto;
 mod error;
+pub mod file_associations;
 mod hotkey;
 mod memory;
 mod paths;
@@ -64,6 +65,13 @@ fn acquire_single_instance_or_focus_existing() -> Option<(isize, isize)> {
     let err = unsafe { GetLastError() };
     let event_name = encode_wide_null(SINGLE_INSTANCE_ACTIVATE_EVENT);
     if err == ERROR_ALREADY_EXISTS {
+        // 若二次启动携带了本地文件路径参数，先写入无锁队列再唤醒主实例直达对应插件窗口
+        let cli_files = file_associations::extract_file_paths_from_args(std::env::args());
+        if !cli_files.is_empty() {
+            if let Ok(paths) = LukitPaths::resolve() {
+                let _ = file_associations::enqueue_open_files(&paths, &cli_files);
+            }
+        }
         // 已有实例运行：授予前台激活权限并通过命名事件通知主实例走统一的 show_launcher 流程（唤醒 WebView2 + 保护期 + 定位）
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -105,6 +113,17 @@ fn spawn_single_instance_activate_listener(app: tauri::AppHandle, event_handle: 
             }
             let app_for_main = app.clone();
             let _ = app.run_on_main_thread(move || {
+                let state = app_for_main.state::<AppState>();
+                let pending = file_associations::drain_pending_open_files(&state.paths);
+                if !pending.is_empty()
+                    && file_associations::route_open_files_to_plugin(
+                        &app_for_main,
+                        &state.paths,
+                        &pending,
+                    )
+                {
+                    return;
+                }
                 let _ = window::show_launcher(&app_for_main);
             });
         }
@@ -184,6 +203,19 @@ pub fn run() {
                 responder,
             );
         })
+        .register_asynchronous_uri_scheme_protocol("lukitmedia", move |_ctx, request, responder| {
+            let uri = request.uri().to_string();
+            let range_header = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            plugin::gateway::media_scope::handle_lukit_media_request_async(
+                uri,
+                range_header,
+                responder,
+            );
+        })
         .manage(AppState {
             search_engine: Mutex::new(search_engine),
             config: Mutex::new(initial_config),
@@ -256,6 +288,12 @@ pub fn run() {
             commands::delete_plugin_secret_from_host,
             commands::get_ocr_capabilities,
             commands::shutdown_ocr_sidecar,
+            commands::get_file_association_status,
+            commands::register_file_associations,
+            commands::unregister_file_associations,
+            commands::open_default_apps_settings,
+            commands::list_file_association_arbitration,
+            commands::set_file_association_default,
             commands::fetch_runtimes_manifest,
             commands::list_installed_runtimes,
             commands::install_runtime_package,
@@ -462,6 +500,18 @@ pub fn run() {
                 spawn_single_instance_activate_listener(app.handle().clone(), single_instance_event);
 
                 let silent_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
+                let startup_files = file_associations::extract_file_paths_from_args(std::env::args());
+                if !startup_files.is_empty() {
+                    let app_open = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = app_open.state::<AppState>();
+                        let _ = file_associations::route_open_files_to_plugin(
+                            &app_open,
+                            &state.paths,
+                            &startup_files,
+                        );
+                    });
+                }
                 if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                     let _ = main_win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
                     window::init_main_window_fixed_surface(&main_win);

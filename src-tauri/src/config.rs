@@ -319,6 +319,9 @@ pub struct LukitConfig {
     /// 用户显式允许随 Lukit 启动自动静默拉起的插件 ID 列表
     #[serde(default)]
     pub plugin_autostart: Vec<String>,
+    /// 用户仲裁的文件扩展名默认接管插件映射：lowercase ext (无点) -> plugin_id
+    #[serde(default)]
+    pub file_association_defaults: HashMap<String, String>,
 }
 
 pub fn plugin_window_override_key(plugin_id: &str, feature_code: Option<&str>) -> String {
@@ -349,6 +352,7 @@ impl Default for LukitConfig {
             custom_regex_rules: Vec::new(),
             plugin_window_overrides: HashMap::new(),
             plugin_autostart: Vec::new(),
+            file_association_defaults: HashMap::new(),
         }
     }
 }

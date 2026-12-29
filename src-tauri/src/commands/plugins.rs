@@ -132,6 +132,7 @@ pub fn toggle_plugin_enabled(
     } else {
         window::invalidate_plugin_runtime(&app, &plugin_id);
         crate::plugin::gateway::clear_plugin_attachment_scope(&plugin_id);
+        crate::plugin::gateway::media_scope::clear_plugin_media_scope(&plugin_id);
         list.retain(|id| id != &plugin_id);
     }
     save_enabled_plugins(&state.paths, &list)?;
@@ -153,6 +154,8 @@ pub fn uninstall_plugin(
     validate_plugin_id(&plugin_id)?;
     window::invalidate_plugin_runtime(&app, &plugin_id);
     crate::plugin::gateway::clear_plugin_attachment_scope(&plugin_id);
+    crate::plugin::gateway::media_scope::clear_plugin_media_scope(&plugin_id);
+    let _ = crate::file_associations::unregister_file_associations(&plugin_id);
     let dir = state.paths.plugin_dir(&plugin_id);
     if dir.exists() {
         crate::store::remove_dir_all_with_retry(&dir)?;
@@ -168,6 +171,11 @@ pub fn uninstall_plugin(
         cfg.plugin_shortcuts
             .retain(|k, _| parse_shortcut_target(k).0 != plugin_id);
         cfg.plugin_autostart.retain(|id| id != &plugin_id);
+        let before_assoc = cfg.file_association_defaults.len();
+        cfg.file_association_defaults.retain(|_, pid| pid != &plugin_id);
+        if cfg.file_association_defaults.len() != before_assoc {
+            let _ = save_config(&state.paths, &cfg);
+        }
         if cfg.plugin_shortcuts.len() != before {
             let _ = save_config(&state.paths, &cfg);
             #[cfg(desktop)]
