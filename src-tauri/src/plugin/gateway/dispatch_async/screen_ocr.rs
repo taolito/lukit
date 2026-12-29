@@ -13,7 +13,7 @@ use super::super::ocr;
 use super::super::system_io::{
     attach_encoded_image, capture_screen_png_bytes, capture_screen_raw_rgba_bytes,
     capture_ui_tree_snapshot, decode_png_bytes_to_rgba, hide_windows_on_main_thread_sync,
-    clear_ui_snapshot, hit_test_snapshot, inspect_element_at, list_desktop_windows, probe_element_at_latest, store_ui_snapshot, parse_capture_format, parse_capture_region,
+    clear_ui_snapshot, hit_test_snapshot, is_coarse_container_role, inspect_element_at, list_desktop_windows, probe_element_at_latest, store_ui_snapshot, parse_capture_format, parse_capture_region,
     InspectElementOptions,
     parse_frame_crop_region, parse_image_encoding, parse_png_compression, resolve_frame_rgba,
     simulate_mouse_wheel, strip_base64_prefix, CaptureFormat, CaptureRegion, ImageEncoding,
@@ -538,15 +538,43 @@ pub(super) async fn handle(
             let fallback_to_uia = payload
                 .get("fallbackToUia")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .unwrap_or(true);
 
-            if let Some((snap_id, elem)) =
+            if let Some(snap_hit) =
                 hit_test_snapshot(plugin_id, x, y, include_ancestors, max_ancestors)
             {
+                let needs_refine = fallback_to_uia
+                    && (snap_hit.truncated
+                        || is_coarse_container_role(
+                            &snap_hit.role,
+                        ));
+                if needs_refine {
+                    let opts: InspectElementOptions =
+                        serde_json::from_value(payload.clone()).unwrap_or_default();
+                    let refined = tauri::async_runtime::spawn_blocking(move || {
+                        probe_element_at_latest(x, y, opts)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(uia_elem) = refined {
+                        let snap_area = (snap_hit.element.bounds.width as u64)
+                            .saturating_mul(snap_hit.element.bounds.height as u64);
+                        let uia_area = (uia_elem.bounds.width as u64)
+                            .saturating_mul(uia_elem.bounds.height as u64);
+                        if uia_area > 0 && uia_area < snap_area {
+                            return Ok(json!({
+                                "element": uia_elem,
+                                "source": "uia",
+                                "snapshotId": snap_hit.snapshot_id,
+                            }));
+                        }
+                    }
+                }
                 return Ok(json!({
-                    "element": elem,
+                    "element": snap_hit.element,
                     "source": "snapshot",
-                    "snapshotId": snap_id,
+                    "snapshotId": snap_hit.snapshot_id,
                 }));
             }
             if fallback_to_uia {
