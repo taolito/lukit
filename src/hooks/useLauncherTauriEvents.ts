@@ -1,10 +1,16 @@
 import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { PendingSecretPrompt } from "../components/HostSecretPromptModal";
 import { trimIconCache } from "../components/CompactTileGrid";
 import type { LukitConfig } from "../types/config";
-import type { ClipboardAttachment, PluginSession, SearchResult } from "../types/search";
-import { upsertMountedPlugin, type MountedPluginEntry } from "../utils/pluginPool";
+import type { ClipboardAttachment, IndexStats, PluginSession, SearchResult } from "../types/search";
+import { setHasAsyncInlineProviders } from "./useLauncherSearch";
+import {
+  markPluginDeactivated,
+  upsertMountedPlugin,
+  type MountedPluginEntry,
+} from "../utils/pluginPool";
 import {
   computeExpandedHeight,
   type ActiveMode,
@@ -48,6 +54,11 @@ export interface UseLauncherTauriEventsParams {
   setAppCount: Dispatch<SetStateAction<number>>;
   setConfig: Dispatch<SetStateAction<LukitConfig>>;
   setMainPinned: Dispatch<SetStateAction<boolean>>;
+  setHostSecretPrompt: Dispatch<
+    SetStateAction<
+      (PendingSecretPrompt & { requestId: string; pluginId: string }) | null
+    >
+  >;
 
   loadRecent: () => Promise<void>;
   runSearch: (
@@ -96,6 +107,7 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
     setAppCount,
     setConfig,
     setMainPinned,
+    setHostSecretPrompt,
     loadRecent,
     runSearch,
     syncWindowHeight,
@@ -106,15 +118,25 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
   } = p;
 
   useEffect(() => {
-    let unlistenShown: (() => void) | undefined;
-    let unlistenHidden: (() => void) | undefined;
-    let unlistenIndex: (() => void) | undefined;
-    let unlistenOpenView: (() => void) | undefined;
-    let unlistenOpenPlugin: (() => void) | undefined;
-    let unlistenExitPlugin: (() => void) | undefined;
-    let unlistenAutoSync: (() => void) | undefined;
+    let disposed = false;
+    let activeSecretReqId: string | null = null;
+    const unlisteners: Array<() => void> = [];
+    const subscribe = <T,>(
+      eventName: string,
+      handler: (event: { payload: T }) => void
+    ) => {
+      listen<T>(eventName, handler)
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisteners.push(fn);
+          }
+        })
+        .catch(() => {});
+    };
 
-    listen<number>("lukit://window-shown", (event) => {
+    subscribe<number>("lukit://window-shown", (event) => {
       setMainWindowVisible(true);
       const elapsedMs = typeof event.payload === "number" ? event.payload : Number.MAX_SAFE_INTEGER;
       const retentionSec = configRef.current.window?.viewRetentionSeconds ?? 30;
@@ -136,6 +158,10 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
         return;
       }
 
+      if (activePluginRef.current) {
+        const key = `${activePluginRef.current.pluginId}::${activePluginRef.current.entryUrl}`;
+        setMountedPlugins((prev) => markPluginDeactivated(prev, key));
+      }
       setMode("search");
       setActivePlugin(null);
       setMenuOpen(false);
@@ -155,23 +181,28 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
           inputRef.current?.select();
         }
       });
-    }).then((fn) => {
-      unlistenShown = fn;
     });
 
-    listen("lukit://window-hidden", () => {
+    subscribe("lukit://window-hidden", () => {
       setMainWindowVisible(false);
       setMenuOpen(false);
+      if (activeSecretReqId) {
+        const reqId = activeSecretReqId;
+        activeSecretReqId = null;
+        invoke("resolve_host_secret_prompt", {
+          requestId: reqId,
+          result: { saved: false, canceled: true },
+        }).catch(() => {});
+        setHostSecretPrompt(null);
+      }
       if (modeRef.current === "search") {
         setSearchActive(false);
         setSearchResults([]);
       }
       trimIconCache();
-    }).then((fn) => {
-      unlistenHidden = fn;
     });
 
-    listen<string>("lukit://open-view", (event) => {
+    subscribe<string>("lukit://open-view", (event) => {
       setMainWindowVisible(true);
       const defaultExp = windowMetricsRef.current.defaultExpandedHeight;
       if (event.payload === "settings") {
@@ -193,11 +224,9 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
         syncWindowHeight(defaultExp, true);
         scheduleInputFocus();
       }
-    }).then((fn) => {
-      unlistenOpenView = fn;
     });
 
-    listen<{
+    subscribe<{
       pluginId: string;
       featureCode?: string;
       route?: string | null;
@@ -274,33 +303,98 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
           );
         }
       });
-    }).then((fn) => {
-      unlistenOpenPlugin = fn;
     });
 
-    listen<number>("lukit://index-updated", (event) => {
+    subscribe<{
+      sourcePluginId?: string;
+      attachment: ClipboardAttachment;
+      targetPluginId?: string | null;
+      featureCode?: string | null;
+      route?: string | null;
+      params?: unknown;
+    }>("lukit://handoff-attachment", (event) => {
+      const payload = event.payload;
+      if (!payload?.attachment) return;
+      if (activePluginRef.current) {
+        const key = `${activePluginRef.current.pluginId}::${activePluginRef.current.entryUrl}`;
+        setMountedPlugins((prev) => markPluginDeactivated(prev, key));
+      }
+      setMainWindowVisible(true);
+      setMenuOpen(false);
+      isComposingRef.current = false;
+      setQuery("");
+      setCommittedQuery("");
+      setPluginInputImmediate("");
+      clipboardAttachmentRef.current = payload.attachment;
+      setClipboardAttachment(payload.attachment);
+
+      const targetId = payload.targetPluginId?.trim();
+      if (targetId) {
+        const feature = payload.featureCode?.trim() || "default";
+        executeItemRef.current(`plugin:${targetId}:${feature}`).then(() => {
+          if (payload.route || payload.params !== undefined) {
+            const seq = ++routeSeqRef.current;
+            setActivePlugin((prev) =>
+              prev && prev.pluginId === targetId
+                ? {
+                    ...prev,
+                    route: payload.route ?? null,
+                    routeParams: payload.params,
+                    routeSeq: seq,
+                  }
+                : prev
+            );
+            setMountedPlugins((prev) =>
+              prev.map((entry) =>
+                entry.session.pluginId === targetId
+                  ? {
+                      ...entry,
+                      session: {
+                        ...entry.session,
+                        route: payload.route ?? null,
+                        routeParams: payload.params,
+                        routeSeq: seq,
+                      },
+                    }
+                  : entry
+              )
+            );
+          }
+        });
+      } else {
+        setMode("search");
+        setActivePlugin(null);
+        setSelectedIndex(0);
+        const effQuery =
+          payload.attachment.kind === "text" ? payload.attachment.text : "";
+        runSearch(effQuery, true, payload.attachment);
+        scheduleInputFocus();
+      }
+    });
+
+    subscribe<number>("lukit://index-updated", (event) => {
       setAppCount(event.payload);
       loadRecent();
+      invoke<IndexStats>("get_index_stats")
+        .then((stats) =>
+          setHasAsyncInlineProviders(Boolean(stats.hasAsyncInlineProviders))
+        )
+        .catch(() => {});
       const attached = clipboardAttachmentRef.current;
       if (queryRef.current.trim()) {
         runSearch(queryRef.current, attached !== null, attached);
       } else if (attached) {
         runSearch(attached.kind === "text" ? attached.text : "", true, attached);
       }
-    }).then((fn) => {
-      unlistenIndex = fn;
     });
 
-    listen("lukit://exit-plugin", () => {
+    subscribe("lukit://exit-plugin", () => {
       if (modeRef.current !== "search") {
         exitPluginModeRef.current();
       }
-    }).then((fn) => {
-      unlistenExitPlugin = fn;
     });
 
-    let unlistenPluginInvalidated: (() => void) | undefined;
-    listen<string>("lukit://plugin-invalidated", (event) => {
+    subscribe<string>("lukit://plugin-invalidated", (event) => {
       const targetId = event.payload;
       if (!targetId) return;
       const prefix = `${targetId}::`;
@@ -330,55 +424,66 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
       if (activePluginRef.current?.pluginId === targetId) {
         exitPluginModeRef.current();
       }
-    }).then((fn) => {
-      unlistenPluginInvalidated = fn;
     });
 
-    let unlistenLaunchErr: (() => void) | undefined;
-    listen<string>("lukit://launch-error", (event) => {
+    subscribe<string>("lukit://launch-error", (event) => {
       if (event.payload) {
         flashStatus(event.payload, 4000);
       }
-    }).then((fn) => {
-      unlistenLaunchErr = fn;
     });
 
-    let unlistenSyncNotice: (() => void) | undefined;
-    listen<LukitConfig>("lukit:auto-sync-completed", (event) => {
+    subscribe<LukitConfig>("lukit:auto-sync-completed", (event) => {
       if (event.payload) {
         setConfig(event.payload);
         loadRecent();
       }
-    }).then((fn) => {
-      unlistenAutoSync = fn;
     });
-    let unlistenConfigUpdated: (() => void) | undefined;
-    let unlistenMainPinned: (() => void) | undefined;
-    let unlistenWindowMetrics: (() => void) | undefined;
-    listen<string>("lukit:sync-notice", (event) => {
+
+    subscribe<string>("lukit:sync-notice", (event) => {
       if (event.payload) {
         flashStatus(event.payload, 5000);
       }
-    }).then((fn) => {
-      unlistenSyncNotice = fn;
     });
-    listen<LukitConfig>("lukit:config-updated", (event) => {
+
+    subscribe<LukitConfig>("lukit:config-updated", (event) => {
       if (event.payload) {
         setConfig(event.payload);
       }
-    }).then((fn) => {
-      unlistenConfigUpdated = fn;
     });
-    listen<boolean>("lukit://main-pinned-changed", (event) => {
+
+    subscribe<boolean>("lukit://main-pinned-changed", (event) => {
       const next = Boolean(event.payload);
       setMainPinned(next);
       if (!next) {
         userPinnedRef.current = false;
       }
-    }).then((fn) => {
-      unlistenMainPinned = fn;
     });
-    listen<MainWindowMetrics>("lukit://window-metrics", (event) => {
+
+    subscribe<{
+      requestId?: string;
+      pluginId?: string;
+      key?: string;
+      label?: string;
+      description?: string;
+      placeholder?: string;
+    }>("lukit://request-secret-input", (event) => {
+      const payload = event.payload;
+      if (!payload?.requestId || !payload.pluginId || !payload.key) return;
+      activeSecretReqId = payload.requestId;
+      setHostSecretPrompt({
+        reqId: 0,
+        requestId: payload.requestId,
+        pluginId: payload.pluginId,
+        key: payload.key,
+        label: payload.label || payload.key,
+        description:
+          payload.description ||
+          "该凭证将由 Lukit 宿主使用 AES-256-GCM 隔离加密托管，仅存本地且不向插件暴露明文。",
+        placeholder: payload.placeholder || "输入 API Key、Token 或密码...",
+      });
+    });
+
+    subscribe<MainWindowMetrics>("lukit://window-metrics", (event) => {
       const m = event.payload;
       if (
         m &&
@@ -395,24 +500,13 @@ export function useLauncherTauriEvents(p: UseLauncherTauriEventsParams) {
             : m
         );
       }
-    }).then((fn) => {
-      unlistenWindowMetrics = fn;
     });
 
     return () => {
-      unlistenShown?.();
-      unlistenHidden?.();
-      unlistenIndex?.();
-      unlistenOpenView?.();
-      unlistenOpenPlugin?.();
-      unlistenExitPlugin?.();
-      unlistenPluginInvalidated?.();
-      unlistenLaunchErr?.();
-      unlistenAutoSync?.();
-      unlistenSyncNotice?.();
-      unlistenConfigUpdated?.();
-      unlistenMainPinned?.();
-      unlistenWindowMetrics?.();
+      disposed = true;
+      for (const unlisten of unlisteners.splice(0)) {
+        unlisten();
+      }
     };
   }, [
     loadRecent,

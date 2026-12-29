@@ -1,15 +1,15 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { KeyRound, ShieldCheck, X } from "lucide-react";
 import type { ClipboardAttachment, PluginSession } from "../types/search";
 import { LUKIT_PROTOCOL_VERSION, type HostInputSource } from "../types/plugin-protocol";
+import { HostSecretPromptModal, type PendingSecretPrompt } from "./HostSecretPromptModal";
+import { usePluginHostEvents } from "../hooks/usePluginHostEvents";
 
 function isForegroundOnlyInvoke(
   action: string,
   payload?: Record<string, unknown>
 ): boolean {
-  if (action === "secrets.requestInput") return true;
+  if (action === "secrets.requestInput" || action === "host.handoff") return true;
   if (action === "window.open") {
     return payload?.silentPrewarm !== true;
   }
@@ -155,18 +155,17 @@ interface PluginResizeMessage {
   mode?: "content" | "window" | string;
 }
 
-interface ClipboardChangedEvent {
-  id?: string;
-  kind?: string;
-  updatedAt?: number;
-}
-
-interface PendingSecretPrompt {
-  reqId: number;
-  key: string;
-  label: string;
-  description: string;
-  placeholder: string;
+/**
+ * 解析插件入口 URL 的源（Windows 下为 http://plugin.localhost）。
+ * 非 Windows 平台自定义协议 plugin:// 在部分内核中为不透明源 "null"，此时回退为 "*"（仅依赖 event.source 校验）。
+ */
+function resolvePluginOrigin(entryUrl: string): string {
+  try {
+    const origin = new URL(entryUrl, window.location.href).origin;
+    return origin && origin !== "null" ? origin : "*";
+  } catch {
+    return "*";
+  }
 }
 
 /** 按插件 manifest 声明权限动态映射 iframe Permissions-Policy（最小权限原则） */
@@ -223,8 +222,6 @@ export const PluginHostView = forwardRef<
   const [secretPrompt, setSecretPrompt] = useState<PendingSecretPrompt | null>(
     null
   );
-  const [secretDraft, setSecretDraft] = useState("");
-  const [savingSecret, setSavingSecret] = useState(false);
 
   const getThemeInfo = () => {
     const accent =
@@ -253,12 +250,16 @@ export const PluginHostView = forwardRef<
     };
   };
 
+  // 仅向插件自身源投递消息：iframe 若被导航至外部站点，浏览器将直接丢弃，杜绝输入/附件外泄
   const postToSandbox = (payload: Record<string, unknown>) => {
+    const origin = resolvePluginOrigin(sessionRef.current.entryUrl);
     iframeRef.current?.contentWindow?.postMessage(
       { protocolVersion: LUKIT_PROTOCOL_VERSION, ...payload },
-      "*"
+      origin
     );
   };
+  const postToSandboxRef = useRef(postToSandbox);
+  postToSandboxRef.current = postToSandbox;
 
   const emitInput = (value: string, source: HostInputSource) => {
     const cur = sessionRef.current;
@@ -362,42 +363,25 @@ export const PluginHostView = forwardRef<
       data: { saved: false, canceled: true },
     });
     setSecretPrompt(null);
-    setSecretDraft("");
   };
 
-  const handleSaveSecret = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!secretPrompt || !secretDraft.trim() || savingSecret) return;
-    setSavingSecret(true);
-    try {
-      const meta = await invoke<Record<string, unknown>>(
-        "set_plugin_secret_from_host",
-        {
-          pluginId: session.pluginId,
-          key: secretPrompt.key,
-          label: secretPrompt.label,
-          plaintext: secretDraft.trim(),
-        }
-      );
-      postToSandbox({
-        type: "lukit:response",
-        reqId: secretPrompt.reqId,
-        ok: true,
-        data: { saved: true, canceled: false, ...meta },
-      });
-      onNotify(`已通过宿主安全加密托管「${secretPrompt.label}」`);
-      setSecretPrompt(null);
-      setSecretDraft("");
-    } catch (err) {
-      onNotify(`保存凭证失败：${String(err)}`);
-    } finally {
-      setSavingSecret(false);
-    }
+  const handleSavedSecret = (meta: Record<string, unknown>) => {
+    if (!secretPrompt) return;
+    postToSandbox({
+      type: "lukit:response",
+      reqId: secretPrompt.reqId,
+      ok: true,
+      data: { saved: true, canceled: false, ...meta },
+    });
+    setSecretPrompt(null);
   };
 
   useEffect(() => {
     const handleMessage = async (event: MessageEvent) => {
       if (event.source !== iframeRef.current?.contentWindow) return;
+      // 同一 contentWindow 导航到外部站点后 source 不变，必须同时校验 origin，防止外部页面冒用插件权限
+      const expectedOrigin = resolvePluginOrigin(sessionRef.current.entryUrl);
+      if (expectedOrigin !== "*" && event.origin !== expectedOrigin) return;
       const data = event.data as
         | PluginInvokeMessage
         | PluginEscapeMessage
@@ -580,7 +564,6 @@ export const PluginHostView = forwardRef<
             });
             return;
           }
-          setSecretDraft("");
           setSecretPrompt({
             reqId: data.reqId,
             key,
@@ -647,6 +630,14 @@ export const PluginHostView = forwardRef<
     resolvedTheme,
     material,
   ]);
+
+  // 卸载内嵌插件 iframe（如 ephemeral 退出或 LRU 淘汰）时自动取消其主窗活跃流，并在无独立窗时回收目录监听/媒体作用域/截屏帧
+  useEffect(() => {
+    const pid = session.pluginId;
+    return () => {
+      invoke("cleanup_plugin_embedded_session", { pluginId: pid }).catch(() => {});
+    };
+  }, [session.pluginId]);
 
   // 同步当前会话附件路径白名单到 Rust 网关（仅主窗口可授权，退出插件时自动清空）
   useEffect(() => {
@@ -747,162 +738,14 @@ export const PluginHostView = forwardRef<
     });
   }, [active, mainWindowVisible]);
 
-  // 按权限订阅系统剪贴板变更推送，仅在插件已授权且当前可见时实时下发
-  const canReadClipboardHistory = session.permissions.includes(
-    "clipboardHistory.read"
-  );
-  useEffect(() => {
-    if (!canReadClipboardHistory) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-
-    listen<ClipboardChangedEvent>("lukit://clipboard-changed", (event) => {
-      if (!loadedRef.current || !effectiveVisibleRef.current) return;
-      const payload = event.payload ?? {};
-      postToSandbox({
-        type: "lukit:clipboard-changed",
-        id: payload.id ?? null,
-        kind: payload.kind ?? null,
-        updatedAt: payload.updatedAt ?? Date.now(),
-      });
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [canReadClipboardHistory]);
-
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-
-    listen<{
-      pluginId?: string;
-      sessionId?: string;
-      event?: string;
-      data?: string;
-      json?: unknown;
-      code?: number | null;
-      attempt?: number;
-      delayMs?: number;
-      pid?: number;
-      restartCount?: number;
-      circuitBroken?: boolean;
-    }>("lukit://sidecar-event", (event) => {
-      if (!loadedRef.current) return;
-      const payload = event.payload ?? {};
-      if (payload.pluginId && payload.pluginId !== session.pluginId) return;
-      postToSandbox({
-        type: "lukit:sidecar-event",
-        pluginId: payload.pluginId ?? session.pluginId,
-        sessionId: payload.sessionId ?? "",
-        event: payload.event ?? "stdout",
-        data: payload.data,
-        json: payload.json,
-        code: payload.code ?? null,
-        attempt: payload.attempt,
-        delayMs: payload.delayMs,
-        pid: payload.pid,
-        restartCount: payload.restartCount,
-        circuitBroken: payload.circuitBroken,
-      });
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
-
-    let unlistenTray: (() => void) | null = null;
-    let unlistenFullscreen: (() => void) | null = null;
-
-    listen<{ pluginId?: string; itemId?: string }>("lukit://tray-menu-click", (event) => {
-      if (!loadedRef.current) return;
-      const payload = event.payload ?? {};
-      if (payload.pluginId && payload.pluginId !== session.pluginId) return;
-      postToSandbox({
-        type: "lukit:tray-menu-click",
-        pluginId: payload.pluginId ?? session.pluginId,
-        itemId: payload.itemId ?? "",
-      });
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlistenTray = fn;
-      }
-    });
-
-    listen<{ fullscreen?: boolean; state?: string; supported?: boolean }>(
-      "lukit://fullscreen-changed",
-      (event) => {
-        if (!loadedRef.current) return;
-        const payload = event.payload ?? {};
-        postToSandbox({
-          type: "lukit:fullscreen-changed",
-          fullscreen: Boolean(payload.fullscreen),
-          state: payload.state ?? "unknown",
-          supported: Boolean(payload.supported),
-        });
-      }
-    ).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlistenFullscreen = fn;
-      }
-    });
-
-    let unlistenDisplay: (() => void) | null = null;
-    let unlistenPower: (() => void) | null = null;
-
-    listen<{ reason?: string }>("lukit://display-changed", (event) => {
-      if (!loadedRef.current) return;
-      const payload = event.payload ?? {};
-      postToSandbox({
-        type: "lukit:display-changed",
-        reason: payload.reason ?? "display-change",
-      });
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlistenDisplay = fn;
-      }
-    });
-
-    listen<{ event?: string }>("lukit://power-event", (event) => {
-      if (!loadedRef.current) return;
-      const payload = event.payload ?? {};
-      postToSandbox({
-        type: "lukit:power-event",
-        event: payload.event ?? "resume",
-      });
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlistenPower = fn;
-      }
-    });
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-      unlistenTray?.();
-      unlistenFullscreen?.();
-      unlistenDisplay?.();
-      unlistenPower?.();
-    };
-  }, [session.pluginId]);
+  // 按权限订阅并转发系统级事件（可见性门控，避免隐藏态 LRU 插件被无效唤醒）
+  usePluginHostEvents({
+    pluginId: session.pluginId,
+    canReadClipboardHistory: session.permissions.includes("clipboardHistory.read"),
+    loadedRef,
+    effectiveVisibleRef,
+    postToSandboxRef,
+  });
 
   useEffect(() => {
     if (!loadedRef.current) return;
@@ -912,55 +755,13 @@ export const PluginHostView = forwardRef<
   return (
     <div className="plugin-host">
       {secretPrompt && (
-        <div className="host-secret-overlay" role="dialog" aria-modal="true">
-          <form className="fluent-card host-secret-card" onSubmit={handleSaveSecret}>
-            <div className="host-secret-head">
-              <div className="host-secret-title">
-                <KeyRound size={15} />
-                <span>安全凭证 · {secretPrompt.label}</span>
-              </div>
-              <button
-                type="button"
-                className="host-secret-close"
-                onClick={handleCancelSecret}
-                aria-label="取消"
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <div className="host-secret-desc">{secretPrompt.description}</div>
-            <input
-              type="password"
-              autoFocus
-              className="fluent-input"
-              placeholder={secretPrompt.placeholder}
-              value={secretDraft}
-              onChange={(e) => setSecretDraft(e.target.value)}
-            />
-            <div className="host-secret-footer">
-              <span className="host-secret-badge">
-                <ShieldCheck size={12} />
-                <span>仅以 {"{{secret:" + secretPrompt.key + "}}"} 占位符提供给插件</span>
-              </span>
-              <div className="host-secret-actions">
-                <button
-                  type="button"
-                  className="fluent-btn"
-                  onClick={handleCancelSecret}
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className="fluent-btn primary"
-                  disabled={!secretDraft.trim() || savingSecret}
-                >
-                  {savingSecret ? "保存中..." : "加密保存"}
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
+        <HostSecretPromptModal
+          pluginId={session.pluginId}
+          prompt={secretPrompt}
+          onCancel={handleCancelSecret}
+          onSaved={handleSavedSecret}
+          onNotify={onNotify}
+        />
       )}
 
       <iframe

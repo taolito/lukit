@@ -3,21 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertCircle,
-  Check,
   Cpu,
-  Download,
-  HardDrive,
-  Loader2,
-  Pause,
-  Play,
-  Power,
   RefreshCw,
   ScanText,
   ShieldCheck,
-  SlidersHorizontal,
   Sparkles,
-  Trash2,
-  X,
 } from "lucide-react";
 import type {
   AppInfo,
@@ -25,154 +15,31 @@ import type {
   LukitConfig,
   OcrCapabilities,
   OcrConfig,
-  OcrProviderMode,
   RuntimeInstallProgressEvent,
   RuntimePackageSpec,
   RuntimesManifestDocument,
 } from "../../types/config";
+import { SettingsCard, WinToggleSwitch } from "./FluentControls";
 import {
-  SegmentedControl,
-  SettingsCard,
-  WinToggleSwitch,
-} from "./FluentControls";
-
-const DEFAULT_OCR_CONFIG: OcrConfig = {
-  provider: "auto",
-  modelId: "",
-  idleTimeoutSeconds: 90,
-  skipCls: true,
-};
-
-const PROVIDER_OPTIONS: Array<{ value: OcrProviderMode; label: string }> = [
-  { value: "auto", label: "自动" },
-  { value: "rapidocr", label: "RapidOCR" },
-  { value: "system", label: "系统原生" },
-];
-
-const IDLE_TIMEOUT_OPTIONS: Array<{ value: number; label: string }> = [
-  { value: 0, label: "立即" },
-  { value: 30, label: "30 秒" },
-  { value: 90, label: "90 秒" },
-  { value: 300, label: "5 分钟" },
-];
-
-const CAPABILITY_TITLES: Record<string, string> = {
-  ocr: "文字识别（OCR）",
-  tts: "语音合成（TTS）",
-  stt: "语音识别（STT）",
-  asr: "语音识别（ASR）",
-  embedding: "语义向量（Embedding）",
-  llm: "本地大模型（LLM）",
-  ffmpeg: "音视频处理（FFmpeg）",
-};
-
-function getCapabilityTitle(cap: string): string {
-  const norm = cap.toLowerCase();
-  return CAPABILITY_TITLES[norm] ?? `${cap.toUpperCase()} 运行时`;
-}
-
-function parseCategoryCapability(category: string): {
-  capability: string;
-  kind: "runtime" | "model";
-} | null {
-  const norm = category.trim().toLowerCase();
-  if (norm.endsWith("-runtime")) {
-    return { capability: norm.slice(0, -"-runtime".length), kind: "runtime" };
-  }
-  if (norm.endsWith("-model")) {
-    return { capability: norm.slice(0, -"-model".length), kind: "model" };
-  }
-  return null;
-}
-
-function formatBytes(bytes?: number | null): string {
-  if (!bytes || bytes <= 0) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function calcPackageSizeBytes(pkg: RuntimePackageSpec): number {
-  return pkg.files.reduce((sum, f) => sum + (f.sizeBytes ?? 0), 0);
-}
-
-function phaseLabel(phase: string): string {
-  switch (phase) {
-    case "downloading":
-      return "下载中";
-    case "paused":
-      return "已暂停";
-    case "canceled":
-      return "已取消";
-    case "verifying":
-      return "校验中";
-    case "extracting":
-      return "解压中";
-    case "installing":
-      return "安装中";
-    case "done":
-      return "已完成";
-    default:
-      return "处理中";
-  }
-}
-
-function matchesPlatform(
-  pkg: RuntimePackageSpec,
-  os?: string,
-  arch?: string
-): boolean {
-  const normOs = (os || "").toLowerCase();
-  const normArch = (arch || "").toLowerCase();
-  const osOk =
-    !pkg.platforms ||
-    pkg.platforms.length === 0 ||
-    !normOs ||
-    pkg.platforms.some((p) => p.trim().toLowerCase() === normOs);
-  const archOk =
-    !pkg.arches ||
-    pkg.arches.length === 0 ||
-    !normArch ||
-    pkg.arches.some((a) => a.trim().toLowerCase() === normArch);
-  return osOk && archOk;
-}
-
-function modelMatchesRuntime(
-  model: { meta?: Record<string, unknown> },
-  runtime: { meta?: Record<string, unknown> }
-): boolean {
-  const rtEngine =
-    typeof runtime.meta?.engine === "string"
-      ? runtime.meta.engine.trim().toLowerCase()
-      : "";
-  const modelEngine =
-    typeof model.meta?.engine === "string"
-      ? model.meta.engine.trim().toLowerCase()
-      : "";
-  if (!rtEngine || !modelEngine) return true;
-  return rtEngine === modelEngine;
-}
+  DEFAULT_OCR_CONFIG,
+  calcPackageSizeBytes,
+  getCapabilityTitle,
+  matchesPlatform,
+  parseCategoryCapability,
+  type CapabilityGroupData,
+  type ModelModalState,
+} from "./runtimes/helpers";
+import { OcrEngineControls } from "./runtimes/OcrEngineControls";
+import {
+  LocalRuntimePackageCard,
+  RuntimePackageCard,
+} from "./runtimes/RuntimePackageCard";
+import { RuntimeModelModal } from "./runtimes/RuntimeModelModal";
 
 export interface RuntimesSectionProps {
   config: LukitConfig;
   appInfo: AppInfo | null;
   onUpdateConfig: (next: LukitConfig) => Promise<void>;
-}
-
-interface CapabilityGroupData {
-  capability: string;
-  runtimeCategory: string;
-  modelCategory: string;
-  runtimes: RuntimePackageSpec[];
-  extraInstalledRuntimes: InstalledRuntimePackage[];
-  models: RuntimePackageSpec[];
-  extraInstalledModels: InstalledRuntimePackage[];
-}
-
-interface ModelModalState {
-  capability: string;
-  runtimeName: string;
-  runtimeMeta?: Record<string, unknown>;
 }
 
 export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
@@ -292,18 +159,6 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
     const t = window.setTimeout(() => setActionNotice(null), 3000);
     return () => window.clearTimeout(t);
   }, [actionNotice]);
-
-  useEffect(() => {
-    if (!modelModal) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setModelModal(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [modelModal]);
 
   const updateOcrConfig = useCallback(
     async (patch: Partial<OcrConfig>) => {
@@ -472,7 +327,10 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
   );
 
   const handleInstallRuntimeWithRecommendedModel = useCallback(
-    async (runtimePkg: RuntimePackageSpec, recommendedModel: RuntimePackageSpec | null) => {
+    async (
+      runtimePkg: RuntimePackageSpec,
+      recommendedModel: RuntimePackageSpec | null
+    ) => {
       const key = `${runtimePkg.category}:${runtimePkg.id}`;
       setActionError(null);
       setBatchInstallingKey(key);
@@ -533,45 +391,6 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
     }
   }, []);
 
-  const activeEngineLabel = useMemo(() => {
-    if (!capabilities) return "检测中...";
-    if (capabilities.activeEngine === "rapidocr") return "RapidOCR";
-    if (capabilities.activeEngine === "system") return "系统原生";
-    return "未就绪";
-  }, [capabilities]);
-
-  const executionModeBadge = useMemo(() => {
-    if (!capabilities || capabilities.activeEngine === "none") return null;
-    if (capabilities.executionMode === "directml") {
-      const gpuTip = capabilities.gpuName
-        ? `DirectML GPU 加速（${capabilities.gpuName}）${capabilities.executionModeVerified ? " · 运行中已确认" : " · 已就绪"}`
-        : "DirectML GPU 加速";
-      return {
-        label: "GPU · DirectML",
-        isGpu: true,
-        title: gpuTip,
-      };
-    }
-    if (capabilities.executionMode === "cpu") {
-      const cpuTip = capabilities.gpuAvailable
-        ? `当前为 CPU 推理（本机检测到 ${capabilities.gpuName ?? "GPU"}，更新运行时至 DirectML 版本可自动启用 GPU 加速）`
-        : "当前为 CPU 推理（未检测到可用硬件 GPU）";
-      return {
-        label: "CPU 推理",
-        isGpu: false,
-        title: cpuTip,
-      };
-    }
-    if (capabilities.executionMode === "system") {
-      return {
-        label: "系统原生",
-        isGpu: false,
-        title: "使用操作系统自带文字识别引擎",
-      };
-    }
-    return null;
-  }, [capabilities]);
-
   const isBusy = Boolean(installingId || batchInstallingKey || removingKey);
 
   const handlePauseDownload = useCallback((evt: RuntimeInstallProgressEvent) => {
@@ -595,408 +414,13 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
     });
   }, []);
 
-  const renderProgressBox = (evt: RuntimeInstallProgressEvent) => {
-    const canControl = evt.phase === "downloading" || evt.phase === "paused";
-    const isPaused = evt.phase === "paused";
-    return (
-      <div className="win-ocr-progress-box">
-        <div className="win-ocr-progress-meta">
-          <span className="win-ocr-progress-label">
-            {phaseLabel(evt.phase)} · {evt.fileName}（
-            {Math.min(Math.max(evt.fileIndex, 1), Math.max(evt.totalFiles, 1))}/
-            {Math.max(evt.totalFiles, 1)}）
-          </span>
-          <div className="win-ocr-progress-right">
-            <span className="win-ocr-progress-nums">
-              {formatBytes(evt.downloaded)}
-              {evt.total ? ` / ${formatBytes(evt.total)}` : ""}
-              {typeof evt.percent === "number" ? ` (${evt.percent}%)` : ""}
-            </span>
-            {canControl && (
-              <div className="win-ocr-progress-actions">
-                <button
-                  type="button"
-                  className="win-progress-ctrl-btn"
-                  title={isPaused ? "继续下载" : "暂停下载"}
-                  onClick={() =>
-                    isPaused
-                      ? handleResumeDownload(evt)
-                      : handlePauseDownload(evt)
-                  }
-                >
-                  {isPaused ? <Play size={11} /> : <Pause size={11} />}
-                  <span>{isPaused ? "继续" : "暂停"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="win-progress-ctrl-btn is-cancel"
-                  title="取消下载"
-                  onClick={() => handleCancelDownload(evt)}
-                >
-                  <X size={11} />
-                  <span>取消</span>
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-        <div className="win-ocr-progress-track">
-          <div
-            className={`win-ocr-progress-bar ${
-              evt.phase === "verifying" ||
-              evt.phase === "extracting" ||
-              evt.phase === "installing"
-                ? "is-indeterminate"
-                : ""
-            } ${isPaused ? "is-paused" : ""}`}
-            style={{
-              width:
-                typeof evt.percent === "number"
-                  ? `${Math.max(4, Math.min(100, evt.percent))}%`
-                  : "35%",
-            }}
-          />
-        </div>
-      </div>
-    );
-  };
+  const handleCloseModelModal = useCallback(() => {
+    setModelModal(null);
+  }, []);
 
-  // 紧凑单行模型控制条（仅在“该运行时存在关联模型 且 运行时已安装”时显示）
-  const renderCompactModelBar = (
-    capability: string,
-    runtimeName: string,
-    runtimeMeta: Record<string, unknown> | undefined,
-    matchingModels: RuntimePackageSpec[],
-    matchingLocalModels: InstalledRuntimePackage[]
-  ) => {
-    const installedModelOptions: Array<{ id: string; label: string }> = [];
-    for (const m of matchingModels) {
-      if (installedByKey.has(`${m.category}:${m.id}`)) {
-        installedModelOptions.push({ id: m.id, label: m.name });
-      }
-    }
-    for (const m of matchingLocalModels) {
-      installedModelOptions.push({ id: m.id, label: m.id });
-    }
-
-    const totalCount = matchingModels.length + matchingLocalModels.length;
-    const installedCount = installedModelOptions.length;
-    const activeModelProgress =
-      progress &&
-      progress.category.toLowerCase() === `${capability}-model` &&
-      progress.phase !== "done"
-        ? progress
-        : null;
-
-    const currentValue =
-      capability === "ocr" &&
-      effectiveOcrModelId &&
-      installedModelOptions.some((o) => o.id === effectiveOcrModelId)
-        ? effectiveOcrModelId
-        : installedModelOptions[0]?.id ?? "";
-
-    return (
-      <div className="win-runtime-model-bar">
-        <div className="win-runtime-model-bar-top">
-          <div className="win-runtime-model-bar-left">
-            <HardDrive size={13} />
-            <span className="win-runtime-model-label">模型</span>
-            {installedCount > 0 ? (
-              <select
-                className="win-runtime-model-select"
-                value={currentValue}
-                disabled={isBusy || capability !== "ocr"}
-                onChange={(e) => {
-                  if (capability === "ocr") {
-                    void updateOcrConfig({ modelId: e.target.value });
-                  }
-                }}
-              >
-                {installedModelOptions.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <span className="win-runtime-model-empty">尚未下载模型</span>
-            )}
-          </div>
-          <button
-            type="button"
-            className={installedCount === 0 ? "win-btn-primary" : "win-btn-secondary"}
-            onClick={() =>
-              setModelModal({
-                capability,
-                runtimeName,
-                runtimeMeta,
-              })
-            }
-          >
-            <SlidersHorizontal size={12} />
-            <span>
-              {installedCount === 0
-                ? "选择并下载模型"
-                : `管理模型 (${installedCount}/${totalCount})`}
-            </span>
-          </button>
-        </div>
-        {activeModelProgress && renderProgressBox(activeModelProgress)}
-      </div>
-    );
-  };
-
-  const renderRuntimeCard = (pkg: RuntimePackageSpec, group: CapabilityGroupData) => {
-    const key = `${pkg.category}:${pkg.id}`;
-    const installed = installedByKey.get(key);
-    const isThisInstalling =
-      installingId === key ||
-      (progress?.packageId === pkg.id &&
-        progress?.category === pkg.category &&
-        progress.phase !== "done");
-    const isBatchInstalling = batchInstallingKey === key;
-    const hasUpdate = Boolean(installed && installed.version !== pkg.version);
-    const totalSize = calcPackageSizeBytes(pkg);
-    const activeProgress =
-      progress && progress.packageId === pkg.id && progress.category === pkg.category
-        ? progress
-        : null;
-
-    const matchingModels = group.models.filter((m) => modelMatchesRuntime(m, pkg));
-    const matchingLocalModels = group.extraInstalledModels.filter((m) =>
-      modelMatchesRuntime(m, pkg)
-    );
-    // 仅当该运行时确实有关联模型时才展示模型交互；无模型运行时（如 ffmpeg）保持纯净
-    const supportsModels =
-      matchingModels.length > 0 ||
-      matchingLocalModels.length > 0 ||
-      pkg.meta?.requiresModel === true;
-
-    const hwRecommendedId =
-      group.capability === "ocr" ? capabilities?.recommendedModelId : undefined;
-    const recommendedModel =
-      (hwRecommendedId
-        ? matchingModels.find((m) => m.id === hwRecommendedId)
-        : undefined) ??
-      matchingModels.find((m) => m.meta?.recommended === true) ??
-      matchingModels[0] ??
-      null;
-
-    return (
-      <div key={key} className="win-runtime-card">
-        <div className="win-ocr-pkg-top">
-          <div className="win-ocr-pkg-info">
-            <div className="win-custom-row-title-line">
-              <span className="win-custom-row-title">{pkg.name}</span>
-              <span className="win-tag-pill">v{pkg.version}</span>
-              {totalSize > 0 && (
-                <span className="win-tag-pill">{formatBytes(totalSize)}</span>
-              )}
-              {installed && (
-                <span className="win-ocr-badge is-installed">
-                  <Check size={11} />
-                  {hasUpdate ? `已装 v${installed.version}` : "已安装"}
-                </span>
-              )}
-            </div>
-            {pkg.description && (
-              <div className="win-ocr-pkg-desc">{pkg.description}</div>
-            )}
-          </div>
-
-          <div className="win-custom-row-actions">
-            {!installed && supportsModels && recommendedModel && (
-              <button
-                type="button"
-                className="win-btn-primary"
-                disabled={isBusy}
-                onClick={() =>
-                  void handleInstallRuntimeWithRecommendedModel(pkg, recommendedModel)
-                }
-              >
-                {isBatchInstalling ? (
-                  <>
-                    <Loader2 size={13} className="win-spin" />
-                    <span>部署中</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles size={13} />
-                    <span>一键安装</span>
-                  </>
-                )}
-              </button>
-            )}
-
-            {(!installed || hasUpdate) && (
-              <button
-                type="button"
-                className={
-                  installed || !supportsModels || !recommendedModel
-                    ? "win-btn-primary"
-                    : "win-btn-secondary"
-                }
-                disabled={isBusy}
-                onClick={() => void installSinglePackage(pkg)}
-              >
-                {isThisInstalling && !isBatchInstalling ? (
-                  <>
-                    <Loader2 size={13} className="win-spin" />
-                    <span>安装中</span>
-                  </>
-                ) : (
-                  <>
-                    <Download size={13} />
-                    <span>
-                      {hasUpdate
-                        ? "更新"
-                        : supportsModels && recommendedModel
-                          ? "仅装运行时"
-                          : "安装"}
-                    </span>
-                  </>
-                )}
-              </button>
-            )}
-
-            {installed &&
-              (confirmRemoveKey === key ? (
-                <div className="win-ocr-confirm-group">
-                  <button
-                    type="button"
-                    className="win-btn-warn"
-                    disabled={removingKey === key}
-                    onClick={() =>
-                      void handleRemovePackage(pkg.category, pkg.id, pkg.name)
-                    }
-                  >
-                    {removingKey === key ? "卸载中..." : "确认卸载"}
-                  </button>
-                  <button
-                    type="button"
-                    className="win-btn-secondary"
-                    onClick={() => setConfirmRemoveKey(null)}
-                  >
-                    取消
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className="win-icon-btn-subtle"
-                  title="卸载"
-                  disabled={isBusy}
-                  onClick={() => setConfirmRemoveKey(key)}
-                >
-                  <Trash2 size={14} />
-                </button>
-              ))}
-          </div>
-        </div>
-
-        {activeProgress && renderProgressBox(activeProgress)}
-
-        {installed &&
-          supportsModels &&
-          renderCompactModelBar(
-            group.capability,
-            pkg.name,
-            pkg.meta,
-            matchingModels,
-            matchingLocalModels
-          )}
-      </div>
-    );
-  };
-
-  const renderLocalRuntimeCard = (
-    item: InstalledRuntimePackage,
-    group: CapabilityGroupData
-  ) => {
-    const key = `${item.category}:${item.id}`;
-    const matchingModels = group.models.filter((m) => modelMatchesRuntime(m, item));
-    const matchingLocalModels = group.extraInstalledModels.filter((m) =>
-      modelMatchesRuntime(m, item)
-    );
-    const supportsModels =
-      matchingModels.length > 0 ||
-      matchingLocalModels.length > 0 ||
-      item.meta?.requiresModel === true;
-
-    return (
-      <div key={key} className="win-runtime-card">
-        <div className="win-ocr-pkg-top">
-          <div className="win-ocr-pkg-info">
-            <div className="win-custom-row-title-line">
-              <span className="win-custom-row-title">{item.id}</span>
-              <span className="win-tag-pill">v{item.version}</span>
-              <span className="win-ocr-badge is-installed">本地已安装</span>
-            </div>
-          </div>
-
-          <div className="win-custom-row-actions">
-            {confirmRemoveKey === key ? (
-              <div className="win-ocr-confirm-group">
-                <button
-                  type="button"
-                  className="win-btn-warn"
-                  disabled={removingKey === key}
-                  onClick={() =>
-                    void handleRemovePackage(item.category, item.id, item.id)
-                  }
-                >
-                  {removingKey === key ? "卸载中..." : "确认卸载"}
-                </button>
-                <button
-                  type="button"
-                  className="win-btn-secondary"
-                  onClick={() => setConfirmRemoveKey(null)}
-                >
-                  取消
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="win-icon-btn-subtle"
-                title="卸载"
-                disabled={isBusy}
-                onClick={() => setConfirmRemoveKey(key)}
-              >
-                <Trash2 size={14} />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {supportsModels &&
-          renderCompactModelBar(
-            group.capability,
-            item.id,
-            item.meta,
-            matchingModels,
-            matchingLocalModels
-          )}
-      </div>
-    );
-  };
-
-  // 弹窗内模型列表数据
   const modalGroup = modelModal
     ? capabilityGroups.find((g) => g.capability === modelModal.capability) ?? null
     : null;
-  const modalModels = useMemo(() => {
-    if (!modelModal || !modalGroup) return [];
-    return modalGroup.models.filter((m) =>
-      modelMatchesRuntime(m, { meta: modelModal.runtimeMeta })
-    );
-  }, [modelModal, modalGroup]);
-  const modalLocalModels = useMemo(() => {
-    if (!modelModal || !modalGroup) return [];
-    return modalGroup.extraInstalledModels.filter((m) =>
-      modelMatchesRuntime(m, { meta: modelModal.runtimeMeta })
-    );
-  }, [modelModal, modalGroup]);
 
   return (
     <>
@@ -1054,89 +478,13 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
             }
           >
             {isOcr && (
-              <div className="win-runtime-ocr-controls">
-                <div className="win-ocr-status-bar">
-                  <div className="win-ocr-status-left">
-                    <span
-                      className={`win-ocr-dot ${
-                        capabilities?.activeEngine === "rapidocr"
-                          ? "is-rapid"
-                          : capabilities?.activeEngine === "system"
-                            ? "is-system"
-                            : "is-none"
-                      }`}
-                    />
-                    <span className="win-ocr-status-text">
-                      <strong>{activeEngineLabel}</strong>
-                      {capabilities?.activeModelId
-                        ? ` · ${capabilities.activeModelId}`
-                        : ""}
-                    </span>
-                    {executionModeBadge && (
-                      <span
-                        className={
-                          executionModeBadge.isGpu
-                            ? "win-ocr-badge is-active-model"
-                            : "win-tag-pill"
-                        }
-                        title={executionModeBadge.title}
-                      >
-                        {executionModeBadge.label}
-                      </span>
-                    )}
-                  </div>
-                  <div className="win-ocr-status-right">
-                    {capabilities?.sidecarRunning ? (
-                      <button
-                        type="button"
-                        className="win-btn-secondary"
-                        disabled={stoppingSidecar}
-                        onClick={() => void handleShutdownSidecar()}
-                      >
-                        <Power size={13} />
-                        <span>{stoppingSidecar ? "释放中..." : "释放内存"}</span>
-                      </button>
-                    ) : (
-                      <span className="win-tag-pill">空闲 0 MB</span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="win-ocr-sub-row">
-                  <div className="win-custom-row-title">识别引擎</div>
-                  <SegmentedControl
-                    options={PROVIDER_OPTIONS}
-                    value={ocrCfg.provider}
-                    onChange={(provider) => void updateOcrConfig({ provider })}
-                  />
-                </div>
-
-                <div className="win-ocr-sub-row">
-                  <div className="win-custom-row-title">空闲自动退出</div>
-                  <SegmentedControl
-                    options={IDLE_TIMEOUT_OPTIONS}
-                    value={
-                      IDLE_TIMEOUT_OPTIONS.some(
-                        (o) => o.value === ocrCfg.idleTimeoutSeconds
-                      )
-                        ? ocrCfg.idleTimeoutSeconds
-                        : 90
-                    }
-                    onChange={(idleTimeoutSeconds) =>
-                      void updateOcrConfig({ idleTimeoutSeconds })
-                    }
-                  />
-                </div>
-
-                <div className="win-ocr-sub-row">
-                  <div className="win-custom-row-title">跳过 180° 方向分类</div>
-                  <WinToggleSwitch
-                    checked={ocrCfg.skipCls}
-                    onChange={(skipCls) => void updateOcrConfig({ skipCls })}
-                    ariaLabel="跳过 180° 方向分类"
-                  />
-                </div>
-              </div>
+              <OcrEngineControls
+                capabilities={capabilities}
+                ocrCfg={ocrCfg}
+                stoppingSidecar={stoppingSidecar}
+                onUpdateOcrConfig={updateOcrConfig}
+                onShutdownSidecar={handleShutdownSidecar}
+              />
             )}
 
             {loading ? (
@@ -1152,258 +500,80 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
               </div>
             ) : (
               <div className="win-ocr-pkg-list">
-                {group.runtimes.map((rt) => renderRuntimeCard(rt, group))}
-                {group.extraInstalledRuntimes.map((rt) =>
-                  renderLocalRuntimeCard(rt, group)
-                )}
+                {group.runtimes.map((rt) => (
+                  <RuntimePackageCard
+                    key={`${rt.category}:${rt.id}`}
+                    pkg={rt}
+                    group={group}
+                    capabilities={capabilities}
+                    installedByKey={installedByKey}
+                    installingId={installingId}
+                    batchInstallingKey={batchInstallingKey}
+                    progress={progress}
+                    effectiveOcrModelId={effectiveOcrModelId}
+                    isBusy={isBusy}
+                    confirmRemoveKey={confirmRemoveKey}
+                    removingKey={removingKey}
+                    onSetConfirmRemoveKey={setConfirmRemoveKey}
+                    onInstallSinglePackage={installSinglePackage}
+                    onInstallWithRecommendedModel={
+                      handleInstallRuntimeWithRecommendedModel
+                    }
+                    onRemovePackage={handleRemovePackage}
+                    onUpdateOcrConfig={updateOcrConfig}
+                    onOpenModelModal={setModelModal}
+                    onPauseDownload={handlePauseDownload}
+                    onResumeDownload={handleResumeDownload}
+                    onCancelDownload={handleCancelDownload}
+                  />
+                ))}
+                {group.extraInstalledRuntimes.map((rt) => (
+                  <LocalRuntimePackageCard
+                    key={`${rt.category}:${rt.id}`}
+                    item={rt}
+                    group={group}
+                    installedByKey={installedByKey}
+                    progress={progress}
+                    effectiveOcrModelId={effectiveOcrModelId}
+                    isBusy={isBusy}
+                    confirmRemoveKey={confirmRemoveKey}
+                    removingKey={removingKey}
+                    onSetConfirmRemoveKey={setConfirmRemoveKey}
+                    onRemovePackage={handleRemovePackage}
+                    onUpdateOcrConfig={updateOcrConfig}
+                    onOpenModelModal={setModelModal}
+                    onPauseDownload={handlePauseDownload}
+                    onResumeDownload={handleResumeDownload}
+                    onCancelDownload={handleCancelDownload}
+                  />
+                ))}
               </div>
             )}
           </SettingsCard>
         );
       })}
 
-      {/* 模型选择与管理弹窗 */}
       {modelModal && modalGroup && (
-        <div
-          className="win-runtime-modal-backdrop"
-          onClick={() => setModelModal(null)}
-        >
-          <div
-            className="win-runtime-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="win-runtime-modal-header">
-              <div className="win-runtime-modal-title">
-                <HardDrive size={15} />
-                <span>{modelModal.runtimeName} · 模型管理</span>
-              </div>
-              <button
-                type="button"
-                className="win-icon-btn-subtle"
-                aria-label="关闭"
-                onClick={() => setModelModal(null)}
-              >
-                <X size={15} />
-              </button>
-            </div>
-
-            <div className="win-runtime-modal-body">
-              {modelModal.capability === "ocr" && capabilities && (
-                <div
-                  className="win-ocr-pkg-desc"
-                  style={{ marginBottom: 10 }}
-                  title={capabilities.recommendationReason}
-                >
-                  {capabilities.gpuAvailable && capabilities.gpuName
-                    ? `本机检测到硬件 GPU（${capabilities.gpuName}），推荐使用 ${capabilities.recommendedModelId}。`
-                    : `当前以 CPU 推理为主，推荐使用轻量模型 ${capabilities.recommendedModelId} 以兼顾响应速度。`}
-                </div>
-              )}
-              {modalModels.length === 0 && modalLocalModels.length === 0 ? (
-                <div className="win-ocr-empty">
-                  <AlertCircle size={14} />
-                  <span>暂无可用模型</span>
-                </div>
-              ) : (
-                <div className="win-runtime-models-list">
-                  {modalModels.map((pkg) => {
-                    const key = `${pkg.category}:${pkg.id}`;
-                    const installed = installedByKey.get(key);
-                    const isThisInstalling =
-                      installingId === key ||
-                      (progress?.packageId === pkg.id &&
-                        progress?.category === pkg.category &&
-                        progress.phase !== "done");
-                    const isActiveModel =
-                      modelModal.capability === "ocr" &&
-                      Boolean(installed) &&
-                      effectiveOcrModelId === pkg.id;
-                    const hasUpdate = Boolean(
-                      installed && installed.version !== pkg.version
-                    );
-                    const totalSize = calcPackageSizeBytes(pkg);
-                    const activeProgress =
-                      progress &&
-                      progress.packageId === pkg.id &&
-                      progress.category === pkg.category
-                        ? progress
-                        : null;
-
-                    return (
-                      <div key={key} className="win-runtime-model-row">
-                        <div className="win-ocr-pkg-top">
-                          <div className="win-ocr-pkg-info">
-                            <div className="win-custom-row-title-line">
-                              <span className="win-custom-row-title">{pkg.name}</span>
-                              <span className="win-tag-pill">v{pkg.version}</span>
-                              {totalSize > 0 && (
-                                <span className="win-tag-pill">
-                                  {formatBytes(totalSize)}
-                                </span>
-                              )}
-                              {installed && (
-                                <span className="win-ocr-badge is-installed">
-                                  <Check size={11} />
-                                  {hasUpdate ? `v${installed.version}` : "已安装"}
-                                </span>
-                              )}
-                              {modelModal.capability === "ocr" &&
-                                capabilities?.recommendedModelId === pkg.id && (
-                                  <span
-                                    className="win-tag-pill"
-                                    title={capabilities.recommendationReason}
-                                  >
-                                    本机推荐
-                                  </span>
-                                )}
-                              {isActiveModel && (
-                                <span className="win-ocr-badge is-active-model">
-                                  当前
-                                </span>
-                              )}
-                            </div>
-                            {pkg.description && (
-                              <div className="win-ocr-pkg-desc">{pkg.description}</div>
-                            )}
-                          </div>
-
-                          <div className="win-custom-row-actions">
-                            {modelModal.capability === "ocr" &&
-                              installed &&
-                              !isActiveModel && (
-                                <button
-                                  type="button"
-                                  className="win-btn-secondary"
-                                  disabled={isBusy}
-                                  onClick={() =>
-                                    void updateOcrConfig({ modelId: pkg.id })
-                                  }
-                                >
-                                  使用
-                                </button>
-                              )}
-
-                            {(!installed || hasUpdate) && (
-                              <button
-                                type="button"
-                                className="win-btn-primary"
-                                disabled={isBusy}
-                                onClick={() => void installSinglePackage(pkg)}
-                              >
-                                {isThisInstalling ? (
-                                  <>
-                                    <Loader2 size={13} className="win-spin" />
-                                    <span>下载中</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Download size={13} />
-                                    <span>{hasUpdate ? "更新" : "下载"}</span>
-                                  </>
-                                )}
-                              </button>
-                            )}
-
-                            {installed &&
-                              (confirmRemoveKey === key ? (
-                                <div className="win-ocr-confirm-group">
-                                  <button
-                                    type="button"
-                                    className="win-btn-warn"
-                                    disabled={removingKey === key}
-                                    onClick={() =>
-                                      void handleRemovePackage(
-                                        pkg.category,
-                                        pkg.id,
-                                        pkg.name
-                                      )
-                                    }
-                                  >
-                                    {removingKey === key ? "卸载中..." : "确认"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="win-btn-secondary"
-                                    onClick={() => setConfirmRemoveKey(null)}
-                                  >
-                                    取消
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="win-icon-btn-subtle"
-                                  title="卸载"
-                                  disabled={isBusy}
-                                  onClick={() => setConfirmRemoveKey(key)}
-                                >
-                                  <Trash2 size={14} />
-                                </button>
-                              ))}
-                          </div>
-                        </div>
-                        {activeProgress && renderProgressBox(activeProgress)}
-                      </div>
-                    );
-                  })}
-
-                  {modalLocalModels.map((item) => {
-                    const key = `${item.category}:${item.id}`;
-                    const isActiveModel =
-                      modelModal.capability === "ocr" && effectiveOcrModelId === item.id;
-                    return (
-                      <div key={key} className="win-runtime-model-row">
-                        <div className="win-ocr-pkg-top">
-                          <div className="win-ocr-pkg-info">
-                            <div className="win-custom-row-title-line">
-                              <span className="win-custom-row-title">{item.id}</span>
-                              <span className="win-tag-pill">v{item.version}</span>
-                              <span className="win-ocr-badge is-installed">本地</span>
-                              {isActiveModel && (
-                                <span className="win-ocr-badge is-active-model">
-                                  当前
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="win-custom-row-actions">
-                            {modelModal.capability === "ocr" && !isActiveModel && (
-                              <button
-                                type="button"
-                                className="win-btn-secondary"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  void updateOcrConfig({ modelId: item.id })
-                                }
-                              >
-                                使用
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="win-icon-btn-subtle"
-                              title="卸载"
-                              disabled={isBusy}
-                              onClick={() =>
-                                void handleRemovePackage(
-                                  item.category,
-                                  item.id,
-                                  item.id
-                                )
-                              }
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <RuntimeModelModal
+          modelModal={modelModal}
+          modalGroup={modalGroup}
+          capabilities={capabilities}
+          installedByKey={installedByKey}
+          installingId={installingId}
+          progress={progress}
+          effectiveOcrModelId={effectiveOcrModelId}
+          isBusy={isBusy}
+          confirmRemoveKey={confirmRemoveKey}
+          removingKey={removingKey}
+          onClose={handleCloseModelModal}
+          onSetConfirmRemoveKey={setConfirmRemoveKey}
+          onUpdateOcrConfig={updateOcrConfig}
+          onInstallSinglePackage={installSinglePackage}
+          onRemovePackage={handleRemovePackage}
+          onPauseDownload={handlePauseDownload}
+          onResumeDownload={handleResumeDownload}
+          onCancelDownload={handleCancelDownload}
+        />
       )}
     </>
   );

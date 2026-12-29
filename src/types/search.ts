@@ -34,6 +34,16 @@ export interface SearchItem {
   workingDir?: string | null;
 }
 
+export interface InlinePreview {
+  text: string;
+  copyValue: string;
+  badge?: string | null;
+  action?: "copy" | "open-plugin" | "headless" | null;
+  pluginId?: string | null;
+  featureCode?: string | null;
+  params?: unknown;
+}
+
 export interface SearchResult {
   item: SearchItem;
   score: number;
@@ -41,6 +51,7 @@ export interface SearchResult {
   matchedByRegex?: boolean;
   matchedByOver?: boolean;
   matchedByAttachment?: boolean;
+  inlinePreview?: InlinePreview | null;
 }
 
 export interface PluginSession {
@@ -52,6 +63,7 @@ export interface PluginSession {
   iconUrl?: string | null;
   placeholder?: string | null;
   seedInputFromAttachment?: "none" | "text" | "all";
+  lifecycle?: "ephemeral" | "warm";
   permissions: string[];
   enterSeq?: number;
   route?: string | null;
@@ -74,4 +86,5 @@ export interface IndexStats {
   appCount: number;
   cachePath: string;
   dataRoot: string;
+  hasAsyncInlineProviders?: boolean;
 }

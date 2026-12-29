@@ -56,6 +56,8 @@ interface TaskManagerSnapshot {
 
 interface TaskManagerViewProps {
   filterQuery: string;
+  /** 主窗口是否可见；隐藏时停止轮询，贯彻“隐藏即零唤醒” */
+  active?: boolean;
 }
 
 function formatBytes(bytes: number): string {
@@ -71,7 +73,7 @@ function formatCpu(pct: number): string {
   return `${pct.toFixed(1)}%`;
 }
 
-export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
+export default function TaskManagerView({ filterQuery, active = true }: TaskManagerViewProps) {
   const [snapshot, setSnapshot] = useState<TaskManagerSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
@@ -88,10 +90,11 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
   }, []);
 
   useEffect(() => {
+    if (!active) return;
     refresh();
     const timer = window.setInterval(refresh, 1500);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, active]);
 
   const handleForceKill = useCallback(
     async (pluginId: string) => {
@@ -141,7 +144,7 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
     const list = snapshot?.plugins ?? [];
     const q = filterQuery.trim().toLowerCase();
     return list.filter((p) => {
-      if (onlyRunning && p.status !== "running") return false;
+      if (onlyRunning && p.status !== "running" && p.status !== "warm") return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -156,11 +159,16 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
     [snapshot]
   );
 
+  const warmCount = useMemo(
+    () => (snapshot?.plugins ?? []).filter((p) => p.status === "warm").length,
+    [snapshot]
+  );
+
   const warningCount = useMemo(
     () =>
       (snapshot?.plugins ?? []).filter(
         (p) =>
-          p.totalMemoryBytes + p.frameBytes >= HIGH_MEMORY_THRESHOLD_BYTES ||
+          p.totalMemoryBytes >= HIGH_MEMORY_THRESHOLD_BYTES ||
           p.totalCpuPercent >= HIGH_CPU_THRESHOLD_PERCENT
       ).length,
     [snapshot]
@@ -216,7 +224,9 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
         >
           <div style={{ fontSize: "11px", opacity: 0.68 }}>活跃插件 / 独立窗</div>
           <div style={{ fontSize: "14px", fontWeight: 600, marginTop: "2px" }}>
-            {snapshot ? `${runningCount} 个运行中` : "—"}
+            {snapshot
+              ? `${runningCount} 运行${warmCount > 0 ? ` · ${warmCount} 待机` : ""}`
+              : "—"}
           </div>
           <div style={{ fontSize: "11px", opacity: 0.72, marginTop: "2px" }}>
             {snapshot ? `独立窗口 ${snapshot.totalWindows} 个` : "—"}
@@ -284,7 +294,7 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
               color: "var(--text-primary)",
             }}
           >
-            {onlyRunning ? "仅显示运行中 ✓" : "仅显示运行中"}
+            {onlyRunning ? "仅显示活跃/待机 ✓" : "仅显示活跃/待机"}
           </button>
           <span style={{ fontSize: "12px", opacity: 0.65 }}>
             共 {filteredPlugins.length} 个插件
@@ -356,8 +366,10 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
         ) : (
           filteredPlugins.map((plugin) => {
             const isRunning = plugin.status === "running";
+            const isWarm = plugin.status === "warm";
+            const canForceKill = isRunning || isWarm;
             const isBusy = busyPlugin === plugin.pluginId;
-            const highMem = plugin.totalMemoryBytes + plugin.frameBytes >= HIGH_MEMORY_THRESHOLD_BYTES;
+            const highMem = plugin.totalMemoryBytes >= HIGH_MEMORY_THRESHOLD_BYTES;
             const highCpu = plugin.totalCpuPercent >= HIGH_CPU_THRESHOLD_PERCENT;
             const isWarning = highMem || highCpu;
             return (
@@ -373,7 +385,9 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
                     ? "1px solid rgba(245, 158, 11, 0.55)"
                     : isRunning
                       ? "1px solid rgba(52, 211, 153, 0.35)"
-                      : "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                      : isWarm
+                        ? "1px solid rgba(96, 165, 250, 0.3)"
+                        : "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
                   display: "flex",
                   flexDirection: "column",
                   gap: "8px",
@@ -398,17 +412,27 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
                           borderRadius: "999px",
                           background: isRunning
                             ? "rgba(16, 185, 129, 0.18)"
-                            : plugin.enabled
-                              ? "rgba(148, 163, 184, 0.16)"
-                              : "rgba(239, 68, 68, 0.15)",
+                            : isWarm
+                              ? "rgba(96, 165, 250, 0.16)"
+                              : plugin.enabled
+                                ? "rgba(148, 163, 184, 0.16)"
+                                : "rgba(239, 68, 68, 0.15)",
                           color: isRunning
                             ? "#34d399"
-                            : plugin.enabled
-                              ? "var(--text-secondary)"
-                              : "#f87171",
+                            : isWarm
+                              ? "#60a5fa"
+                              : plugin.enabled
+                                ? "var(--text-secondary)"
+                                : "#f87171",
                         }}
                       >
-                        {isRunning ? "运行中" : plugin.enabled ? "空闲" : "已停用"}
+                        {isRunning
+                          ? "运行中"
+                          : isWarm
+                            ? "待机 (热复用)"
+                            : plugin.enabled
+                              ? "空闲"
+                              : "已停用"}
                       </span>
                       {isWarning && (
                         <span
@@ -463,17 +487,17 @@ export default function TaskManagerView({ filterQuery }: TaskManagerViewProps) {
 
                     <button
                       type="button"
-                      disabled={!isRunning || isBusy}
+                      disabled={!canForceKill || isBusy}
                       onClick={() => handleForceKill(plugin.pluginId)}
                       style={{
                         padding: "4px 10px",
                         borderRadius: "6px",
                         fontSize: "12px",
-                        cursor: isRunning && !isBusy ? "pointer" : "not-allowed",
-                        opacity: isRunning ? 1 : 0.4,
+                        cursor: canForceKill && !isBusy ? "pointer" : "not-allowed",
+                        opacity: canForceKill ? 1 : 0.4,
                         border: "1px solid rgba(239, 68, 68, 0.45)",
-                        background: isRunning ? "rgba(239, 68, 68, 0.14)" : "transparent",
-                        color: isRunning ? "#f87171" : "var(--text-secondary)",
+                        background: canForceKill ? "rgba(239, 68, 68, 0.14)" : "transparent",
+                        color: canForceKill ? "#f87171" : "var(--text-secondary)",
                       }}
                     >
                       强制关闭

@@ -126,6 +126,8 @@ export interface LocalImportResult {
 
 export interface PluginStoreViewProps {
   filterQuery: string;
+  /** 主窗口是否可见；隐藏时暂停轮播等定时器 */
+  active?: boolean;
   onOpenPlugin: (pluginId: string, featureCode?: string) => void;
   onOpenPluginSettings?: (pluginId: string) => void;
   onConfigUpdated?: (next: LukitConfig) => void;
@@ -274,7 +276,66 @@ export const PERMISSION_DESCRIPTIONS: Record<
     title: "执行系统命令",
     desc: "在受控权限网关下调用指定的本机命令行程序",
   },
+  "shell.open": {
+    title: "打开系统文件操作框",
+    desc: "调用系统文件属性窗口或“打开方式”对话框（仅限用户已授权的文件）",
+  },
+  "fs.trash": {
+    title: "移至回收站",
+    desc: "将用户已授权目录内的指定文件安全移入操作系统回收站",
+  },
+  "attachment.read": {
+    title: "读取会话附件与媒体",
+    desc: "读取当前通过主搜索框或拖放传递给插件的文件与图片",
+  },
+  "media.read": {
+    title: "读取授权媒体文件",
+    desc: "通过受控令牌访问用户显式打开或拖入的本地图片/媒体文件",
+  },
+  "search.inline": {
+    title: "搜索行内即时预览",
+    desc: "在主搜索框结果中直接提供 0-WebView 快捷预览与一键复制条目",
+  },
+  "runtime.invoke": {
+    title: "调用宿主本地运行时",
+    desc: "按需调用宿主统一托管的离线 AI / 多媒体本地运行时（空闲自动退出）",
+  },
+  "system.wallpaper": {
+    title: "设置桌面壁纸",
+    desc: "将用户已授权的本地图片设置为系统桌面壁纸",
+  },
+  "system.fileAssociation": {
+    title: "注册系统文件关联",
+    desc: "在用户级注册表中将插件注册为特定扩展名的可选打开方式",
+  },
+  "system.settings": {
+    title: "调整系统集成设置",
+    desc: "读写受控的系统桌面壁纸或文件关联集成设置",
+  },
 };
+
+export function describePermission(perm: string): { title: string; desc: string } {
+  const exact = PERMISSION_DESCRIPTIONS[perm];
+  if (exact) return exact;
+  if (perm.startsWith("shell.exec:")) {
+    const bin = perm.slice("shell.exec:".length).trim();
+    return {
+      title: `执行指定命令（${bin || "受限"}）`,
+      desc: `仅允许在受控权限网关下调用系统 PATH 中的 ${bin || "指定"} 命令（禁止路径穿越）`,
+    };
+  }
+  if (perm.startsWith("runtime.")) {
+    const cap = perm.slice("runtime.".length).trim();
+    return {
+      title: `本地共享运行时（${cap || "通用"}）`,
+      desc: `按需调用宿主托管的 ${cap || "指定"} 离线本地运行时能力（空闲自动回收）`,
+    };
+  }
+  return {
+    title: perm,
+    desc: "自定义插件声明权限",
+  };
+}
 
 export function inferCategory(
   rawCategory: string | undefined,

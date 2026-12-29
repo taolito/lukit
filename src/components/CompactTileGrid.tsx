@@ -181,14 +181,22 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
       <div className="compact-tile-grid" role="listbox">
         {items.map((entry, idx) => {
           const isSelected = idx === selectedIndex;
+          const inlineHint =
+            entry.inlinePreview?.action === "open-plugin"
+              ? "（回车/点击打开插件）"
+              : entry.inlinePreview?.action === "headless"
+              ? "（回车/点击立即执行）"
+              : "（回车/点击立即复制）";
           return (
             <button
-              key={entry.item.id}
+              key={`${entry.item.id}::${idx}`}
               type="button"
               role="option"
               aria-selected={isSelected}
               title={
-                entry.item.category === "app"
+                entry.inlinePreview
+                  ? `${entry.inlinePreview.text}${inlineHint}`
+                  : entry.item.category === "app"
                   ? `${entry.item.title}（Ctrl+点击 / Enter 以管理员运行）`
                   : entry.item.title
               }
@@ -203,7 +211,9 @@ export const CompactTileGrid: React.FC<CompactTileGridProps> = ({
               }
             >
               <TileIcon item={entry.item} iconVersion={iconVersion} />
-              <span className="tile-label">{entry.item.title}</span>
+              <span className="tile-label">
+                {entry.inlinePreview ? entry.inlinePreview.text : entry.item.title}
+              </span>
             </button>
           );
         })}

@@ -28,6 +28,8 @@ const INITIAL_VISIBLE_COUNT = 20;
 const LOAD_MORE_BATCH_SIZE = 20;
 
 export interface PluginListViewProps {
+  /** 主窗口是否可见；隐藏时暂停精选轮播 */
+  active?: boolean;
   activeNav: StoreNavKey;
   sortMode: StoreSortMode;
   setSortMode: React.Dispatch<React.SetStateAction<StoreSortMode>>;
@@ -52,6 +54,7 @@ export interface PluginListViewProps {
 }
 
 export const PluginListView: React.FC<PluginListViewProps> = ({
+  active = true,
   activeNav,
   sortMode,
   setSortMode,
@@ -86,12 +89,12 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
   }, [featuredIdsKey]);
 
   useEffect(() => {
-    if (featuredCount <= 1 || carouselPaused) return;
+    if (!active || featuredCount <= 1 || carouselPaused) return;
     const timer = window.setInterval(() => {
       setFeaturedIndex((prev) => (prev + 1) % featuredCount);
     }, FEATURED_AUTOPLAY_MS);
     return () => window.clearInterval(timer);
-  }, [featuredCount, carouselPaused]);
+  }, [active, featuredCount, carouselPaused]);
 
   const activeFeaturedIndex =
     featuredCount > 0 ? featuredIndex % featuredCount : 0;
