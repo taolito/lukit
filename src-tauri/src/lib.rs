@@ -4,6 +4,7 @@ mod clipboard_history;
 mod commands;
 mod config;
 mod crypto;
+pub mod deep_link;
 mod error;
 pub mod file_associations;
 mod hotkey;
@@ -29,7 +30,7 @@ use crate::commands::{spawn_background_app_scan, AppState};
 use crate::config::{ensure_default_files, load_config, load_enabled_plugins};
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::build_indexed_plugins;
-use crate::plugin::protocol::handle_plugin_request;
+use crate::plugin::protocol::handle_plugin_request_with_referer;
 use crate::search::engine::{builtin_items, IndexedItem, SearchEngine};
 
 #[cfg(target_os = "windows")]
@@ -65,11 +66,13 @@ fn acquire_single_instance_or_focus_existing() -> Option<(isize, isize)> {
     let err = unsafe { GetLastError() };
     let event_name = encode_wide_null(SINGLE_INSTANCE_ACTIVATE_EVENT);
     if err == ERROR_ALREADY_EXISTS {
-        // 若二次启动携带了本地文件路径参数，先写入无锁队列再唤醒主实例直达对应插件窗口
+        // 若二次启动携带了本地文件路径或 lukit:// 深度链接参数，先写入无锁队列再唤醒主实例直达目标
         let cli_files = file_associations::extract_file_paths_from_args(std::env::args());
-        if !cli_files.is_empty() {
+        let cli_links = deep_link::extract_deep_links_from_args(std::env::args());
+        if !cli_files.is_empty() || !cli_links.is_empty() {
             if let Ok(paths) = LukitPaths::resolve() {
                 let _ = file_associations::enqueue_open_files(&paths, &cli_files);
+                let _ = deep_link::enqueue_deep_links(&paths, &cli_links);
             }
         }
         // 已有实例运行：授予前台激活权限并通过命名事件通知主实例走统一的 show_launcher 流程（唤醒 WebView2 + 保护期 + 定位）
@@ -114,6 +117,16 @@ fn spawn_single_instance_activate_listener(app: tauri::AppHandle, event_handle: 
             let app_for_main = app.clone();
             let _ = app.run_on_main_thread(move || {
                 let state = app_for_main.state::<AppState>();
+                let pending_links = deep_link::drain_pending_deep_links(&state.paths);
+                if !pending_links.is_empty()
+                    && deep_link::route_deep_links(
+                        &app_for_main,
+                        &state.paths,
+                        &pending_links,
+                    )
+                {
+                    return;
+                }
                 let pending = file_associations::drain_pending_open_files(&state.paths);
                 if !pending.is_empty()
                     && file_associations::route_open_files_to_plugin(
@@ -175,6 +188,7 @@ pub fn run() {
     }
 
     if let Ok(enabled_plugins) = load_enabled_plugins(&paths) {
+        search::inline_index::load_enabled_inline_indexes(&paths, &enabled_plugins);
         let plugin_items = build_indexed_plugins(&paths, &enabled_plugins);
         if !plugin_items.is_empty() {
             initial_indexed.extend(plugin_items);
@@ -193,13 +207,23 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .register_uri_scheme_protocol("plugin", move |_ctx, request| {
             let uri = request.uri().to_string();
-            handle_plugin_request(&protocol_paths, &uri)
+            let referer = request
+                .headers()
+                .get("referer")
+                .and_then(|v| v.to_str().ok());
+            handle_plugin_request_with_referer(&protocol_paths, &uri, referer)
         })
         .register_asynchronous_uri_scheme_protocol("storemedia", move |_ctx, request, responder| {
             let uri = request.uri().to_string();
+            let referer = request
+                .headers()
+                .get("referer")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
             store::media_cache::handle_store_media_request_async(
                 media_cache_paths.clone(),
                 uri,
+                referer,
                 responder,
             );
         })
@@ -229,11 +253,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::search_items,
+            commands::query_plugin_inline_previews,
             commands::consume_new_clipboard_attachment,
             commands::read_clipboard_attachment,
             commands::get_recent_items,
             commands::execute_item,
             commands::plugin_invoke,
+            commands::cleanup_plugin_embedded_session,
             commands::sync_plugin_attachment_scope,
             commands::set_main_window_pinned,
             commands::get_main_window_pinned,
@@ -284,6 +310,7 @@ pub fn run() {
             commands::get_plugin_settings,
             commands::save_plugin_settings,
             commands::set_plugin_secret_from_host,
+            commands::resolve_host_secret_prompt,
             commands::list_plugin_secrets_meta,
             commands::delete_plugin_secret_from_host,
             commands::get_ocr_capabilities,
@@ -365,115 +392,15 @@ pub fn run() {
                             (cfg.shortcut.clone(), cfg.plugin_shortcuts.clone())
                         };
 
-                        // 优先匹配插件级或功能级（<plugin_id>:<feature_code>）专属快捷键
+                        // 优先匹配插件级或页面/功能级（<plugin_id>[:<target>][@window|@main]）专属快捷键
                         for (target_key, raw_key) in plugin_shortcuts {
                             if let Ok((sc, _)) = hotkey::parse_hotkey(&raw_key) {
                                 if sc == *shortcut {
-                                    let (plugin_id, feature_code_opt, open_mode_opt) =
-                                        crate::plugin::manifest::parse_shortcut_target_full(&target_key);
-                                    if let Ok(manifest) =
-                                        crate::plugin::cache::get_enabled_manifest_cached(
-                                            &state.paths,
-                                            plugin_id,
-                                        )
-                                    {
-                                        {
-                                            let declared_pages =
-                                                crate::plugin::manifest::resolve_declared_pages(
-                                                    &manifest,
-                                                );
-                                            let matched_page = match feature_code_opt {
-                                                Some(pid_or_page) => declared_pages
-                                                    .iter()
-                                                    .find(|p| p.id == pid_or_page)
-                                                    .cloned(),
-                                                None => declared_pages
-                                                    .iter()
-                                                    .find(|p| p.default)
-                                                    .or_else(|| declared_pages.first())
-                                                    .cloned(),
-                                            };
-
-                                            let Some(page) = matched_page else {
-                                                return;
-                                            };
-                                            let _ = open_mode_opt;
-
-                                            if page.kind == "window" {
-                                                if let Some(base_spec) = page.window_mode.clone() {
-                                                    let spec_owned = state
-                                                        .config
-                                                        .lock()
-                                                        .ok()
-                                                        .and_then(|cfg| {
-                                                            let fc_key =
-                                                                crate::config::plugin_window_override_key(
-                                                                    plugin_id,
-                                                                    Some(&page.id),
-                                                                );
-                                                            cfg.plugin_window_overrides
-                                                                .get(&fc_key)
-                                                                .or_else(|| {
-                                                                    cfg.plugin_window_overrides
-                                                                        .get(plugin_id)
-                                                                })
-                                                                .map(|ov| {
-                                                                    window::merge_plugin_window_spec(
-                                                                        &base_spec,
-                                                                        ov,
-                                                                    )
-                                                                })
-                                                        })
-                                                        .unwrap_or(base_spec);
-                                                    if commands::manifest_allows_standalone_window(
-                                                        &manifest,
-                                                        &spec_owned.mode,
-                                                    ) {
-                                                        let app_clone = app.clone();
-                                                        let manifest_owned = manifest.clone();
-                                                        let page_id_owned = page.id.clone();
-                                                        tauri::async_runtime::spawn(async move {
-                                                            let _ = window::toggle_plugin_window_for_manifest(
-                                                                &app_clone,
-                                                                &manifest_owned,
-                                                                Some(&page_id_owned),
-                                                                &spec_owned,
-                                                            );
-                                                        });
-                                                    }
-                                                }
-                                                return;
-                                            }
-
-                                            let effective_feature = manifest
-                                                .features
-                                                .first()
-                                                .map(|f| f.code.clone())
-                                                .unwrap_or_else(|| "default".to_string());
-                                            let route_owned = page.route.clone();
-                                            let mut params_map = match page.params.clone() {
-                                                Some(serde_json::Value::Object(map)) => map,
-                                                _ => serde_json::Map::new(),
-                                            };
-                                            params_map.insert(
-                                                "pageId".to_string(),
-                                                serde_json::Value::String(page.id.clone()),
-                                            );
-                                            let params_val =
-                                                Some(serde_json::Value::Object(params_map));
-                                            let pid_owned = plugin_id.to_string();
-                                            let app_for_main = app.clone();
-                                            let _ = app.run_on_main_thread(move || {
-                                                let _ = window::emit_open_plugin_with_route(
-                                                    &app_for_main,
-                                                    &pid_owned,
-                                                    &effective_feature,
-                                                    route_owned.as_deref(),
-                                                    params_val,
-                                                );
-                                            });
-                                        }
-                                    }
+                                    crate::plugin::entry::dispatch_plugin_shortcut_trigger(
+                                        app,
+                                        &state.paths,
+                                        &target_key,
+                                    );
                                     return;
                                 }
                             }
@@ -485,47 +412,48 @@ pub fn run() {
                                 let _ = app.run_on_main_thread(move || {
                                     let _ = window::toggle_launcher(&app_for_main);
                                 });
-                                return;
                             }
                         }
-                        let app_for_main = app.clone();
-                        let _ = app.run_on_main_thread(move || {
-                            let _ = window::toggle_launcher(&app_for_main);
-                        });
                     })
                     .build(),
             )
             .setup(move |app| {
                 #[cfg(target_os = "windows")]
-                spawn_single_instance_activate_listener(app.handle().clone(), single_instance_event);
+                {
+                    spawn_single_instance_activate_listener(app.handle().clone(), single_instance_event);
+                    deep_link::ensure_windows_url_protocol_registered();
+                }
 
                 let silent_autostart = std::env::args().any(|a| a == autostart::AUTOSTART_ARG);
                 let startup_files = file_associations::extract_file_paths_from_args(std::env::args());
-                if !startup_files.is_empty() {
-                    let app_open = app.handle().clone();
-                    tauri::async_runtime::spawn(async move {
-                        let state = app_open.state::<AppState>();
-                        let _ = file_associations::route_open_files_to_plugin(
-                            &app_open,
-                            &state.paths,
-                            &startup_files,
-                        );
-                    });
+                let startup_links = deep_link::extract_deep_links_from_args(std::env::args());
+                let has_startup_route = !startup_links.is_empty() || !startup_files.is_empty();
+                if has_startup_route {
+                    let startup_paths = app.state::<AppState>().paths.clone();
+                    if !startup_links.is_empty() {
+                        let _ = deep_link::enqueue_deep_links(&startup_paths, &startup_links);
+                    }
+                    if !startup_files.is_empty() {
+                        let _ = file_associations::enqueue_open_files(&startup_paths, &startup_files);
+                    }
                 }
+                let suppress_initial_main_show = silent_autostart || has_startup_route;
                 if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                     let _ = main_win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
                     window::init_main_window_fixed_surface(&main_win);
                     memory::configure_webview_surface(
                         &main_win,
-                        if silent_autostart {
+                        if suppress_initial_main_show {
                             memory::WebviewMemoryLevel::Low
                         } else {
                             memory::WebviewMemoryLevel::Normal
                         },
                     );
                     memory::schedule_startup_convergence(app.handle());
-                    if silent_autostart {
-                        memory::on_main_window_hidden(app.handle());
+                    if suppress_initial_main_show {
+                        if silent_autostart {
+                            memory::on_main_window_hidden(app.handle());
+                        }
                     } else {
                         window::mark_window_shown();
                         let startup_gen = window::current_main_show_gen();
@@ -573,7 +501,7 @@ pub fn run() {
                                             spawn_background_app_scan(app.clone());
                                         }
                                         "tray_quit" => {
-                                            plugin::sidecar_sessions::kill_all_sidecar_sessions("tray-quit");
+                                            shutdown_all_host_subsystems("tray-quit");
                                             app.exit(0);
                                         }
                                         _ => {
@@ -677,8 +605,7 @@ pub fn run() {
         Ok(app) => {
             app.run(|_app_handle, event| {
                 if let tauri::RunEvent::Exit = event {
-                    plugin::sidecar_sessions::kill_all_sidecar_sessions("host-exit");
-                    plugin::gateway::ocr::shutdown_ocr_sidecar();
+                    shutdown_all_host_subsystems("host-exit");
                 }
             });
         }
@@ -686,4 +613,16 @@ pub fn run() {
             eprintln!("error while building Lukit application: {err}");
         }
     }
+}
+
+/// 宿主退出统一回收入口（托盘退出与进程退出共用，避免遗漏任何子进程或活跃流）
+fn shutdown_all_host_subsystems(reason: &str) {
+    plugin::gateway::stream::cancel_all_streams();
+    plugin::gateway::clear_pinned_http_clients();
+    plugin::gateway::media_scope::stop_all_dir_watchers();
+    plugin::gateway::release_dxgi_state();
+    search::inline_index::shutdown_inline_sidecar_pool();
+    plugin::sidecar_sessions::kill_all_sidecar_sessions(reason);
+    plugin::gateway::ocr::shutdown_ocr_sidecar();
+    plugin::gateway::runtime_pool::shutdown_all_runtime_workers();
 }

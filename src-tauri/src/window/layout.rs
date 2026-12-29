@@ -324,6 +324,7 @@ pub struct DisplaysSnapshot {
 #[derive(Debug, Clone)]
 pub struct ResolvedDisplayTarget {
     pub id: Option<String>,
+    #[allow(dead_code)]
     pub is_virtual: bool,
     pub bounds: DisplayRect,
     pub work_area: DisplayRect,

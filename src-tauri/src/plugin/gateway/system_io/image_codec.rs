@@ -282,14 +282,47 @@ pub fn decode_image_base64_to_rgba(raw: &str) -> LukitResult<(u32, u32, Vec<u8>)
     decode_png_bytes_to_rgba(&bytes)
 }
 
+const MAX_DECODE_IMAGE_DIM: u32 = 16_384;
+const MAX_DECODE_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
+fn validate_decoded_image_dimensions(width: u32, height: u32) -> LukitResult<()> {
+    if width == 0 || height == 0 {
+        return Err(LukitError::InvalidPluginAction("图片尺寸必须大于 0".into()));
+    }
+    if width > MAX_DECODE_IMAGE_DIM || height > MAX_DECODE_IMAGE_DIM {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "图片尺寸超出安全上限（最大 {MAX_DECODE_IMAGE_DIM}x{MAX_DECODE_IMAGE_DIM}，当前 {width}x{height}）"
+        )));
+    }
+    let rgba_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| LukitError::InvalidPluginAction("图片像素字节数溢出".into()))?;
+    if rgba_bytes > MAX_DECODE_RGBA_BYTES {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "图片解码后内存超出安全上限（{} MiB）",
+            MAX_DECODE_RGBA_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 pub fn decode_png_bytes_to_rgba(bytes: &[u8]) -> LukitResult<(u32, u32, Vec<u8>)> {
     let decoder = png::Decoder::new(Cursor::new(bytes));
     let mut reader = decoder
         .read_info()
         .map_err(|e| LukitError::InvalidPluginAction(format!("仅支持 PNG 格式图片：{e}")))?;
+    let header_info = reader.info();
+    validate_decoded_image_dimensions(header_info.width, header_info.height)?;
     let buf_size = reader
         .output_buffer_size()
         .ok_or_else(|| LukitError::InvalidPluginAction("无法计算 PNG 解码缓冲区大小".into()))?;
+    if buf_size > MAX_DECODE_RGBA_BYTES {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "PNG 解码缓冲区超出安全上限（{} MiB）",
+            MAX_DECODE_RGBA_BYTES / (1024 * 1024)
+        )));
+    }
     let mut buf = vec![0; buf_size];
     let info = reader
         .next_frame(&mut buf)
@@ -339,10 +372,31 @@ pub(in crate::plugin::gateway) fn strip_base64_prefix(raw: &str) -> &str {
 }
 
 
-/// 跨平台读取图片文件并解码为 RGBA8（Windows 优先使用 WIC 支持 JPEG/PNG/WebP/GIF/BMP/TIFF/HEIC/RAW，其他平台回退 PNG）
+const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 跨平台读取图片文件并解码为 RGBA8（带文件体积上限保护；Windows 优先使用 WIC，其他平台回退 PNG）
 pub fn decode_image_file_to_rgba(path: &std::path::Path) -> LukitResult<(u32, u32, Vec<u8>)> {
-    let bytes = std::fs::read(path)
+    use std::io::Read;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("读取图片文件信息失败：{e}")))?;
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "图片文件超出安全上限（最大 {} MiB）",
+            MAX_IMAGE_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| LukitError::InvalidPluginAction(format!("打开图片文件失败：{e}")))?;
+    let mut bytes = Vec::with_capacity(meta.len().min(8 * 1024 * 1024) as usize);
+    file.take(MAX_IMAGE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| LukitError::InvalidPluginAction(format!("读取图片文件失败：{e}")))?;
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return Err(LukitError::InvalidPluginAction(format!(
+            "图片文件超出安全上限（最大 {} MiB）",
+            MAX_IMAGE_FILE_BYTES / (1024 * 1024)
+        )));
+    }
     decode_image_bytes_to_rgba(&bytes)
 }
 
@@ -393,6 +447,7 @@ fn decode_image_bytes_wic_to_rgba(bytes: &[u8]) -> LukitResult<(u32, u32, Vec<u8
     let height = decoder
         .OrientedPixelHeight()
         .map_err(|e| LukitError::InvalidPluginAction(format!("获取图片高度失败：{e}")))?;
+    validate_decoded_image_dimensions(width, height)?;
     let pixel_data = decoder
         .GetPixelDataTransformedAsync(
             BitmapPixelFormat::Rgba8,
@@ -627,5 +682,34 @@ mod tests {
         assert_eq!(decoded, rgba);
 
         let _ = crate::plugin::capture_frames::release_capture_frame("test-crop-plugin", Some(&fid));
+    }
+
+    #[test]
+    fn decode_png_rejects_oversized_dimensions_before_alloc() {
+        assert!(validate_decoded_image_dimensions(0, 10).is_err());
+        assert!(validate_decoded_image_dimensions(20_000, 10).is_err());
+        assert!(validate_decoded_image_dimensions(10_000, 10_000).is_err());
+        assert!(validate_decoded_image_dimensions(3840, 2160).is_ok());
+
+        // 构造仅含 PNG 签名 + 65535x65535 IHDR 的畸形头（无像素数据），验证在分配巨量缓冲区前即拒绝
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&65535u32.to_be_bytes());
+        ihdr.extend_from_slice(&65535u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut crafted = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        crafted.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        crafted.extend_from_slice(b"IHDR");
+        crafted.extend_from_slice(&ihdr);
+        // CRC32 for b"IHDR" + ihdr
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in b"IHDR".iter().chain(ihdr.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        crafted.extend_from_slice(&(!crc).to_be_bytes());
+        assert!(decode_png_bytes_to_rgba(&crafted).is_err());
     }
 }

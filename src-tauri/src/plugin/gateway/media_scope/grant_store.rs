@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -12,10 +12,30 @@ const MAX_GRANTED_DIRS_PER_PLUGIN: usize = 64;
 const MAX_GRANTED_FILES_PER_PLUGIN: usize = 512;
 
 #[derive(Default)]
-struct PluginMediaScope {
+pub(super) struct PluginMediaScope {
     token: String,
-    dirs: HashSet<PathBuf>,
+    /// FIFO/LRU 队列：达上限时优先淘汰最久未授权/访问的目录，并联动撤销子文件与目录监听
+    dirs: VecDeque<PathBuf>,
     files: HashSet<PathBuf>,
+}
+
+fn record_dir_lru(scope: &mut PluginMediaScope, dir: PathBuf) -> Option<PathBuf> {
+    if let Some(pos) = scope.dirs.iter().position(|d| d == &dir) {
+        if let Some(existing) = scope.dirs.remove(pos) {
+            scope.dirs.push_back(existing);
+        }
+        return None;
+    }
+    let evicted = if scope.dirs.len() >= MAX_GRANTED_DIRS_PER_PLUGIN {
+        scope.dirs.pop_front()
+    } else {
+        None
+    };
+    if let Some(ref old) = evicted {
+        scope.files.retain(|f| !f.starts_with(old));
+    }
+    scope.dirs.push_back(dir);
+    evicted
 }
 
 static MEDIA_SCOPES: OnceLock<Mutex<HashMap<String, PluginMediaScope>>> = OnceLock::new();
@@ -57,25 +77,24 @@ pub fn grant_file_with_sibling_dir(plugin_id: &str, file_path: &Path) -> LukitRe
             file_path.display()
         ))
     })?;
-    let mut map = media_scopes().lock().map_err(|_| LukitError::StateLock)?;
-    let scope = map.entry(pid.to_string()).or_default();
-    let token = ensure_scope_token(scope);
+    let (token, evicted_dir) = {
+        let mut map = media_scopes().lock().map_err(|_| LukitError::StateLock)?;
+        let scope = map.entry(pid.to_string()).or_default();
+        let token = ensure_scope_token(scope);
 
-    if scope.files.len() < MAX_GRANTED_FILES_PER_PLUGIN {
-        scope.files.insert(canonical.clone());
-    }
-    let dir_target = if canonical.is_dir() {
-        Some(canonical.clone())
-    } else {
-        canonical.parent().map(Path::to_path_buf)
-    };
-    if let Some(dir) = dir_target {
-        if scope.dirs.len() >= MAX_GRANTED_DIRS_PER_PLUGIN && !scope.dirs.contains(&dir) {
-            if let Some(old) = scope.dirs.iter().next().cloned() {
-                scope.dirs.remove(&old);
-            }
+        if scope.files.len() < MAX_GRANTED_FILES_PER_PLUGIN {
+            scope.files.insert(canonical.clone());
         }
-        scope.dirs.insert(dir);
+        let dir_target = if canonical.is_dir() {
+            Some(canonical.clone())
+        } else {
+            canonical.parent().map(Path::to_path_buf)
+        };
+        let evicted = dir_target.and_then(|dir| record_dir_lru(scope, dir));
+        (token, evicted)
+    };
+    if let Some(old) = evicted_dir {
+        super::dir_watch::stop_dir_watcher(pid, Some(&old.to_string_lossy()));
     }
     Ok(token)
 }
@@ -95,15 +114,16 @@ pub fn grant_dir(plugin_id: &str, dir_path: &Path) -> LukitResult<(PathBuf, Stri
     if !canonical.is_dir() {
         return Err(LukitError::InvalidPluginAction("目标路径不是目录".into()));
     }
-    let mut map = media_scopes().lock().map_err(|_| LukitError::StateLock)?;
-    let scope = map.entry(pid.to_string()).or_default();
-    let token = ensure_scope_token(scope);
-    if scope.dirs.len() >= MAX_GRANTED_DIRS_PER_PLUGIN && !scope.dirs.contains(&canonical) {
-        if let Some(old) = scope.dirs.iter().next().cloned() {
-            scope.dirs.remove(&old);
-        }
+    let (token, evicted_dir) = {
+        let mut map = media_scopes().lock().map_err(|_| LukitError::StateLock)?;
+        let scope = map.entry(pid.to_string()).or_default();
+        let token = ensure_scope_token(scope);
+        let evicted = record_dir_lru(scope, canonical.clone());
+        (token, evicted)
+    };
+    if let Some(old) = evicted_dir {
+        super::dir_watch::stop_dir_watcher(pid, Some(&old.to_string_lossy()));
     }
-    scope.dirs.insert(canonical.clone());
     Ok((canonical, token))
 }
 
@@ -144,7 +164,6 @@ pub fn verify_path_authorized(plugin_id: &str, raw_path: &str) -> LukitResult<Pa
 }
 
 /// 清理插件的媒体作用域与活跃目录监听器（插件卸载/禁用时调用）
-#[allow(dead_code)]
 pub fn clear_plugin_media_scope(plugin_id: &str) {
     let pid = plugin_id.trim();
     if let Ok(mut map) = media_scopes().lock() {
@@ -162,7 +181,7 @@ pub fn revoke_dir(plugin_id: &str, dir_path: &Path) {
     let canonical = fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
     if let Ok(mut map) = media_scopes().lock() {
         if let Some(scope) = map.get_mut(pid) {
-            scope.dirs.remove(&canonical);
+            scope.dirs.retain(|d| d != &canonical);
             scope.files.retain(|f| !f.starts_with(&canonical));
         }
     }

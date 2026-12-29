@@ -71,9 +71,9 @@ impl UiTreeSnapshotOptions {
         SanitizedOptions {
             viewport: self.bounds.unwrap_or(default_viewport),
             max_windows: self.max_windows.unwrap_or(8).clamp(1, 32),
-            max_depth: self.max_depth.unwrap_or(16).clamp(1, 32),
-            max_nodes: self.max_nodes.unwrap_or(2400).clamp(64, 6000),
-            timeout_ms: self.timeout_ms.unwrap_or(180).clamp(20, 2000),
+            max_depth: self.max_depth.unwrap_or(24).clamp(1, 40),
+            max_nodes: self.max_nodes.unwrap_or(3600).clamp(64, 6000),
+            timeout_ms: self.timeout_ms.unwrap_or(360).clamp(20, 2000),
             include_names: self.include_names.unwrap_or(false),
             include_offscreen: self.include_offscreen.unwrap_or(false),
             min_size: self.min_size.unwrap_or(4).clamp(1, 64),
@@ -259,6 +259,7 @@ struct CandidateWindow {
     info: DesktopWindowInfo,
     clipped_bounds: window::DisplayRect,
     is_opaque_occluder: bool,
+    is_taskbar: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -346,6 +347,7 @@ fn collect_candidate_windows_windows(cfg: SanitizedOptions) -> Vec<CandidateWind
             },
             clipped_bounds,
             is_opaque_occluder,
+            is_taskbar,
         });
         1
     }
@@ -537,6 +539,8 @@ fn capture_ui_tree_snapshot_windows(
             Some((uia, req))
         })();
 
+        // 预先注册所有顶层窗口根节点（保持精确 Z-Order window_idx 与 root_id 对应）
+        let mut root_ids: Vec<usize> = Vec::with_capacity(candidates.len());
         for (win_idx, cand) in candidates.iter().enumerate() {
             if nodes.len() >= cfg.max_nodes {
                 truncated = true;
@@ -558,38 +562,116 @@ fn capture_ui_tree_snapshot_windows(
                 },
                 class_name: None,
             });
+            root_ids.push(root_id);
+        }
 
-            if Instant::now() >= deadline {
+        // 优先遍历真实应用窗口，任务栏（Shell_TrayWnd / Shell_SecondaryTrayWnd）放最后：
+        // 避免 Windows 11 副屏任务栏 XAML UIA 耗时 600ms+ 饿死全部应用窗口，同时不让任务栏抢占完整深度预算！
+        let mut app_indices: Vec<usize> = Vec::with_capacity(root_ids.len());
+        let mut tb_indices: Vec<usize> = Vec::with_capacity(2);
+        for win_idx in 0..root_ids.len() {
+            if candidates[win_idx].is_taskbar {
+                tb_indices.push(win_idx);
+            } else {
+                app_indices.push(win_idx);
+            }
+        }
+        let total_app_windows = app_indices.len();
+        let mut traverse_order: Vec<(usize, bool, usize)> = Vec::with_capacity(root_ids.len());
+        for (app_rank, win_idx) in app_indices.into_iter().enumerate() {
+            traverse_order.push((win_idx, false, app_rank));
+        }
+        for (tb_rank, win_idx) in tb_indices.into_iter().enumerate() {
+            traverse_order.push((win_idx, true, tb_rank));
+        }
+
+        for (win_idx, is_taskbar, rank) in traverse_order {
+            let cand = &candidates[win_idx];
+            let root_id = root_ids[win_idx];
+            if nodes.len() >= cfg.max_nodes {
                 truncated = true;
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                truncated = true;
+                break;
+            }
+            let remaining_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+            if is_taskbar && remaining_ms < 30 {
                 continue;
             }
 
+            // 单窗口软时间片：确保多屏前景窗口（如主屏微信 + 副屏 Edge）均能分得充足预算，
+            // 不会被单个慢速窗口耗尽全局 budget。
+            let win_budget_ms = if is_taskbar {
+                remaining_ms.min(35)
+            } else {
+                let rem_apps = total_app_windows.saturating_sub(rank).max(1) as u64;
+                let fair = remaining_ms / rem_apps;
+                fair.max(110).min(180).min(remaining_ms)
+            };
+            let win_deadline = (now + Duration::from_millis(win_budget_ms)).min(deadline);
+
             let before_count = nodes.len();
+            let win_dpi_ratio = super::window_inspect::win_dpi_ratio_for_hwnd(cand.hwnd);
 
             if let Some((ref uia, ref cache_req)) = uia_opt {
                 if let Ok(root_elem) =
                     uia.ElementFromHandleBuildCache(WinHwnd(cand.hwnd as _), cache_req)
                 {
                     used_uia = true;
-                    // 前景首窗口（win_idx == 0）使用完整深度预算；次要背景窗口限制深度避免挤压预算
-                    let win_max_depth = if win_idx == 0 {
+                    // 多屏环境下前 4 个未遮挡应用窗口均给予完整深度预算，确保各屏前景窗口都能穿透到列表项；
+                    // 任务栏与更深层背景窗口收窄深度，防止浪费节点预算。
+                    let win_max_depth = if is_taskbar {
+                        cfg.max_depth.min(4)
+                    } else if rank < 4 {
                         cfg.max_depth
                     } else {
-                        cfg.max_depth.min(6)
+                        cfg.max_depth.min(8)
                     };
-                    // BFS 队列：(元素, 父节点在 nodes 中的下标, 有效深度, 实际步数防环, 父节点裁剪矩形, 是否已缓存子列表)
-                    let mut queue: VecDeque<(IUIAutomationElement, i32, u8, u8, window::DisplayRect, bool)> =
-                        VecDeque::with_capacity(64);
-                    queue.push_back((root_elem, root_id as i32, 0, 0, cand.clipped_bounds, true));
+                    // BFS 队列：(元素, 父节点在 nodes 中的下标, 有效深度, 实际步数防环, 父节点裁剪矩形, 是否已缓存子列表, 混合DPI原点平移)
+                    let mut queue: VecDeque<(
+                        IUIAutomationElement,
+                        i32,
+                        u8,
+                        u8,
+                        window::DisplayRect,
+                        bool,
+                        (i32, i32),
+                    )> = VecDeque::with_capacity(64);
+                    queue.push_back((
+                        root_elem,
+                        root_id as i32,
+                        0,
+                        0,
+                        cand.clipped_bounds,
+                        true,
+                        (0, 0),
+                    ));
 
-                    while let Some((elem, parent_idx, depth, raw_steps, parent_bounds, children_cached)) =
-                        queue.pop_front()
+                    let max_raw_steps: u8 = if is_taskbar {
+                        16
+                    } else if rank < 4 {
+                        96
+                    } else {
+                        48
+                    };
+                    while let Some((
+                        elem,
+                        parent_idx,
+                        depth,
+                        raw_steps,
+                        parent_bounds,
+                        children_cached,
+                        cur_offset,
+                    )) = queue.pop_front()
                     {
-                        if nodes.len() >= cfg.max_nodes || Instant::now() >= deadline {
+                        if nodes.len() >= cfg.max_nodes || Instant::now() >= win_deadline {
                             truncated = true;
                             break;
                         }
-                        if depth >= win_max_depth || raw_steps >= 64 {
+                        if depth >= win_max_depth || raw_steps >= max_raw_steps {
                             continue;
                         }
 
@@ -607,7 +689,7 @@ fn capture_ui_tree_snapshot_windows(
                         };
                         let count = children.Length().unwrap_or(0);
                         for i in 0..count {
-                            if nodes.len() >= cfg.max_nodes || Instant::now() >= deadline {
+                            if nodes.len() >= cfg.max_nodes || Instant::now() >= win_deadline {
                                 truncated = true;
                                 break;
                             }
@@ -631,32 +713,62 @@ fn capture_ui_tree_snapshot_windows(
                             if cw <= 0 || ch <= 0 {
                                 continue;
                             }
+                            let ctrl_type_id = child
+                                .CachedControlType()
+                                .map(|ct| ct.0)
+                                .unwrap_or(0);
+                            let role = map_uia_control_type_to_role(ctrl_type_id);
                             let raw_rect = window::DisplayRect {
                                 x: rect.left,
                                 y: rect.top,
                                 width: cw as u32,
                                 height: ch as u32,
                             };
-                            let Some(clipped) = intersect_rect(raw_rect, parent_bounds) else {
+                            let child_offset = if cur_offset == (0, 0) && role == "document" {
+                                super::window_inspect::detect_document_origin_offset(
+                                    raw_rect,
+                                    parent_bounds,
+                                    win_dpi_ratio,
+                                )
+                            } else {
+                                cur_offset
+                            };
+                            let adjusted_rect = window::DisplayRect {
+                                x: raw_rect.x.saturating_add(child_offset.0),
+                                y: raw_rect.y.saturating_add(child_offset.1),
+                                width: raw_rect.width,
+                                height: raw_rect.height,
+                            };
+                            let Some(clipped) = intersect_rect(adjusted_rect, parent_bounds) else {
                                 continue;
                             };
                             if clipped.width < cfg.min_size || clipped.height < cfg.min_size {
                                 continue;
                             }
 
-                            let ctrl_type_id = child
-                                .CachedControlType()
-                                .map(|ct| ct.0)
-                                .unwrap_or(0);
-                            let role = map_uia_control_type_to_role(ctrl_type_id);
                             let next_depth = depth.saturating_add(1);
-
                             let next_raw_steps = raw_steps.saturating_add(1);
 
-                            // 若子节点与父节点尺寸完全一致且仅为纯布局容器（pane/group/custom），跳过冗余节点但不消耗有效深度
-                            if clipped == parent_bounds && is_layout_wrapper_role(role) {
-                                if depth < win_max_depth && next_raw_steps < 64 {
-                                    queue.push_back((child, parent_idx, depth, next_raw_steps, parent_bounds, false));
+                            // 若子节点与父节点尺寸近乎一致（>= 95%）且仅为纯布局容器（pane/group/custom），跳过冗余节点且不消耗有效深度
+                            let parent_area = (parent_bounds.width as u64)
+                                .saturating_mul(parent_bounds.height as u64);
+                            let child_area = (clipped.width as u64)
+                                .saturating_mul(clipped.height as u64);
+                            let near_same_bounds = clipped == parent_bounds
+                                || (parent_area > 0
+                                    && child_area.saturating_mul(100)
+                                        >= parent_area.saturating_mul(95));
+                            if near_same_bounds && is_layout_wrapper_role(role) {
+                                if depth < win_max_depth && next_raw_steps < max_raw_steps {
+                                    queue.push_back((
+                                        child,
+                                        parent_idx,
+                                        depth,
+                                        next_raw_steps,
+                                        clipped,
+                                        false,
+                                        child_offset,
+                                    ));
                                 }
                                 continue;
                             }
@@ -693,8 +805,19 @@ fn capture_ui_tree_snapshot_windows(
                                 class_name,
                             });
 
-                            if next_depth < win_max_depth && next_raw_steps < 64 && !is_leaf_prune_role(role) {
-                                queue.push_back((child, node_id as i32, next_depth, next_raw_steps, clipped, false));
+                            if next_depth < win_max_depth
+                                && next_raw_steps < max_raw_steps
+                                && !is_leaf_prune_role(role)
+                            {
+                                queue.push_back((
+                                    child,
+                                    node_id as i32,
+                                    next_depth,
+                                    next_raw_steps,
+                                    clipped,
+                                    false,
+                                    child_offset,
+                                ));
                             }
                         }
                     }
@@ -702,7 +825,9 @@ fn capture_ui_tree_snapshot_windows(
             }
 
             // 若 UIA 对该窗口未产出任何子节点（如老旧自绘/Win32 子控件窗口），回退 EnumChildWindows 补充
-            if nodes.len() == before_count && nodes.len() < cfg.max_nodes && Instant::now() < deadline
+            if nodes.len() == before_count
+                && nodes.len() < cfg.max_nodes
+                && Instant::now() < win_deadline
             {
                 collect_win32_child_rects_fallback(
                     cand.hwnd,
@@ -711,7 +836,7 @@ fn capture_ui_tree_snapshot_windows(
                     cand.clipped_bounds,
                     cfg,
                     &mut nodes,
-                    deadline,
+                    win_deadline,
                     &mut truncated,
                 );
             }

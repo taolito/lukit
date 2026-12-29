@@ -314,6 +314,7 @@ pub fn handle_tray_menu_event(app: &AppHandle, event_id: &str) -> bool {
         return false;
     };
     let payload = json!({
+        "protocolVersion": 2,
         "type": "lukit:tray-menu-click",
         "pluginId": plugin_id,
         "itemId": item_id,
@@ -359,10 +360,21 @@ pub struct PluginContextMenuItem {
 }
 
 static CTX_MENU_SEQ: AtomicU64 = AtomicU64::new(1);
-static CTX_MENU_RESULTS: OnceLock<Mutex<BTreeMap<u64, String>>> = OnceLock::new();
+static CTX_MENU_WAITERS: OnceLock<Mutex<BTreeMap<u64, std::sync::mpsc::SyncSender<String>>>> =
+    OnceLock::new();
 
-fn ctx_results() -> &'static Mutex<BTreeMap<u64, String>> {
-    CTX_MENU_RESULTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn ctx_waiters() -> &'static Mutex<BTreeMap<u64, std::sync::mpsc::SyncSender<String>>> {
+    CTX_MENU_WAITERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+struct CtxMenuWaiterGuard(u64);
+
+impl Drop for CtxMenuWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = ctx_waiters().lock() {
+            guard.remove(&self.0);
+        }
+    }
 }
 
 /// 处理来自 Tauri app.on_menu_event 的插件原生右键菜单点击事件
@@ -376,8 +388,10 @@ pub fn handle_context_menu_event(_app: &AppHandle, event_id: &str) -> bool {
     let Ok(seq) = seq_str.parse::<u64>() else {
         return false;
     };
-    if let Ok(mut guard) = ctx_results().lock() {
-        guard.insert(seq, item_id.to_string());
+    if let Ok(mut guard) = ctx_waiters().lock() {
+        if let Some(tx) = guard.remove(&seq) {
+            let _ = tx.try_send(item_id.to_string());
+        }
     }
     true
 }
@@ -438,6 +452,16 @@ pub async fn show_plugin_context_menu(
     };
 
     let seq = CTX_MENU_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<String>(1);
+    {
+        let mut guard = ctx_waiters().lock().map_err(|_| LukitError::StateLock)?;
+        while guard.len() >= 64 {
+            let _ = guard.pop_first();
+        }
+        guard.insert(seq, res_tx);
+    }
+    let _waiter_guard = CtxMenuWaiterGuard(seq);
+
     let app_clone = app.clone();
     let (tx, rx) = std::sync::mpsc::channel::<LukitResult<()>>();
 
@@ -502,17 +526,12 @@ pub async fn show_plugin_context_menu(
             .recv()
             .map_err(|_| LukitError::InvalidPluginAction("原生右键菜单通道异常".into()))?;
         popup_res?;
-        for _ in 0..5 {
-            if let Ok(mut guard) = ctx_results().lock() {
-                if let Some(selected) = guard.remove(&seq) {
-                    return Ok(Some(selected));
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(12));
-        }
-        Ok(None)
+        Ok(res_rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .ok())
     })
     .await
     .map_err(|e| LukitError::InvalidPluginAction(format!("原生右键菜单任务异常：{e}")))??;
+    drop(_waiter_guard);
     Ok(selected)
 }

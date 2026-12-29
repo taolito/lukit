@@ -1,8 +1,6 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -10,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
+use crate::plugin::gateway::runtime_pool::{
+    NdjsonProcessPool, NdjsonWorker, RpcFailure, WorkerSpawnSpec,
+};
 use crate::store::runtimes::{
     find_installed_runtime_package, list_installed_runtime_packages, InstalledRuntimePackage,
     RUNTIME_CATEGORY_OCR_ENGINE, RUNTIME_CATEGORY_OCR_MODEL,
@@ -17,6 +18,10 @@ use crate::store::runtimes::{
 use crate::window::DisplayRect;
 
 use super::{validate_rgba_input, OcrLine, OcrProvider, OcrRequest, OcrResult, OcrWord};
+
+const OCR_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const OCR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const OCR_SHUTDOWN_LINE: &str = r#"{"id":0,"method":"shutdown","params":{}}"#;
 
 pub const DEFAULT_OCR_RUNTIME_ID: &str = "lukit-runtime-ocr";
 pub const OCR_SIDECAR_PROTOCOL_VERSION: u32 = 1;
@@ -63,10 +68,12 @@ pub fn runtime_has_directml_dll(binary_path: &Path) -> bool {
 /// 解析已安装的 OCR Sidecar 运行时与模型目录
 #[derive(Debug, Clone)]
 pub struct ResolvedOcrSidecarAssets {
+    #[allow(dead_code)]
     pub runtime_id: String,
     pub runtime_version: String,
     pub binary_path: PathBuf,
     pub model_id: String,
+    #[allow(dead_code)]
     pub model_version: String,
     pub model_dir: PathBuf,
 }
@@ -160,7 +167,7 @@ struct SidecarResponse {
     error: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SidecarOcrPayload {
     #[serde(default)]
@@ -179,7 +186,7 @@ struct SidecarOcrPayload {
     lines: Vec<SidecarOcrLine>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SidecarOcrLine {
     text: String,
@@ -190,153 +197,51 @@ struct SidecarOcrLine {
     words: Vec<OcrWord>,
 }
 
-struct RunningSidecar {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OcrWorkerKey {
     binary_path: PathBuf,
     model_dir: PathBuf,
-    last_used: Instant,
-    idle_timeout: Duration,
 }
 
-impl RunningSidecar {
-    fn spawn(binary_path: &Path, model_dir: &Path, idle_timeout: Duration) -> LukitResult<Self> {
-        let mut cmd = Command::new(binary_path);
-        cmd.arg("--model-dir")
-            .arg(model_dir)
-            .arg("--protocol-version")
-            .arg(OCR_SIDECAR_PROTOCOL_VERSION.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+fn build_ocr_spawn_spec(binary_path: &Path, model_dir: &Path) -> WorkerSpawnSpec {
+    let current_dir = binary_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| model_dir.to_path_buf());
+    let mut spec = WorkerSpawnSpec::new(
+        binary_path.to_path_buf(),
+        current_dir,
+        OCR_SHUTDOWN_LINE,
+        "OCR Sidecar",
+    );
+    spec.args = vec![
+        "--model-dir".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--protocol-version".into(),
+        OCR_SIDECAR_PROTOCOL_VERSION.to_string(),
+    ];
+    spec
+}
 
-        if let Some(parent) = binary_path.parent() {
-            cmd.current_dir(parent);
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            LukitError::InvalidPluginAction(format!(
-                "启动 OCR Sidecar 进程失败（{}）：{e}",
-                binary_path.display()
-            ))
-        })?;
-
-        let stdin = child.stdin.take().ok_or_else(|| {
-            LukitError::InvalidPluginAction("无法获取 OCR Sidecar stdin 管道".into())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            LukitError::InvalidPluginAction("无法获取 OCR Sidecar stdout 管道".into())
-        })?;
-
-        Ok(Self {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-            binary_path: binary_path.to_path_buf(),
-            model_dir: model_dir.to_path_buf(),
-            last_used: Instant::now(),
-            idle_timeout,
-        })
+/// 启动后轻量探测一次 Sidecar `info` 方法以确认实际激活的推理后端（DirectML 或 CPU）
+fn probe_ocr_backend(worker: &mut NdjsonWorker) -> Option<String> {
+    let probe_line = serde_json::to_string(&SidecarRequest {
+        id: 0,
+        method: "info",
+        params: serde_json::json!({}),
+    })
+    .ok()?;
+    let val = worker
+        .call_line_json(&probe_line, OCR_PROBE_TIMEOUT, Ok)
+        .ok()?;
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
     }
-
-    fn matches(&self, binary_path: &Path, model_dir: &Path) -> bool {
-        self.binary_path == binary_path && self.model_dir == model_dir
-    }
-
-    fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-
-    fn send_and_recv(&mut self, req: &SidecarRequest<'_>) -> LukitResult<SidecarResponse> {
-        let mut line = serde_json::to_string(req)?;
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).map_err(|e| {
-            LukitError::InvalidPluginAction(format!("写入 OCR Sidecar 请求失败：{e}"))
-        })?;
-        self.stdin.flush().map_err(|e| {
-            LukitError::InvalidPluginAction(format!("刷新 OCR Sidecar 请求管道失败：{e}"))
-        })?;
-
-        let mut resp_line = String::new();
-        let read_bytes = self.stdout.read_line(&mut resp_line).map_err(|e| {
-            LukitError::InvalidPluginAction(format!("读取 OCR Sidecar 响应失败：{e}"))
-        })?;
-        if read_bytes == 0 {
-            return Err(LukitError::InvalidPluginAction(
-                "OCR Sidecar 进程意外提前退出（stdout EOF）".into(),
-            ));
-        }
-
-        let resp: SidecarResponse = serde_json::from_str(resp_line.trim()).map_err(|e| {
-            LukitError::InvalidPluginAction(format!(
-                "解析 OCR Sidecar NDJSON 响应失败：{e}"
-            ))
-        })?;
-        self.last_used = Instant::now();
-        Ok(resp)
-    }
-
-    /// 启动后轻量探测一次 Sidecar `info` 方法以确认实际激活的推理后端（DirectML 或 CPU）
-    fn probe_backend(&mut self) -> Option<String> {
-        let req = SidecarRequest {
-            id: 0,
-            method: "info",
-            params: serde_json::json!({}),
-        };
-        let mut line = serde_json::to_string(&req).ok()?;
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).ok()?;
-        self.stdin.flush().ok()?;
-
-        let mut resp_line = String::new();
-        let n = self.stdout.read_line(&mut resp_line).ok()?;
-        if n == 0 {
-            return None;
-        }
-        let val: serde_json::Value = serde_json::from_str(resp_line.trim()).ok()?;
-        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return None;
-        }
-        self.last_used = Instant::now();
-        val.get("result")
-            .and_then(|r| r.get("backend"))
-            .and_then(|b| b.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
-    fn graceful_shutdown(mut self) {
-        let shutdown_req = SidecarRequest {
-            id: 0,
-            method: "shutdown",
-            params: serde_json::json!({}),
-        };
-        if let Ok(mut line) = serde_json::to_string(&shutdown_req) {
-            line.push('\n');
-            let _ = self.stdin.write_all(line.as_bytes());
-            let _ = self.stdin.flush();
-        }
-        drop(self.stdin);
-
-        // 等待最多 250ms 优雅退出，超时则强杀并回收僵尸进程
-        let deadline = Instant::now() + Duration::from_millis(250);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    val.get("result")
+        .and_then(|r| r.get("backend"))
+        .and_then(|b| b.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// RAII 临时 RGBA 文件清理守卫：无论识别成功、报错还是 panic 都确保立即删除磁盘临时帧
@@ -350,8 +255,9 @@ impl TempRgbaFileGuard {
         let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = ipc_dir.join(format!("req-{pid}-{seq}.rgba"));
-        fs::write(&path, rgba)?;
-        Ok(Self { path })
+        let guard = Self { path };
+        fs::write(&guard.path, rgba)?;
+        Ok(guard)
     }
 
     fn path(&self) -> &Path {
@@ -365,18 +271,16 @@ impl Drop for TempRgbaFileGuard {
     }
 }
 
-/// 带空闲自动退出看门狗的 OCR Sidecar 进程管理器
+/// 复用统一 `NdjsonProcessPool` 的 OCR Sidecar 进程管理器（具备 Job Object、硬超时与空闲自动退出）
 pub struct OcrSidecarManager {
-    inner: Mutex<Option<RunningSidecar>>,
-    watchdog_running: AtomicBool,
+    pool: Arc<NdjsonProcessPool<OcrWorkerKey>>,
     last_known_backend: Mutex<Option<String>>,
 }
 
 impl OcrSidecarManager {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(None),
-            watchdog_running: AtomicBool::new(false),
+            pool: Arc::new(NdjsonProcessPool::new("lukit-ocr-pool-watchdog")),
             last_known_backend: Mutex::new(None),
         }
     }
@@ -392,77 +296,15 @@ impl OcrSidecarManager {
     }
 
     pub fn is_running(&self) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
-        };
-        if let Some(proc) = guard.as_mut() {
-            if proc.is_alive() {
-                return true;
-            }
-            *guard = None;
-        }
-        false
+        self.pool.is_any_alive()
     }
 
     pub fn shutdown(&self) {
         self.set_last_known_backend(None);
-        let taken = self.inner.lock().ok().and_then(|mut g| g.take());
-        if let Some(proc) = taken {
-            proc.graceful_shutdown();
-        }
+        self.pool.shutdown_all();
     }
 
-    fn ensure_watchdog(self: &Arc<Self>, idle_timeout: Duration) {
-        if idle_timeout.is_zero() {
-            return;
-        }
-        if self
-            .watchdog_running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
-
-        let mgr = Arc::clone(self);
-        std::thread::spawn(move || {
-            loop {
-                let sleep_dur = {
-                    let Ok(mut guard) = mgr.inner.lock() else {
-                        break;
-                    };
-                    match guard.as_mut() {
-                        None => {
-                            mgr.watchdog_running.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        Some(proc) => {
-                            if !proc.is_alive() {
-                                *guard = None;
-                                mgr.watchdog_running.store(false, Ordering::SeqCst);
-                                return;
-                            }
-                            let elapsed = proc.last_used.elapsed();
-                            if elapsed >= proc.idle_timeout {
-                                if let Some(expired) = guard.take() {
-                                    drop(guard);
-                                    expired.graceful_shutdown();
-                                }
-                                // 回到循环顶部重新加锁检查：若 graceful_shutdown 期间有新请求拉起了新进程，
-                                // 则继续监控新进程；若仍为 None，则在持锁状态下安全清零 watchdog_running 后退出。
-                                continue;
-                            }
-                            let remaining = proc.idle_timeout.saturating_sub(elapsed);
-                            remaining.min(Duration::from_secs(5)).max(Duration::from_millis(25))
-                        }
-                    }
-                };
-                std::thread::sleep(sleep_dur);
-            }
-        });
-    }
-
-    /// 执行一次 Sidecar OCR 识别（支持断管自动重启重试一次与空闲自动退出）
+    /// 执行一次 Sidecar OCR 识别（支持断管自动重启重试一次、硬超时保护与空闲自动退出）
     pub fn recognize(
         self: &Arc<Self>,
         binary_path: &Path,
@@ -474,98 +316,65 @@ impl OcrSidecarManager {
         let expected = validate_rgba_input(req.width, req.height, req.rgba)?;
         let started = Instant::now();
         let temp_file = TempRgbaFileGuard::create(ipc_dir, &req.rgba[..expected])?;
-        let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
 
-        let sidecar_req = SidecarRequest {
-            id: req_id,
-            method: "recognize",
-            params: serde_json::json!({
-                "imagePath": temp_file.path().to_string_lossy().to_string(),
-                "pixelFormat": "rgba8",
-                "width": req.width,
-                "height": req.height,
-                "lang": req.lang.unwrap_or("auto"),
-                "returnWordBox": req.return_word_box,
-                "skipCls": req.skip_cls,
+        let key = OcrWorkerKey {
+            binary_path: binary_path.to_path_buf(),
+            model_dir: model_dir.to_path_buf(),
+        };
+        // 切换 OCR 模型或运行时路径时先关闭旧实例，保证内存仅驻留 1 个 OCR 进程
+        self.pool.shutdown_where(|k| k != &key);
+        let spec = build_ocr_spawn_spec(binary_path, model_dir);
+        let params = serde_json::json!({
+            "imagePath": temp_file.path().to_string_lossy().to_string(),
+            "pixelFormat": "rgba8",
+            "width": req.width,
+            "height": req.height,
+            "lang": req.lang.unwrap_or("auto"),
+            "returnWordBox": req.return_word_box,
+            "skipCls": req.skip_cls,
+        });
+
+        let mgr_ref = Arc::clone(self);
+        let raw_val = self.pool.call_with_retry(
+            key,
+            &spec,
+            idle_timeout,
+            OCR_RPC_TIMEOUT,
+            Some(move |w: &mut NdjsonWorker| {
+                let detected = probe_ocr_backend(w);
+                mgr_ref.set_last_known_backend(detected);
             }),
-        };
-
-        let mut last_err = None;
-        let mut response_opt = None;
-
-        // 最多尝试 2 次：若复用中的常驻进程已意外退出，自动拉起新进程重试 1 次
-        for attempt in 0..2 {
-            let mut guard = self.inner.lock().map_err(|_| LukitError::StateLock)?;
-
-            let need_respawn = match guard.as_mut() {
-                Some(proc) => !proc.matches(binary_path, model_dir) || !proc.is_alive(),
-                None => true,
-            };
-
-            if need_respawn {
-                if let Some(old) = guard.take() {
-                    old.graceful_shutdown();
+            |_is_retry| {
+                let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+                serde_json::to_string(&SidecarRequest {
+                    id: req_id,
+                    method: "recognize",
+                    params: params.clone(),
+                })
+                .unwrap_or_default()
+            },
+            |val| {
+                let resp: SidecarResponse = serde_json::from_value(val).map_err(|e| {
+                    RpcFailure::transport(LukitError::InvalidPluginAction(format!(
+                        "解析 OCR Sidecar NDJSON 响应失败：{e}"
+                    )))
+                })?;
+                if !resp.ok {
+                    return Err(RpcFailure::remote(LukitError::InvalidPluginAction(
+                        resp.error
+                            .unwrap_or_else(|| "OCR Sidecar 返回未知识别错误".into()),
+                    )));
                 }
-                let mut fresh = RunningSidecar::spawn(binary_path, model_dir, idle_timeout)?;
-                let detected_backend = fresh.probe_backend();
-                self.set_last_known_backend(detected_backend);
-                *guard = Some(fresh);
-            } else if let Some(proc) = guard.as_mut() {
-                proc.idle_timeout = idle_timeout;
-            }
+                let payload = resp.result.ok_or_else(|| {
+                    RpcFailure::remote(LukitError::InvalidPluginAction(
+                        "OCR Sidecar 响应缺少 result 字段".into(),
+                    ))
+                })?;
+                serde_json::to_value(&payload).map_err(|e| RpcFailure::remote(e.into()))
+            },
+        )?;
 
-            let call_res = guard
-                .as_mut()
-                .expect("sidecar just initialized")
-                .send_and_recv(&sidecar_req);
-
-            match call_res {
-                Ok(resp) => {
-                    if idle_timeout.is_zero() {
-                        if let Some(done) = guard.take() {
-                            drop(guard);
-                            done.graceful_shutdown();
-                        }
-                    }
-                    response_opt = Some(resp);
-                    break;
-                }
-                Err(err) => {
-                    if let Some(dead) = guard.take() {
-                        dead.graceful_shutdown();
-                    }
-                    last_err = Some(err);
-                    if attempt == 1 {
-                        break;
-                    }
-                }
-            }
-        }
-
-        let resp = match response_opt {
-            Some(r) => r,
-            None => {
-                return Err(last_err.unwrap_or_else(|| {
-                    LukitError::InvalidPluginAction("OCR Sidecar 调用失败".into())
-                }));
-            }
-        };
-
-        if !idle_timeout.is_zero() {
-            self.ensure_watchdog(idle_timeout);
-        }
-
-        if !resp.ok {
-            return Err(LukitError::InvalidPluginAction(
-                resp.error
-                    .unwrap_or_else(|| "OCR Sidecar 返回未知识别错误".into()),
-            ));
-        }
-
-        let payload = resp.result.ok_or_else(|| {
-            LukitError::InvalidPluginAction("OCR Sidecar 响应缺少 result 字段".into())
-        })?;
-
+        let payload: SidecarOcrPayload = serde_json::from_value(raw_val)?;
         let lines = payload
             .lines
             .into_iter()
@@ -661,6 +470,7 @@ impl OcrProvider for SidecarOcrProvider {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

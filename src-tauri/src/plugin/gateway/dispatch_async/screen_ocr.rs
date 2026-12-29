@@ -186,11 +186,8 @@ pub(super) async fn handle(
             // P0-1: 在抓屏的同一时刻并行探测初始光标最深层元素（此时无全屏遮罩遮挡，一步命中）
             let initial_elem_handle = if include_initial_element {
                 initial_cursor.map(|(cx, cy)| {
-                    let elem_opts = InspectElementOptions {
-                        include_ancestors: payload.get("includeAncestors").and_then(|v| v.as_bool()).unwrap_or(false),
-                        include_siblings: payload.get("includeSiblings").and_then(|v| v.as_bool()).unwrap_or(false),
-                        ..Default::default()
-                    };
+                    let elem_opts: InspectElementOptions =
+                        serde_json::from_value(payload.clone()).unwrap_or_default();
                     tauri::async_runtime::spawn_blocking(move || {
                         probe_element_at_latest(cx, cy, elem_opts)
                     })
@@ -349,24 +346,29 @@ pub(super) async fn handle(
                 .ok_or_else(|| {
                     LukitError::InvalidPluginAction(format!("未找到或已过期的截屏帧：{frame_id}"))
                 })?;
-            let (out_w, out_h, cropped_rgba) = if frame.format == "raw_rgba" {
-                crate::plugin::capture_frames::crop_rgba_bytes(
-                    frame.width,
-                    frame.height,
-                    &frame.bytes,
-                    x,
-                    y,
-                    width,
-                    height,
-                )
-                .map_err(LukitError::InvalidPluginAction)?
-            } else {
-                let (src_w, src_h, src_rgba) = decode_png_bytes_to_rgba(&frame.bytes)?;
-                crate::plugin::capture_frames::crop_rgba_bytes(
-                    src_w, src_h, &src_rgba, x, y, width, height,
-                )
-                .map_err(LukitError::InvalidPluginAction)?
-            };
+            let (out_w, out_h, cropped_rgba) =
+                tauri::async_runtime::spawn_blocking(move || -> LukitResult<(u32, u32, Vec<u8>)> {
+                    if frame.format == "raw_rgba" {
+                        crate::plugin::capture_frames::crop_rgba_bytes(
+                            frame.width,
+                            frame.height,
+                            &frame.bytes,
+                            x,
+                            y,
+                            width,
+                            height,
+                        )
+                        .map_err(LukitError::InvalidPluginAction)
+                    } else {
+                        let (src_w, src_h, src_rgba) = decode_png_bytes_to_rgba(&frame.bytes)?;
+                        crate::plugin::capture_frames::crop_rgba_bytes(
+                            src_w, src_h, &src_rgba, x, y, width, height,
+                        )
+                        .map_err(LukitError::InvalidPluginAction)
+                    }
+                })
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("裁剪截屏帧异常：{e}")))??;
             let size_bytes = cropped_rgba.len();
             let (new_frame_id, total_bytes) = crate::plugin::capture_frames::put_capture_frame(
                 plugin_id,
@@ -533,21 +535,34 @@ pub(super) async fn handle(
             let max_ancestors = payload
                 .get("maxAncestors")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(6)
-                .clamp(0, 16) as usize;
+                .unwrap_or(12)
+                .clamp(0, 32) as usize;
+            let include_siblings = payload
+                .get("includeSiblings")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let max_siblings = payload
+                .get("maxSiblings")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(48)
+                .clamp(0, 128) as usize;
             let fallback_to_uia = payload
                 .get("fallbackToUia")
+                .or_else(|| payload.get("fallbackToLive"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            if let Some(snap_hit) =
-                hit_test_snapshot(plugin_id, x, y, include_ancestors, max_ancestors)
-            {
+            if let Some(snap_hit) = hit_test_snapshot(
+                plugin_id,
+                x,
+                y,
+                include_ancestors,
+                max_ancestors,
+                include_siblings,
+                max_siblings,
+            ) {
                 let needs_refine = fallback_to_uia
-                    && (snap_hit.truncated
-                        || is_coarse_container_role(
-                            &snap_hit.role,
-                        ));
+                    && (snap_hit.truncated || is_coarse_container_role(&snap_hit.role));
                 if needs_refine {
                     let opts: InspectElementOptions =
                         serde_json::from_value(payload.clone()).unwrap_or_default();
@@ -562,7 +577,14 @@ pub(super) async fn handle(
                             .saturating_mul(snap_hit.element.bounds.height as u64);
                         let uia_area = (uia_elem.bounds.width as u64)
                             .saturating_mul(uia_elem.bounds.height as u64);
-                        if uia_area > 0 && uia_area < snap_area {
+                        let role_upgraded = uia_area == snap_area
+                            && is_coarse_container_role(&snap_hit.role)
+                            && uia_elem
+                                .role
+                                .as_deref()
+                                .map(|r| !is_coarse_container_role(r))
+                                .unwrap_or(false);
+                        if uia_area > 0 && (uia_area < snap_area || role_upgraded) {
                             return Ok(json!({
                                 "element": uia_elem,
                                 "source": "uia",
@@ -637,36 +659,29 @@ pub(super) async fn handle(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(ocr_cfg.skip_cls);
 
-            // 支持四种输入来源：零拷贝 frameId（支持可选 region 原生裁剪）| 私有 Blob blobKey | base64 | dataUrl
+            // 支持五种输入来源：零拷贝 frameId（支持可选 region 原生裁剪）| 已授权 filePath | 私有 Blob blobKey | base64 | dataUrl
+            enum OcrInputSource {
+                Frame(String),
+                FilePath(String),
+                Blob(std::path::PathBuf, String),
+                Base64(String),
+            }
+
             let crop_region = parse_frame_crop_region(&payload)?;
-            let (width, height, rgba) = if let Some(frame_id) = payload
+            let input_source = if let Some(frame_id) = payload
                 .get("frameId")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                resolve_frame_rgba(plugin_id, frame_id, crop_region)?
+                OcrInputSource::Frame(frame_id.to_string())
             } else if let Some(file_path_raw) = payload
                 .get("filePath")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let canonical = super::super::media_scope::verify_path_authorized(plugin_id, file_path_raw)?;
-                let (dw, dh, drgba) = super::super::system_io::decode_image_file_to_rgba(&canonical)?;
-                if let Some(r) = crop_region {
-                    super::super::system_io::transform_rgba(
-                        dw,
-                        dh,
-                        &drgba,
-                        0,
-                        false,
-                        false,
-                        Some((r.x.max(0) as u32, r.y.max(0) as u32, r.width, r.height)),
-                    )
-                } else {
-                    (dw, dh, drgba)
-                }
+                OcrInputSource::FilePath(file_path_raw.to_string())
             } else if let Some(blob_key) = payload
                 .get("blobKey")
                 .and_then(|v| v.as_str())
@@ -675,22 +690,17 @@ pub(super) async fn handle(
             {
                 verify_plugin_permission(paths, plugin_id, "storage.read")?;
                 validate_blob_key(blob_key)?;
-                let blob_path = paths.plugin_blobs_dir(plugin_id).join(blob_key);
-                let bytes = fs::read(&blob_path).map_err(|_| {
-                    LukitError::InvalidPluginAction(format!("未找到指定 Blob：{blob_key}"))
-                })?;
-                decode_png_bytes_to_rgba(&bytes)?
+                OcrInputSource::Blob(
+                    paths.plugin_blobs_dir(plugin_id).join(blob_key),
+                    blob_key.to_string(),
+                )
             } else if let Some(raw_b64) = payload
                 .get("dataUrl")
                 .or_else(|| payload.get("base64"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
             {
-                let clean = strip_base64_prefix(raw_b64);
-                let bytes = BASE64_STANDARD.decode(clean).map_err(|e| {
-                    LukitError::InvalidPluginAction(format!("OCR 图片 Base64 解码失败：{e}"))
-                })?;
-                decode_png_bytes_to_rgba(&bytes)?
+                OcrInputSource::Base64(raw_b64.to_string())
             } else {
                 return Err(LukitError::InvalidPluginAction(
                     "ocr.recognize 必须传入 frameId、filePath、blobKey、base64 或 dataUrl 之一".into(),
@@ -698,7 +708,47 @@ pub(super) async fn handle(
             };
 
             let paths_cloned = paths.clone();
+            let pid_owned = plugin_id.to_string();
             let res = tauri::async_runtime::spawn_blocking(move || {
+                let (width, height, rgba) = match input_source {
+                    OcrInputSource::Frame(frame_id) => {
+                        resolve_frame_rgba(&pid_owned, &frame_id, crop_region)?
+                    }
+                    OcrInputSource::FilePath(file_path_raw) => {
+                        let canonical = super::super::media_scope::verify_path_authorized(
+                            &pid_owned,
+                            &file_path_raw,
+                        )?;
+                        let (dw, dh, drgba) =
+                            super::super::system_io::decode_image_file_to_rgba(&canonical)?;
+                        if let Some(r) = crop_region {
+                            super::super::system_io::transform_rgba(
+                                dw,
+                                dh,
+                                &drgba,
+                                0,
+                                false,
+                                false,
+                                Some((r.x.max(0) as u32, r.y.max(0) as u32, r.width, r.height)),
+                            )
+                        } else {
+                            (dw, dh, drgba)
+                        }
+                    }
+                    OcrInputSource::Blob(blob_path, blob_key) => {
+                        let bytes = fs::read(&blob_path).map_err(|_| {
+                            LukitError::InvalidPluginAction(format!("未找到指定 Blob：{blob_key}"))
+                        })?;
+                        decode_png_bytes_to_rgba(&bytes)?
+                    }
+                    OcrInputSource::Base64(raw_b64) => {
+                        let clean = strip_base64_prefix(&raw_b64);
+                        let bytes = BASE64_STANDARD.decode(clean).map_err(|e| {
+                            LukitError::InvalidPluginAction(format!("OCR 图片 Base64 解码失败：{e}"))
+                        })?;
+                        decode_png_bytes_to_rgba(&bytes)?
+                    }
+                };
                 let req = ocr::OcrRequest {
                     width,
                     height,

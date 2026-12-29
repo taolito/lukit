@@ -1,4 +1,5 @@
 mod file_associations;
+mod launcher_window;
 mod plugins;
 mod runtimes;
 mod search;
@@ -6,6 +7,7 @@ mod shortcuts;
 mod system_sync;
 
 pub use file_associations::*;
+pub use launcher_window::*;
 pub use plugins::*;
 pub use runtimes::*;
 pub use search::*;
@@ -50,7 +52,10 @@ pub struct PluginSession {
     pub icon_url: Option<String>,
     pub placeholder: Option<String>,
     pub seed_input_from_attachment: Option<String>,
+    pub lifecycle: String,
     pub permissions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_params: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +75,57 @@ pub struct IndexStats {
     pub app_count: usize,
     pub cache_path: String,
     pub data_root: String,
+    pub has_async_inline_providers: bool,
+}
+
+/// 仅允许 Lukit 主搜索框窗口调用的宿主管理命令守卫，阻断独立插件窗口绕过网关直调宿主命令
+pub(super) fn require_main_window(
+    window: &tauri::WebviewWindow,
+    command: &str,
+) -> LukitResult<()> {
+    if window.label() != window::MAIN_WINDOW_LABEL {
+        return Err(LukitError::PermissionDenied {
+            plugin_id: window::resolve_plugin_window_owner(window.label())
+                .unwrap_or_else(|| window.label().to_string()),
+            permission: format!("host.mainWindowOnly({command})"),
+        });
+    }
+    Ok(())
+}
+
+/// 校验 `plugin_invoke` 的调用窗口身份与声明 `plugin_id` 的一致性：
+/// - `main` 主窗口：代理内嵌 iframe，校验 `claimed_plugin_id` 合法性后放行；
+/// - `plugin-win-*` 独立窗口：必须精确匹配该窗口在 `plugin_owner_map` 中登记的真实归属插件，杜绝跨插件伪造借权；
+/// - 其他未知窗口：一律拒绝。
+pub(super) fn resolve_authorized_plugin_caller(
+    window_label: &str,
+    claimed_plugin_id: &str,
+    registered_owner: Option<&str>,
+) -> LukitResult<String> {
+    let claimed = claimed_plugin_id.trim();
+    crate::plugin::manifest::validate_plugin_id(claimed)?;
+    if window_label == window::MAIN_WINDOW_LABEL {
+        return Ok(claimed.to_string());
+    }
+    if window_label.starts_with(window::PLUGIN_WIN_PREFIX) {
+        let Some(owner) = registered_owner else {
+            return Err(LukitError::PermissionDenied {
+                plugin_id: claimed.to_string(),
+                permission: "plugin.invoke(unregistered-window)".to_string(),
+            });
+        };
+        if owner != claimed {
+            return Err(LukitError::PermissionDenied {
+                plugin_id: owner.to_string(),
+                permission: format!("plugin.invoke(spoofed:{claimed})"),
+            });
+        }
+        return Ok(owner.to_string());
+    }
+    Err(LukitError::PermissionDenied {
+        plugin_id: claimed.to_string(),
+        permission: "plugin.invoke(unauthorized-window)".to_string(),
+    })
 }
 
 /// 校验插件是否具备打开声明式独立窗口所需权限
@@ -87,6 +143,7 @@ pub fn manifest_allows_standalone_window(manifest: &PluginManifest, mode: &str) 
 pub(super) fn hot_reload_plugins(app: &AppHandle, state: &AppState) -> LukitResult<()> {
     crate::plugin::cache::invalidate_plugin_cache(&state.paths);
     let enabled = load_enabled_plugins(&state.paths)?;
+    crate::search::inline_index::load_enabled_inline_indexes(&state.paths, &enabled);
     let indexed_plugins = build_indexed_plugins(&state.paths, &enabled);
     let app_count = {
         let mut engine = state
@@ -131,6 +188,10 @@ pub(super) fn resolve_plugin_session(
         )
         .map(str::to_string);
 
+    let lifecycle =
+        crate::plugin::manifest::normalize_plugin_lifecycle(manifest.lifecycle.as_deref())
+            .to_string();
+
     Ok(PluginSession {
         plugin_id: manifest.id,
         feature_code: feature_code.to_string(),
@@ -140,7 +201,9 @@ pub(super) fn resolve_plugin_session(
         icon_url,
         placeholder,
         seed_input_from_attachment,
+        lifecycle,
         permissions: manifest.permissions,
+        route_params: None,
     })
 }
 
@@ -239,8 +302,10 @@ pub fn spawn_background_app_scan(app: AppHandle) {
 #[cfg(test)]
 mod auto_sync_tests {
     use super::*;
+    use crate::config::WebDavConfig;
     use crate::plugin::manifest::{
-        format_shortcut_target, format_shortcut_target_with_mode, parse_shortcut_target_full,
+        format_shortcut_target, format_shortcut_target_with_mode, parse_shortcut_target,
+        parse_shortcut_target_full,
     };
 
     #[test]
@@ -325,5 +390,40 @@ mod auto_sync_tests {
         assert!(!is_newer_semver("0.1.0", "v0.1.0"));
         assert!(!is_newer_semver("0.2.0", "0.1.9"));
         assert!(is_newer_semver("0.1.0", "0.1.2-beta.1"));
+    }
+
+    #[test]
+    fn test_plugin_invoke_caller_identity_blocks_spoofing() {
+        // 主窗口代理合法插件 ID 允许通过
+        assert_eq!(
+            resolve_authorized_plugin_caller("main", "screenshot", None).unwrap(),
+            "screenshot"
+        );
+        // 独立插件窗口访问自身插件允许通过
+        assert_eq!(
+            resolve_authorized_plugin_caller(
+                "plugin-win-screenshot-overlay",
+                "screenshot",
+                Some("screenshot")
+            )
+            .unwrap(),
+            "screenshot"
+        );
+        // 独立插件窗口伪造其他插件 ID 必须被拒绝
+        assert!(resolve_authorized_plugin_caller(
+            "plugin-win-evil-main",
+            "translate",
+            Some("evil")
+        )
+        .is_err());
+        // 未登记归属的独立窗口必须被拒绝
+        assert!(resolve_authorized_plugin_caller(
+            "plugin-win-ghost-main",
+            "translate",
+            None
+        )
+        .is_err());
+        // 未知窗口标签必须被拒绝
+        assert!(resolve_authorized_plugin_caller("unknown-win", "translate", None).is_err());
     }
 }

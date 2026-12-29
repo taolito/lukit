@@ -551,6 +551,14 @@ mod imp {
         }
     }
 
+    pub fn release_dxgi_state() {
+        if let Some(m) = DXGI_STATE.get() {
+            if let Ok(mut guard) = m.lock() {
+                *guard = None;
+            }
+        }
+    }
+
     pub fn capture_region_dxgi(
         x: i32,
         y: i32,
@@ -689,6 +697,12 @@ pub(super) fn capture_region_dxgi(
     force_fresh: bool,
 ) -> LukitResult<Vec<u8>> {
     imp::capture_region_dxgi(x, y, width, height, force_fresh)
+}
+
+/// 释放常驻的 DXGI 桌面复制设备、Staging 纹理与全屏帧缓存，保证空闲及退出时零 GPU/内存驻留
+pub fn release_dxgi_state() {
+    #[cfg(target_os = "windows")]
+    imp::release_dxgi_state();
 }
 
 #[cfg(test)]

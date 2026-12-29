@@ -1,11 +1,11 @@
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::error::{LukitError, LukitResult};
 use crate::plugin::manifest::validate_plugin_id;
 use crate::window::focus::{capture_external_foreground_window, ensure_pinned_foreground_tracker, pinned_plugin_set};
 use crate::window::layout::{build_plugin_window_label, plugin_window_prefix};
-use crate::window::{EVENT_THEME_CHANGED, PLUGIN_WIN_PREFIX};
+use crate::window::PLUGIN_WIN_PREFIX;
 
 use super::state::{
     above_taskbar_set, dispatch_plugin_window_message, plugin_blur_map, plugin_transparent_set,
@@ -91,7 +91,6 @@ pub fn broadcast_theme_changed(app: &AppHandle, theme: &str, material: &str) {
     );
     for (label, win) in app.webview_windows() {
         if label.starts_with(PLUGIN_WIN_PREFIX) {
-            let _ = win.emit_to(&label, EVENT_THEME_CHANGED, payload.clone());
             let _ = win.eval(&eval_js);
         }
     }

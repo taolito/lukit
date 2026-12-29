@@ -5,14 +5,16 @@ use tauri::{AppHandle, Manager, State};
 use crate::clipboard_history::ClipboardAttachment;
 use crate::config::{record_recent_id, save_config, LukitConfig};
 use crate::error::{LukitError, LukitResult};
-use crate::plugin::gateway::dispatch_plugin_action_async;
 use crate::scanner;
-use crate::search::engine::{SearchAttachmentContext, SearchOptions, SearchResult, SearchableTarget};
+use crate::search::engine::{
+    InlinePreview, ItemCategory, SearchAttachmentContext, SearchItem, SearchOptions, SearchResult,
+    SearchableTarget,
+};
 use crate::window;
 
 use super::{
-    manifest_allows_standalone_window, resolve_plugin_session, run_app_scan_now,
-    schedule_frecency_cache_flush, AppState, ExecuteResponse, IndexStats,
+    require_main_window, resolve_plugin_session, run_app_scan_now, schedule_frecency_cache_flush,
+    AppState, ExecuteResponse, IndexStats,
 };
 
 #[tauri::command]
@@ -21,8 +23,10 @@ pub fn search_items(
     limit: Option<usize>,
     plugins_first: Option<bool>,
     attachment: Option<SearchAttachmentContext>,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<SearchResult>> {
+    require_main_window(&window, "search_items")?;
     let force_plugins_first = plugins_first.unwrap_or(false) || attachment.is_some();
     let opts = {
         let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
@@ -42,18 +46,306 @@ pub fn search_items(
         .search_engine
         .lock()
         .map_err(|_| LukitError::StateLock)?;
-    Ok(engine.search_with_attachment(
+    let mut results = engine.search_with_attachment(
         &query,
         limit.unwrap_or(24),
         &opts,
         attachment.as_ref(),
-    ))
+    );
+    if attachment.is_none() {
+        let mut plugin_previews =
+            crate::search::inline_index::search_plugin_inline_index(&query, 6);
+        if let Some(instant) = try_evaluate_inline_preview(&query) {
+            let dup = instant.inline_preview.as_ref().map(|ip| {
+                plugin_previews.iter().any(|p| {
+                    p.inline_preview
+                        .as_ref()
+                        .map(|pp| pp.copy_value == ip.copy_value)
+                        .unwrap_or(false)
+                })
+            });
+            if dup != Some(true) {
+                plugin_previews.insert(0, instant);
+            }
+        }
+        for (idx, item) in plugin_previews.into_iter().enumerate() {
+            results.insert(idx, item);
+        }
+    }
+    Ok(results)
+}
+
+/// 异步查询已启用插件的 Kind B 无头 Sidecar 实时行内预览（仅存在 Kind B 插件时前端防抖调用）
+#[tauri::command]
+pub async fn query_plugin_inline_previews(
+    query: String,
+    limit: Option<usize>,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> LukitResult<Vec<SearchResult>> {
+    require_main_window(&window, "query_plugin_inline_previews")?;
+    let paths = state.paths.clone();
+    Ok(
+        crate::search::inline_index::query_sidecar_inline_previews(
+            paths,
+            query,
+            limit.unwrap_or(6),
+        )
+        .await,
+    )
+}
+
+/// 轻量零依赖行内即时求值器（支持纯四则运算表达式与 10/13 位 Unix 时间戳，回车直接复制并隐藏）
+fn try_evaluate_inline_preview(raw: &str) -> Option<SearchResult> {
+    let q = raw.trim();
+    if q.is_empty() || q.len() > 96 {
+        return None;
+    }
+
+    // 1. 10 位秒级 / 13 位毫秒级纯数字 Unix 时间戳即时转可读时间
+    if (q.len() == 10 || q.len() == 13) && q.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(num) = q.parse::<i64>() {
+            let secs = if q.len() == 13 { num / 1000 } else { num };
+            if (946_684_800..=4_102_444_800).contains(&secs) {
+                let formatted = format_unix_timestamp_local(secs);
+                return Some(build_inline_copy_result(
+                    formatted.clone(),
+                    format!("时间戳 {q}"),
+                    formatted,
+                    "时间",
+                ));
+            }
+        }
+    }
+
+    // 2. 纯四则表达式求值（至少包含一个二元运算符且仅含数字/空白/运算符/括号）
+    let has_op = q.bytes().skip(1).any(|b| matches!(b, b'+' | b'-' | b'*' | b'/'));
+    let valid_chars = q
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b'.' | b' '));
+    if has_op && valid_chars {
+        if let Some(val) = eval_arithmetic_expr(q) {
+            if val.is_finite() {
+                let text = format_number_clean(val);
+                return Some(build_inline_copy_result(
+                    format!("= {text}"),
+                    format!("{q} = {text}"),
+                    text,
+                    "计算",
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn build_inline_copy_result(
+    display_text: String,
+    subtitle: String,
+    copy_value: String,
+    badge: &str,
+) -> SearchResult {
+    SearchResult {
+        item: SearchItem {
+            id: format!("cmd:inline-copy:{copy_value}"),
+            title: display_text.clone(),
+            subtitle,
+            category: ItemCategory::Command,
+            icon: "command".to_string(),
+            aliases: Vec::new(),
+            regex_patterns: Vec::new(),
+            over_rules: Vec::new(),
+            file_rules: Vec::new(),
+            accept_image: false,
+            frecency: 0,
+            exec: None,
+            args: Vec::new(),
+            working_dir: None,
+        },
+        score: u32::MAX,
+        matched_indices: Vec::new(),
+        matched_by_regex: true,
+        matched_by_over: false,
+        matched_by_attachment: false,
+        inline_preview: Some(InlinePreview {
+            text: display_text,
+            copy_value,
+            badge: Some(badge.to_string()),
+            action: None,
+            plugin_id: None,
+            feature_code: None,
+            params: None,
+        }),
+    }
+}
+
+fn format_number_clean(v: f64) -> String {
+    if v.fract().abs() < 1e-10 && v.abs() < 1e15 {
+        format!("{}", v.round() as i64)
+    } else {
+        let s = format!("{v:.8}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn local_tz_offset_secs() -> i64 {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        let mut info: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+        let state = unsafe { GetTimeZoneInformation(&mut info) };
+        let bias_min = match state {
+            1 => info.Bias + info.StandardBias,
+            2 => info.Bias + info.DaylightBias,
+            _ => info.Bias,
+        };
+        -(i64::from(bias_min)) * 60
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
+fn format_unix_timestamp_local(unix_secs: i64) -> String {
+    let offset = local_tz_offset_secs();
+    let adjusted = unix_secs.saturating_add(offset);
+    let days = adjusted.div_euclid(86_400);
+    let sod = adjusted.rem_euclid(86_400);
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+    // Howard Hinnant 民用日历换算算法（零依赖，覆盖公元前/后全部有效年份）
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}")
+}
+
+fn eval_arithmetic_expr(input: &str) -> Option<f64> {
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len() && self.bytes[self.pos] == b' ' {
+                self.pos += 1;
+            }
+        }
+        fn parse_expr(&mut self) -> Option<f64> {
+            let mut left = self.parse_term()?;
+            loop {
+                self.skip_ws();
+                match self.bytes.get(self.pos).copied() {
+                    Some(b'+') => {
+                        self.pos += 1;
+                        left += self.parse_term()?;
+                    }
+                    Some(b'-') => {
+                        self.pos += 1;
+                        left -= self.parse_term()?;
+                    }
+                    _ => break,
+                }
+            }
+            Some(left)
+        }
+        fn parse_term(&mut self) -> Option<f64> {
+            let mut left = self.parse_factor()?;
+            loop {
+                self.skip_ws();
+                match self.bytes.get(self.pos).copied() {
+                    Some(b'*') => {
+                        self.pos += 1;
+                        left *= self.parse_factor()?;
+                    }
+                    Some(b'/') => {
+                        self.pos += 1;
+                        let right = self.parse_factor()?;
+                        if right == 0.0 {
+                            return None;
+                        }
+                        left /= right;
+                    }
+                    _ => break,
+                }
+            }
+            Some(left)
+        }
+        fn parse_factor(&mut self) -> Option<f64> {
+            self.skip_ws();
+            match self.bytes.get(self.pos).copied()? {
+                b'+' => {
+                    self.pos += 1;
+                    self.parse_factor()
+                }
+                b'-' => {
+                    self.pos += 1;
+                    Some(-self.parse_factor()?)
+                }
+                b'(' => {
+                    self.pos += 1;
+                    let val = self.parse_expr()?;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos).copied() != Some(b')') {
+                        return None;
+                    }
+                    self.pos += 1;
+                    Some(val)
+                }
+                _ => {
+                    let start = self.pos;
+                    let mut dot_seen = false;
+                    while self.pos < self.bytes.len() {
+                        let b = self.bytes[self.pos];
+                        if b.is_ascii_digit() {
+                            self.pos += 1;
+                        } else if b == b'.' && !dot_seen {
+                            dot_seen = true;
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if self.pos == start {
+                        return None;
+                    }
+                    std::str::from_utf8(&self.bytes[start..self.pos])
+                        .ok()?
+                        .parse::<f64>()
+                        .ok()
+                }
+            }
+        }
+    }
+    let mut p = Parser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let val = p.parse_expr()?;
+    p.skip_ws();
+    if p.pos == p.bytes.len() {
+        Some(val)
+    } else {
+        None
+    }
 }
 
 #[tauri::command]
 pub async fn consume_new_clipboard_attachment(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<Option<ClipboardAttachment>> {
+    require_main_window(&window, "consume_new_clipboard_attachment")?;
     let max_age_secs = state
         .config
         .lock()
@@ -70,8 +362,10 @@ pub async fn consume_new_clipboard_attachment(
 
 #[tauri::command]
 pub async fn read_clipboard_attachment(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<Option<ClipboardAttachment>> {
+    require_main_window(&window, "read_clipboard_attachment")?;
     let history = state.clipboard_history.clone();
     let res = tauri::async_runtime::spawn_blocking(move || history.read_current_attachment())
         .await
@@ -80,7 +374,11 @@ pub async fn read_clipboard_attachment(
 }
 
 #[tauri::command]
-pub fn get_recent_items(state: State<'_, AppState>) -> LukitResult<Vec<SearchResult>> {
+pub fn get_recent_items(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> LukitResult<Vec<SearchResult>> {
+    require_main_window(&window, "get_recent_items")?;
     let recent_ids = {
         let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
         cfg.recent_ids.clone()
@@ -103,7 +401,12 @@ pub struct BootstrapState {
 }
 
 #[tauri::command]
-pub async fn get_bootstrap_state(state: State<'_, AppState>) -> LukitResult<BootstrapState> {
+pub async fn get_bootstrap_state(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> LukitResult<BootstrapState> {
+    require_main_window(&window, "get_bootstrap_state")?;
     let config = {
         let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
         cfg.clone()
@@ -124,6 +427,8 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> LukitResult<Boot
                 .to_string_lossy()
                 .to_string(),
             data_root: state.paths.root.to_string_lossy().to_string(),
+            has_async_inline_providers:
+                crate::search::inline_index::has_enabled_sidecar_inline_providers(&state.paths),
         };
         (recent, stats)
     };
@@ -154,6 +459,29 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> LukitResult<Boot
         .unwrap_or_default()
     };
 
+    // 消费冷启动携带的 lukit:// 深链或系统文件关联，确保前端监听挂载就绪且不误弹主搜索框抢焦点
+    let pending_links = crate::deep_link::drain_pending_deep_links(&state.paths);
+    let pending_files = crate::file_associations::drain_pending_open_files(&state.paths);
+    if !pending_links.is_empty() || !pending_files.is_empty() {
+        let app_c = app.clone();
+        let paths_c = state.paths.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            })
+            .await;
+            let routed_link = !pending_links.is_empty()
+                && crate::deep_link::route_deep_links(&app_c, &paths_c, &pending_links);
+            if !routed_link && !pending_files.is_empty() {
+                let _ = crate::file_associations::route_open_files_to_plugin(
+                    &app_c,
+                    &paths_c,
+                    &pending_files,
+                );
+            }
+        });
+    }
+
     Ok(BootstrapState {
         config,
         recent_items,
@@ -163,7 +491,11 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> LukitResult<Boot
 }
 
 #[tauri::command]
-pub fn get_index_stats(state: State<'_, AppState>) -> LukitResult<IndexStats> {
+pub fn get_index_stats(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> LukitResult<IndexStats> {
+    require_main_window(&window, "get_index_stats")?;
     let engine = state
         .search_engine
         .lock()
@@ -173,19 +505,24 @@ pub fn get_index_stats(state: State<'_, AppState>) -> LukitResult<IndexStats> {
         app_count: engine.app_count(),
         cache_path: state.paths.app_index_cache_path().to_string_lossy().to_string(),
         data_root: state.paths.root.to_string_lossy().to_string(),
+        has_async_inline_providers:
+            crate::search::inline_index::has_enabled_sidecar_inline_providers(&state.paths),
     })
 }
 
 #[tauri::command]
-pub async fn rescan_apps(app: AppHandle) -> LukitResult<usize> {
+pub async fn rescan_apps(window: tauri::WebviewWindow, app: AppHandle) -> LukitResult<usize> {
+    require_main_window(&window, "rescan_apps")?;
     run_app_scan_now(app).await
 }
 
 /// 列出当前可绑定自定义匹配正则的所有应用与插件
 #[tauri::command]
 pub fn list_searchable_targets(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<SearchableTarget>> {
+    require_main_window(&window, "list_searchable_targets")?;
     let engine = state
         .search_engine
         .lock()
@@ -206,14 +543,16 @@ pub struct RegexValidationResult {
 pub fn validate_regex_pattern(
     pattern: String,
     sample: Option<String>,
-) -> RegexValidationResult {
+    window: tauri::WebviewWindow,
+) -> LukitResult<RegexValidationResult> {
+    require_main_window(&window, "validate_regex_pattern")?;
     let trimmed = pattern.trim();
     if trimmed.is_empty() {
-        return RegexValidationResult {
+        return Ok(RegexValidationResult {
             valid: false,
             error: Some("正则表达式不能为空".to_string()),
             matched: None,
-        };
+        });
     }
     match regex::Regex::new(trimmed) {
         Ok(re) => {
@@ -222,17 +561,17 @@ pub fn validate_regex_pattern(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| re.is_match(s));
-            RegexValidationResult {
+            Ok(RegexValidationResult {
                 valid: true,
                 error: None,
                 matched,
-            }
+            })
         }
-        Err(err) => RegexValidationResult {
+        Err(err) => Ok(RegexValidationResult {
             valid: false,
             error: Some(format!("正则语法错误：{err}")),
             matched: None,
-        },
+        }),
     }
 }
 
@@ -240,9 +579,123 @@ pub fn validate_regex_pattern(
 pub async fn execute_item(
     id: String,
     as_admin: Option<bool>,
+    input: Option<String>,
+    attachment: Option<Value>,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<ExecuteResponse> {
+    require_main_window(&window, "execute_item")?;
+
+    if let Some(copy_text) = id.strip_prefix("cmd:inline-copy:").map(str::to_string).or_else(|| {
+        id.starts_with("cmd:inline-copy-ref:")
+            .then(|| crate::search::inline_index::lookup_inline_action(&id).map(|a| a.copy_value))
+            .flatten()
+    }) {
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let _ = clipboard.set_text(copy_text);
+        }
+        let _ = window::hide_launcher(&app);
+        return Ok(ExecuteResponse {
+            item_id: id,
+            message: "已复制到剪贴板".to_string(),
+            should_hide: true,
+            open_view: None,
+            plugin_session: None,
+        });
+    }
+
+    if let Some(rest) = id.strip_prefix("cmd:inline-open:") {
+        let stored = crate::search::inline_index::lookup_inline_action(&id);
+        let (pid, fc, extra_params) = if let Some(s) = stored {
+            (s.plugin_id, s.feature_code, s.params)
+        } else {
+            let mut parts = rest.splitn(3, ':');
+            (
+                parts.next().unwrap_or("").to_string(),
+                parts.next().unwrap_or("default").to_string(),
+                None,
+            )
+        };
+        match crate::plugin::entry::try_launch_direct_entry(
+            &app,
+            &state.paths,
+            &pid,
+            &fc,
+            input,
+            attachment,
+            extra_params.clone(),
+        )
+        .await?
+        {
+            Some(crate::plugin::entry::DirectLaunch::Headless { message }) => {
+                return Ok(ExecuteResponse {
+                    item_id: id,
+                    message,
+                    should_hide: true,
+                    open_view: None,
+                    plugin_session: None,
+                });
+            }
+            Some(crate::plugin::entry::DirectLaunch::Window { message, should_hide }) => {
+                return Ok(ExecuteResponse {
+                    item_id: id,
+                    message,
+                    should_hide,
+                    open_view: None,
+                    plugin_session: None,
+                });
+            }
+            None => {}
+        }
+        let mut session = resolve_plugin_session(&state.paths, &pid, &fc)?;
+        session.route_params = extra_params;
+        return Ok(ExecuteResponse {
+            item_id: id,
+            message: format!("已加载插件 {}", session.name),
+            should_hide: false,
+            open_view: Some("plugin".to_string()),
+            plugin_session: Some(session),
+        });
+    }
+
+    if let Some(rest) = id.strip_prefix("cmd:inline-headless:") {
+        let stored = crate::search::inline_index::lookup_inline_action(&id);
+        let (pid, fc, extra_params) = if let Some(s) = stored {
+            (s.plugin_id, s.feature_code, s.params)
+        } else {
+            let mut parts = rest.splitn(3, ':');
+            (
+                parts.next().unwrap_or("").to_string(),
+                parts.next().unwrap_or("default").to_string(),
+                None,
+            )
+        };
+        if let Some(crate::plugin::entry::DirectLaunch::Headless { message }) =
+            crate::plugin::entry::try_launch_direct_entry(
+                &app,
+                &state.paths,
+                &pid,
+                &fc,
+                input,
+                attachment,
+                extra_params,
+            )
+            .await?
+        {
+            return Ok(ExecuteResponse {
+                item_id: id,
+                message,
+                should_hide: true,
+                open_view: None,
+                plugin_session: None,
+            });
+        }
+        return Err(LukitError::InvalidPluginAction(
+            "目标行内无头动作不可用或缺少 sidecar.exec 权限".into(),
+        ));
+    }
+
     let item = {
         let mut engine = state
             .search_engine
@@ -316,53 +769,37 @@ pub async fn execute_item(
         let plugin_id = parts.next().unwrap_or("");
         let feature_code = parts.next().unwrap_or("default");
 
-        // 若目标功能或插件声明了独立窗口模式且具备对应权限，直接以独立窗口拉起（命中内存缓存，免读盘）
-        if let Ok(manifest) =
-            crate::plugin::cache::get_enabled_manifest_cached(&state.paths, plugin_id)
+        // 统一直达入口（headless / window / windowPageId / windowMode），与快捷键、深度链接共用同一套解析
+        match crate::plugin::entry::try_launch_direct_entry(
+            &app,
+            &state.paths,
+            plugin_id,
+            feature_code,
+            input,
+            attachment,
+            None,
+        )
+        .await?
         {
-            {
-                let feature_spec = manifest
-                    .features
-                    .iter()
-                    .find(|f| f.code == feature_code)
-                    .and_then(|f| f.window_mode.as_ref());
-                if let Some(spec) = feature_spec.or(manifest.window_mode.as_ref()) {
-                    if manifest_allows_standalone_window(&manifest, &spec.mode) {
-                        let should_hide = spec.hide_main_window.unwrap_or(true);
-                        if should_hide {
-                            let _ = window::hide_launcher_and_exit_plugin(&app);
-                        }
-                        let app_clone = app.clone();
-                        let manifest_owned = manifest.clone();
-                        let spec_owned = spec.clone();
-                        let fc_owned = if feature_code == "default" {
-                            None
-                        } else {
-                            Some(feature_code.to_string())
-                        };
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(err) = window::toggle_plugin_window_for_manifest(
-                                &app_clone,
-                                &manifest_owned,
-                                fc_owned.as_deref(),
-                                &spec_owned,
-                            ) {
-                                eprintln!(
-                                    "[lukit] failed to open standalone plugin window {}: {err}",
-                                    manifest_owned.id
-                                );
-                            }
-                        });
-                        return Ok(ExecuteResponse {
-                            item_id: item.id,
-                            message: format!("已启动独立窗口插件 {}", manifest.name),
-                            should_hide,
-                            open_view: None,
-                            plugin_session: None,
-                        });
-                    }
-                }
+            Some(crate::plugin::entry::DirectLaunch::Headless { message }) => {
+                return Ok(ExecuteResponse {
+                    item_id: item.id,
+                    message,
+                    should_hide: true,
+                    open_view: None,
+                    plugin_session: None,
+                });
             }
+            Some(crate::plugin::entry::DirectLaunch::Window { message, should_hide }) => {
+                return Ok(ExecuteResponse {
+                    item_id: item.id,
+                    message,
+                    should_hide,
+                    open_view: None,
+                    plugin_session: None,
+                });
+            }
+            None => {}
         }
 
         let session = resolve_plugin_session(&state.paths, plugin_id, feature_code)?;
@@ -424,93 +861,19 @@ pub async fn execute_item(
     })
 }
 
-#[tauri::command]
-pub async fn plugin_invoke(
-    plugin_id: String,
-    action: String,
-    payload: Value,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> LukitResult<Value> {
-    let paths = state.paths.clone();
-    let history = state.clipboard_history.clone();
-    dispatch_plugin_action_async(&app, &paths, &history, &plugin_id, &action, payload).await
-}
+#[cfg(test)]
+mod tests {
+    use super::try_evaluate_inline_preview;
 
-#[tauri::command]
-pub fn set_main_window_pinned(app: AppHandle, pinned: bool) -> bool {
-    crate::window::set_main_window_pinned(pinned);
-    if pinned {
-        if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
-            let _ = main_win.set_always_on_top(true);
-        }
+    #[test]
+    fn test_inline_preview_math_and_timestamp() {
+        let m = try_evaluate_inline_preview("12*(3+4)").expect("math preview");
+        assert_eq!(m.inline_preview.as_ref().unwrap().copy_value, "84");
+        assert_eq!(m.item.id, "cmd:inline-copy:84");
+        assert!(try_evaluate_inline_preview("42").is_none());
+        assert!(try_evaluate_inline_preview("hello").is_none());
+        let ts = try_evaluate_inline_preview("1700000000").expect("ts preview");
+        assert!(ts.inline_preview.as_ref().unwrap().copy_value.starts_with("2023-11-1"));
+        assert!(ts.item.id.starts_with("cmd:inline-copy:2023-11-1"));
     }
-    crate::window::is_main_window_pinned()
-}
-
-#[tauri::command]
-pub fn get_main_window_pinned() -> bool {
-    crate::window::is_main_window_pinned()
-}
-
-#[tauri::command]
-pub fn unpin_main_window() -> bool {
-    crate::window::take_main_window_pinned()
-}
-
-#[tauri::command]
-pub fn hide_window(app: AppHandle, from_blur: Option<bool>) -> LukitResult<()> {
-    if from_blur.unwrap_or(false) {
-        if window::is_main_window_pinned()
-            || window::is_modal_dialog_active()
-            || window::is_within_show_grace_period()
-        {
-            return Ok(());
-        }
-        if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
-            if window::is_window_foreground_or_owned(&main_win) {
-                return Ok(());
-            }
-        }
-    }
-    window::hide_launcher(&app)
-}
-
-#[tauri::command]
-pub async fn get_app_icon(exec: String, state: State<'_, AppState>) -> LukitResult<Option<String>> {
-    let icon_cache_dir = state.paths.cache_dir.join("icons");
-    let uri = tauri::async_runtime::spawn_blocking(move || {
-        scanner::icon::extract_app_icon_data_uri(&exec, &icon_cache_dir)
-    })
-    .await
-    .ok()
-    .flatten();
-    Ok(uri)
-}
-
-#[tauri::command]
-pub async fn get_app_icons_batch(
-    execs: Vec<String>,
-    state: State<'_, AppState>,
-) -> LukitResult<std::collections::HashMap<String, Option<String>>> {
-    let icon_cache_dir = state.paths.cache_dir.join("icons");
-    let map = tauri::async_runtime::spawn_blocking(move || {
-        scanner::icon::extract_app_icons_batch(&execs, &icon_cache_dir)
-    })
-    .await
-    .unwrap_or_default();
-    Ok(map)
-}
-
-#[tauri::command]
-pub fn resize_window(height: f64, app: AppHandle) -> LukitResult<()> {
-    if let Some(win) = app.get_webview_window("main") {
-        crate::window::set_main_window_visible_height(&win, height);
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub fn get_main_window_metrics() -> crate::window::MainWindowMetrics {
-    crate::window::current_main_window_metrics()
 }

@@ -1,27 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::Write;
+use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
 
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::PluginSidecarSpec;
 
-pub const EVENT_SIDECAR_EVENT: &str = "lukit://sidecar-event";
+use super::host_call::{attach_stdio_readers, emit_sidecar_event};
+use super::job::{
+    build_sidecar_env, spawn_child_process, terminate_session_gracefully, write_line_to_stdin,
+};
+
 const MAX_SIDECAR_SESSIONS_PER_PLUGIN: usize = 2;
 /// 5 分钟内最多自动重启 3 次，超过即熔断，防止崩溃循环占满 CPU
 const MAX_RESTARTS_PER_WINDOW: usize = 3;
 const RESTART_WINDOW_SECS: u64 = 300;
-/// 优雅退出等待上限（毫秒）：先写 lukit:shutdown 并关闭 stdin 触发 EOF，超时后再强杀
-const SIDECAR_GRACEFUL_SHUTDOWN_TIMEOUT_MS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarRestartPolicy {
@@ -89,480 +90,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 检测当前 Lukit 宿主进程是否以管理员 / root 权限运行
-#[cfg(target_os = "windows")]
-pub fn is_process_elevated() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
-            return false;
-        }
-        let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
-        let mut ret_len: u32 = 0;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            &mut elevation as *mut _ as *mut _,
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut ret_len,
-        );
-        CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
-    }
-}
-
-#[cfg(unix)]
-pub fn is_process_elevated() -> bool {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    unsafe { geteuid() == 0 }
-}
-
-#[cfg(not(any(target_os = "windows", unix)))]
-pub fn is_process_elevated() -> bool {
-    false
-}
-
-/// Windows 进程级 Job Object：绑定 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE，
-/// 确保即使宿主异常崩溃或被强杀，所有 Sidecar 子进程也会由内核自动清理，绝不残留孤儿进程。
-#[cfg(target_os = "windows")]
-fn assign_child_to_host_job(child: &Child) {
-    use std::os::windows::io::AsRawHandle;
-
-    #[repr(C)]
-    struct JobObjectBasicLimitInformation {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    struct IoCounters {
-        read_operation_count: u64,
-        write_operation_count: u64,
-        other_operation_count: u64,
-        read_transfer_count: u64,
-        write_transfer_count: u64,
-        other_transfer_count: u64,
-    }
-
-    #[repr(C)]
-    struct JobObjectExtendedLimitInformation {
-        basic_limit_information: JobObjectBasicLimitInformation,
-        io_info: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(
-            lp_job_attributes: *const std::ffi::c_void,
-            lp_name: *const u16,
-        ) -> *mut std::ffi::c_void;
-        fn SetInformationJobObject(
-            h_job: *mut std::ffi::c_void,
-            job_object_information_class: i32,
-            lp_job_object_information: *const std::ffi::c_void,
-            cb_job_object_information_length: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(
-            h_job: *mut std::ffi::c_void,
-            h_process: *mut std::ffi::c_void,
-        ) -> i32;
-    }
-
-    static HOST_JOB_HANDLE: OnceLock<usize> = OnceLock::new();
-    let job_ptr = *HOST_JOB_HANDLE.get_or_init(|| unsafe {
-        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if handle.is_null() {
-            return 0;
-        }
-        let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
-        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
-            handle,
-            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-            &info as *const _ as *const _,
-            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-        );
-        if ok == 0 {
-            return 0;
-        }
-        handle as usize
-    });
-
-    if job_ptr != 0 {
-        unsafe {
-            let _ = AssignProcessToJobObject(job_ptr as *mut _, child.as_raw_handle() as *mut _);
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn assign_child_to_host_job(_child: &Child) {}
-
-fn emit_sidecar_event(app: &AppHandle, plugin_id: &str, payload: Value) {
-    if let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL) {
-        let _ = main.emit_to(main.label(), EVENT_SIDECAR_EVENT, payload.clone());
-    }
-    let prefix = crate::window::plugin_window_prefix(plugin_id);
-    for (label, win) in app.webview_windows() {
-        if label.starts_with(&prefix) {
-            crate::window::dispatch_plugin_window_message(&win, &payload);
-        }
-    }
-}
-
-/// 为 Sidecar 组装环境变量：保留调用方传入项，并注入标准只读宿主上下文环境变量（LUKIT_*）
-fn build_sidecar_env(
-    app: &AppHandle,
-    paths: &LukitPaths,
-    plugin_id: &str,
-    caller_env: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    let mut env = caller_env.clone();
-    let plugin_dir = paths.plugin_dir(plugin_id);
-    let plugin_dir_str = plugin_dir.to_string_lossy().to_string();
-    let plugin_data_dir = paths.plugin_data_dir(plugin_id);
-    let _ = std::fs::create_dir_all(&plugin_data_dir);
-    let plugin_data_dir_str = plugin_data_dir.to_string_lossy().to_string();
-
-    let (theme, material) = app
-        .try_state::<crate::commands::AppState>()
-        .and_then(|s| {
-            s.config
-                .lock()
-                .ok()
-                .map(|c| (c.theme.clone(), c.material.clone()))
-        })
-        .unwrap_or_else(|| ("dark".to_string(), "mica".to_string()));
-
-    let accent = crate::plugin::gateway::get_taskbar_appearance()
-        .accent_color
-        .unwrap_or_default();
-
-    env.insert("LUKIT_PLUGIN_ID".to_string(), plugin_id.to_string());
-    env.insert("LUKIT_PLUGIN_DIR".to_string(), plugin_dir_str);
-    env.insert("LUKIT_PLUGIN_DATA_DIR".to_string(), plugin_data_dir_str);
-    env.insert("LUKIT_THEME".to_string(), theme);
-    env.insert("LUKIT_MATERIAL".to_string(), material);
-    if !accent.is_empty() {
-        env.insert("LUKIT_ACCENT".to_string(), accent);
-    }
-    env.insert(
-        "LUKIT_ELEVATED".to_string(),
-        if is_process_elevated() { "1" } else { "0" }.to_string(),
-    );
-    env.insert("LUKIT_SIDECAR_PROTOCOL".to_string(), "2".to_string());
-    env
-}
-
-fn spawn_child_process(
-    entry_path: &PathBuf,
-    canonical_bin_dir: &PathBuf,
-    args: &[String],
-    env_map: &HashMap<String, String>,
-) -> LukitResult<Child> {
-    let mut cmd = Command::new(entry_path);
-    cmd.current_dir(canonical_bin_dir)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in env_map {
-        if !k.trim().is_empty() {
-            cmd.env(k.trim(), v);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let child = cmd.spawn()?;
-    assign_child_to_host_job(&child);
-    Ok(child)
-}
-
-fn write_line_to_stdin(stdin_arc: &Arc<Mutex<Option<ChildStdin>>>, line: &str) -> bool {
-    let Ok(mut guard) = stdin_arc.lock() else {
-        return false;
-    };
-    let Some(stdin) = guard.as_mut() else {
-        return false;
-    };
-    if stdin.write_all(line.as_bytes()).is_err() {
-        return false;
-    }
-    if !line.ends_with('\n') && stdin.write_all(b"\n").is_err() {
-        return false;
-    }
-    stdin.flush().is_ok()
-}
-
-/// 优雅终止单个 Sidecar：发送 lukit:shutdown JSON 帧 → 关闭 stdin 触发 EOF → 等待最多 300ms → 超时强杀
-fn terminate_session_gracefully(
-    stdin_arc: &Arc<Mutex<Option<ChildStdin>>>,
-    child_arc: &Arc<Mutex<Child>>,
-    reason: &str,
-) {
-    let shutdown_line = json!({
-        "protocolVersion": 2,
-        "type": "lukit:shutdown",
-        "reason": reason,
-    })
-    .to_string();
-
-    if let Ok(mut guard) = stdin_arc.lock() {
-        if let Some(mut stdin) = guard.take() {
-            let _ = stdin.write_all(shutdown_line.as_bytes());
-            let _ = stdin.write_all(b"\n");
-            let _ = stdin.flush();
-            drop(stdin);
-        }
-    }
-
-    let deadline = Instant::now() + Duration::from_millis(SIDECAR_GRACEFUL_SHUTDOWN_TIMEOUT_MS);
-    loop {
-        let exited = child_arc
-            .lock()
-            .ok()
-            .and_then(|mut c| c.try_wait().ok().flatten())
-            .is_some();
-        if exited {
-            return;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-
-    if let Ok(mut child) = child_arc.lock() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-/// 处理 Sidecar 通过 stdout 发送的反向宿主控制帧（`{"type":"lukit:host-call","action":"...","payload":{...},"requestId":"..."}`）
-/// 即使插件处于 0-WebView 无头常驻态，也可安全唤起主面板/设置页、推送系统通知、更新托盘菜单或调用标准网关能力。
-fn handle_sidecar_host_call(
-    app: &AppHandle,
-    plugin_id: &str,
-    stdin_arc: &Arc<Mutex<Option<ChildStdin>>>,
-    msg: &Value,
-) {
-    let request_id = msg.get("requestId").cloned().unwrap_or(Value::Null);
-    let action = msg
-        .get("action")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    let payload = msg.get("payload").cloned().unwrap_or_else(|| json!({}));
-
-    let app_c = app.clone();
-    let pid_owned = plugin_id.to_string();
-    let stdin_c = Arc::clone(stdin_arc);
-
-    tauri::async_runtime::spawn(async move {
-        let result: LukitResult<Value> = async {
-            if action.is_empty() {
-                return Err(LukitError::InvalidPluginAction(
-                    "lukit:host-call 缺少 action".into(),
-                ));
-            }
-            // 禁止 Sidecar 递归操控自身会话生命周期（防止 fork 炸弹）
-            if matches!(
-                action.as_str(),
-                "sidecar.spawn" | "sidecar.ensure" | "sidecar.kill" | "sidecar.send"
-            ) {
-                return Err(LukitError::PermissionDenied {
-                    plugin_id: pid_owned.clone(),
-                    permission: format!("sidecar.hostCall({action})"),
-                });
-            }
-
-            let (paths, history) = app_c
-                .try_state::<crate::commands::AppState>()
-                .map(|s| (s.paths.clone(), s.clipboard_history.clone()))
-                .ok_or_else(|| LukitError::InvalidPluginAction("宿主路径状态不可用".into()))?;
-
-            match action.as_str() {
-                "host.openPlugin" | "ui.openMain" => {
-                    let manifest =
-                        crate::plugin::cache::get_enabled_manifest_cached(&paths, &pid_owned)?;
-                    let requested_page = payload
-                        .get("pageId")
-                        .or_else(|| payload.get("featureCode"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let effective_feature = requested_page
-                        .or_else(|| {
-                            crate::plugin::manifest::resolve_declared_pages(&manifest)
-                                .into_iter()
-                                .find(|p| p.kind == "main" && p.default)
-                                .map(|p| p.id)
-                        })
-                        .or_else(|| manifest.features.first().map(|f| f.code.clone()))
-                        .unwrap_or_else(|| "default".to_string());
-                    let route = payload
-                        .get("route")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    let params = payload.get("params").cloned();
-                    let app_main = app_c.clone();
-                    let pid_main = pid_owned.clone();
-                    let _ = app_c.run_on_main_thread(move || {
-                        let _ = crate::window::emit_open_plugin_with_route(
-                            &app_main,
-                            &pid_main,
-                            &effective_feature,
-                            route.as_deref(),
-                            params,
-                        );
-                    });
-                    Ok(json!({ "ok": true }))
-                }
-                "host.openSettings" | "ui.openSettings" => {
-                    let _ =
-                        crate::plugin::cache::get_enabled_manifest_cached(&paths, &pid_owned)?;
-                    let params = payload.get("params").cloned();
-                    let app_main = app_c.clone();
-                    let pid_main = pid_owned.clone();
-                    let _ = app_c.run_on_main_thread(move || {
-                        let _ = crate::window::emit_open_plugin_with_route(
-                            &app_main,
-                            &pid_main,
-                            "__settings__",
-                            None,
-                            params,
-                        );
-                    });
-                    Ok(json!({ "ok": true }))
-                }
-                _ => {
-                    crate::plugin::gateway::dispatch_plugin_action_async(
-                        &app_c,
-                        &paths,
-                        &history,
-                        &pid_owned,
-                        &action,
-                        payload,
-                    )
-                    .await
-                }
-            }
-        }
-        .await;
-
-        let reply = match result {
-            Ok(val) => json!({
-                "protocolVersion": 2,
-                "type": "lukit:host-reply",
-                "requestId": request_id,
-                "action": action,
-                "ok": true,
-                "result": val,
-            }),
-            Err(err) => json!({
-                "protocolVersion": 2,
-                "type": "lukit:host-reply",
-                "requestId": request_id,
-                "action": action,
-                "ok": false,
-                "error": err.to_string(),
-            }),
-        };
-        if let Ok(line) = serde_json::to_string(&reply) {
-            let _ = write_line_to_stdin(&stdin_c, &line);
-        }
-    });
-}
-
-fn attach_stdio_readers(
-    app: &AppHandle,
-    plugin_id: &str,
-    session_id: &str,
-    stdin_arc: Arc<Mutex<Option<ChildStdin>>>,
-    stdout: Option<std::process::ChildStdout>,
-    stderr: Option<std::process::ChildStderr>,
-) {
-    if let Some(out) = stdout {
-        let app_c = app.clone();
-        let pid_str = plugin_id.to_string();
-        let sid = session_id.to_string();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                let parsed_json = serde_json::from_str::<Value>(&line).ok();
-                if let Some(ref val) = parsed_json {
-                    if val.get("type").and_then(|v| v.as_str()) == Some("lukit:host-call") {
-                        handle_sidecar_host_call(&app_c, &pid_str, &stdin_arc, val);
-                        continue;
-                    }
-                }
-                emit_sidecar_event(
-                    &app_c,
-                    &pid_str,
-                    json!({
-                        "type": "lukit:sidecar-event",
-                        "pluginId": pid_str,
-                        "sessionId": sid,
-                        "event": "stdout",
-                        "data": line,
-                        "json": parsed_json,
-                    }),
-                );
-            }
-        });
-    }
-
-    if let Some(err) = stderr {
-        let app_c = app.clone();
-        let pid_str = plugin_id.to_string();
-        let sid = session_id.to_string();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(err);
-            for line in reader.lines().map_while(Result::ok) {
-                emit_sidecar_event(
-                    &app_c,
-                    &pid_str,
-                    json!({
-                        "type": "lukit:sidecar-event",
-                        "pluginId": pid_str,
-                        "sessionId": sid,
-                        "event": "stderr",
-                        "data": line,
-                    }),
-                );
-            }
-        });
-    }
-}
-
 fn collect_subscribed_events(spec_events: &[String], runtime_events: &[String]) -> HashSet<String> {
     spec_events
         .iter()
@@ -585,6 +112,62 @@ fn find_existing_session_info(plugin_id: &str) -> Option<SidecarSessionInfo> {
             restart_count: e.restart_count,
             reused: true,
         })
+}
+
+/// 零轮询等待子进程退出（Windows 复制进程句柄后 WaitForSingleObject(INFINITE) 阻塞，0 CPU 唤醒；失败或非 Windows 回退轮询）
+fn wait_for_child_exit(child_arc: &Arc<Mutex<Child>>) -> Option<i32> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, WaitForSingleObject, INFINITE,
+        };
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+
+        let dup_handle: Option<HANDLE> = {
+            let Ok(mut child) = child_arc.lock() else {
+                return None;
+            };
+            if let Ok(Some(status)) = child.try_wait() {
+                return status.code();
+            }
+            let raw = child.as_raw_handle() as HANDLE;
+            let mut dup: HANDLE = std::ptr::null_mut();
+            let cur = unsafe { GetCurrentProcess() };
+            let ok = unsafe { DuplicateHandle(cur, raw, cur, &mut dup, SYNCHRONIZE, 0, 0) };
+            if ok != 0 && !dup.is_null() {
+                Some(dup)
+            } else {
+                None
+            }
+        };
+
+        if let Some(h) = dup_handle {
+            unsafe {
+                let _ = WaitForSingleObject(h, INFINITE);
+                let _ = CloseHandle(h);
+            }
+            if let Ok(mut child) = child_arc.lock() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return status.code();
+                }
+                return child.wait().ok().and_then(|s| s.code());
+            }
+            return None;
+        }
+    }
+
+    loop {
+        let maybe_status = child_arc
+            .lock()
+            .ok()
+            .and_then(|mut c| c.try_wait().ok().flatten());
+        if let Some(status) = maybe_status {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
 }
 
 /// 幂等确保指定插件至少有一个活跃的流式 Sidecar 会话：
@@ -672,7 +255,6 @@ fn spawn_sidecar_session_inner(
     runtime_events: &[String],
     reuse_existing: bool,
 ) -> LukitResult<SidecarSessionInfo> {
-    // 串行化单实例检查与进程拉起，彻底消除 autostart 与主面板同时触发时的竞态双开
     let _spawn_guard = spawn_lock()
         .lock()
         .map_err(|_| LukitError::InvalidPluginAction("Sidecar 启动锁异常".into()))?;
@@ -745,6 +327,7 @@ fn spawn_sidecar_session_inner(
             },
         );
     }
+    crate::plugin::gateway::notify_fullscreen_watcher();
 
     attach_stdio_readers(
         app,
@@ -769,16 +352,7 @@ fn spawn_sidecar_session_inner(
             let mut total_restarts: u32 = 0;
 
             loop {
-                let exit_code = loop {
-                    let maybe_status = current_child
-                        .lock()
-                        .ok()
-                        .and_then(|mut c| c.try_wait().ok().flatten());
-                    if let Some(status) = maybe_status {
-                        break status.code();
-                    }
-                    std::thread::sleep(Duration::from_millis(80));
-                };
+                let exit_code = wait_for_child_exit(&current_child);
 
                 let was_killed = intentional_kill.load(Ordering::Acquire);
                 let is_failure = exit_code != Some(0);
@@ -801,7 +375,6 @@ fn spawn_sidecar_session_inner(
                     break;
                 }
 
-                // 滚动窗口熔断检查（5 分钟内最多重启 3 次）
                 let now = Instant::now();
                 recent_restarts.retain(|t| now.duration_since(*t).as_secs() < RESTART_WINDOW_SECS);
                 if recent_restarts.len() >= MAX_RESTARTS_PER_WINDOW {
@@ -824,7 +397,7 @@ fn spawn_sidecar_session_inner(
                 }
 
                 let attempt = recent_restarts.len() + 1;
-                let delay_ms = 1000u64 << recent_restarts.len(); // 1s, 2s, 4s
+                let delay_ms = 1000u64 << recent_restarts.len();
                 recent_restarts.push(now);
 
                 emit_sidecar_event(
@@ -841,7 +414,6 @@ fn spawn_sidecar_session_inner(
                     }),
                 );
 
-                // 分片等待退避时间，确保强杀时能立刻中止重启
                 let steps = (delay_ms / 100).max(1);
                 let mut aborted = false;
                 for _ in 0..steps {
@@ -884,8 +456,11 @@ fn spawn_sidecar_session_inner(
                                 entry.restart_count = total_restarts;
                                 entry.child = Arc::clone(&next_child_arc);
                             } else {
-                                // 会话在重启间隙已被终止清理，立即优雅终止新进程
-                                terminate_session_gracefully(&stdin_arc, &next_child_arc, "aborted");
+                                terminate_session_gracefully(
+                                    &stdin_arc,
+                                    &next_child_arc,
+                                    "aborted",
+                                );
                                 break;
                             }
                         }
@@ -947,7 +522,6 @@ fn spawn_sidecar_session_inner(
 }
 
 /// 向已声明订阅对应事件的活跃 Sidecar 推送标准化宿主事件 JSON-Line（`lukit:host-event`）。
-/// `target_plugin_id` 为 `Some(id)` 时仅推送给该插件（例如托盘子菜单点击），为 `None` 时广播给所有订阅该事件的插件。
 pub fn broadcast_host_event_to_sidecars(
     target_plugin_id: Option<&str>,
     event_name: &str,

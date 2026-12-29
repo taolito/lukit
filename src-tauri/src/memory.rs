@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -9,6 +9,10 @@ use crate::window::MAIN_WINDOW_LABEL;
 
 /// 窗口隐藏后进入低内存收敛的延迟（秒）：避免高频切窗时产生唤醒抖动
 pub const IDLE_SUSPEND_DELAY_SECS: u64 = 15;
+
+/// `High` 性能档位（如全屏截图遮罩）隐藏后的二段深度空闲收敛延迟（秒）：
+/// 前 120s 保持 Normal 确保连续截屏零抖动，长时闲置后仍降级 Low 并裁剪工作集，贯彻“用完即走”
+pub const HIGH_PROFILE_DEEP_IDLE_SECS: u64 = 120;
 
 /// 主窗口创建后做一次轻量启动收敛的延迟（秒），仅在全部窗口均处于隐藏态时裁剪工作集
 pub const STARTUP_CONVERGENCE_DELAY_SECS: u64 = 4;
@@ -126,9 +130,16 @@ impl WindowPerformanceProfile {
             Self::Balanced | Self::LowMemory => WebviewMemoryLevel::Low,
         }
     }
+
+    /// 长时深度闲置（>= HIGH_PROFILE_DEEP_IDLE_SECS）的目标内存等级：所有档位最终均收敛至 Low
+    pub fn deep_idle_memory_level(self) -> WebviewMemoryLevel {
+        let _ = self;
+        WebviewMemoryLevel::Low
+    }
 }
 
 static MAIN_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ALL_IDLE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PLUGIN_WINDOW_PROFILES: OnceLock<Mutex<HashMap<String, WindowPerformanceProfile>>> =
     OnceLock::new();
 static PLUGIN_WINDOW_GENERATIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
@@ -147,6 +158,25 @@ fn next_generation() -> u64 {
 
 fn is_current_generation(expected: u64) -> bool {
     MAIN_WINDOW_GENERATION.load(Ordering::Acquire) == expected
+}
+
+fn next_all_idle_generation() -> u64 {
+    ALL_IDLE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn is_current_all_idle_generation(expected: u64) -> bool {
+    ALL_IDLE_GENERATION.load(Ordering::Acquire) == expected
+}
+
+/// 全部窗口均已不可见时的统一深度空闲回收：释放图标/资产/缩略图/截屏帧缓存与 DXGI/D3D11 设备并裁剪工作集
+fn release_idle_caches_and_trim(trim_target: Option<&WebviewWindow>) {
+    crate::scanner::icon::clear_icon_mem_cache();
+    crate::plugin::capture_frames::purge_expired_frames();
+    crate::plugin::protocol::clear_asset_cache();
+    crate::plugin::gateway::media_scope::clear_all_thumb_cache();
+    crate::plugin::gateway::clear_pinned_http_clients();
+    crate::plugin::gateway::release_dxgi_state();
+    trim_process_tree_working_set(trim_target);
 }
 
 fn next_plugin_generation(label: &str) -> u64 {
@@ -240,32 +270,198 @@ pub fn set_webview_memory_level(window: &WebviewWindow, level: WebviewMemoryLeve
 #[cfg(not(target_os = "windows"))]
 pub fn set_webview_memory_level(_window: &WebviewWindow, _level: WebviewMemoryLevel) {}
 
-/// 兼容旧调用点：以 LOW 等级初始化透明底色与内存目标
-pub fn configure_webview_low_memory(window: &WebviewWindow) {
-    configure_webview_surface(window, WebviewMemoryLevel::Low);
-}
-
 /// 主窗口即将显示：立即取消待执行的后台降级任务，唤醒渲染器并提升至 NORMAL 内存等级保证跟手度
 pub fn on_main_window_shown(window: &WebviewWindow) {
     let _ = next_generation();
+    let _ = next_all_idle_generation();
     resume_webview(window, WebviewMemoryLevel::Normal);
+    crate::plugin::gateway::notify_fullscreen_watcher();
+}
+
+enum IdleTaskKind {
+    StartupConvergence,
+    MainHidden { expected_gen: u64 },
+    PluginHidden {
+        label: String,
+        expected_gen: u64,
+        profile: WindowPerformanceProfile,
+        deep: bool,
+    },
+    DestroyedAllIdle { expected_gen: u64 },
+}
+
+struct ScheduledIdleTask {
+    due: Instant,
+    app: AppHandle,
+    kind: IdleTaskKind,
+}
+
+static IDLE_SCHEDULER: OnceLock<(Mutex<Vec<ScheduledIdleTask>>, Condvar)> = OnceLock::new();
+static IDLE_SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn idle_scheduler() -> &'static (Mutex<Vec<ScheduledIdleTask>>, Condvar) {
+    IDLE_SCHEDULER.get_or_init(|| (Mutex::new(Vec::new()), Condvar::new()))
+}
+
+fn run_idle_task(task: ScheduledIdleTask) {
+    let app_handle = task.app;
+    match task.kind {
+        IdleTaskKind::StartupConvergence => {
+            let Some(win) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) else {
+                trim_current_process_working_set();
+                return;
+            };
+            if win.is_visible().unwrap_or(false) || has_visible_plugin_window(&app_handle) {
+                return;
+            }
+            set_webview_memory_level(&win, WebviewMemoryLevel::Low);
+            trim_process_tree_working_set(Some(&win));
+        }
+        IdleTaskKind::MainHidden { expected_gen } => {
+            if !is_current_generation(expected_gen) {
+                return;
+            }
+            let Some(win) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) else {
+                trim_current_process_working_set();
+                return;
+            };
+            if win.is_visible().unwrap_or(true) {
+                return;
+            }
+            crate::scanner::icon::clear_icon_mem_cache();
+            crate::plugin::capture_frames::purge_expired_frames();
+            set_webview_memory_level(&win, WebviewMemoryLevel::Low);
+            if has_visible_plugin_window(&app_handle) {
+                trim_current_process_working_set();
+            } else {
+                release_idle_caches_and_trim(Some(&win));
+            }
+        }
+        IdleTaskKind::PluginHidden {
+            label,
+            expected_gen,
+            profile,
+            deep,
+        } => {
+            if !is_current_plugin_generation(&label, expected_gen) {
+                return;
+            }
+            let Some(win) = app_handle.get_webview_window(&label) else {
+                return;
+            };
+            if win.is_visible().unwrap_or(false) {
+                return;
+            }
+            if deep {
+                set_webview_memory_level(&win, profile.deep_idle_memory_level());
+                if !has_any_visible_window(&app_handle) {
+                    release_idle_caches_and_trim(Some(&win));
+                }
+                return;
+            }
+            set_webview_memory_level(&win, profile.idle_memory_level());
+            if profile.idle_memory_level() == profile.deep_idle_memory_level() {
+                if !has_any_visible_window(&app_handle) {
+                    release_idle_caches_and_trim(Some(&win));
+                }
+                return;
+            }
+            if !has_any_visible_window(&app_handle) {
+                trim_process_tree_working_set(Some(&win));
+            }
+            let extra_secs = HIGH_PROFILE_DEEP_IDLE_SECS.saturating_sub(IDLE_SUSPEND_DELAY_SECS);
+            if extra_secs > 0 {
+                schedule_idle_task(
+                    Duration::from_secs(extra_secs),
+                    app_handle,
+                    IdleTaskKind::PluginHidden {
+                        label,
+                        expected_gen,
+                        profile,
+                        deep: true,
+                    },
+                );
+            } else {
+                set_webview_memory_level(&win, profile.deep_idle_memory_level());
+                if !has_any_visible_window(&app_handle) {
+                    release_idle_caches_and_trim(Some(&win));
+                }
+            }
+        }
+        IdleTaskKind::DestroyedAllIdle { expected_gen } => {
+            if !is_current_all_idle_generation(expected_gen) || has_any_visible_window(&app_handle) {
+                return;
+            }
+            let main_win = app_handle.get_webview_window(MAIN_WINDOW_LABEL);
+            release_idle_caches_and_trim(main_win.as_ref());
+        }
+    }
+}
+
+fn schedule_idle_task(delay: Duration, app: AppHandle, kind: IdleTaskKind) {
+    let (lock, cvar) = idle_scheduler();
+    if let Ok(mut queue) = lock.lock() {
+        queue.push(ScheduledIdleTask {
+            due: Instant::now() + delay,
+            app,
+            kind,
+        });
+        cvar.notify_one();
+    }
+    if IDLE_SCHEDULER_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("lukit-idle-scheduler".into())
+        .spawn(move || {
+            let (lock, cvar) = idle_scheduler();
+            loop {
+                let due_tasks: Vec<ScheduledIdleTask> = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if guard.is_empty() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        let next_due = guard.iter().map(|t| t.due).min().unwrap();
+                        let now = Instant::now();
+                        if next_due > now {
+                            let (next, _) = cvar
+                                .wait_timeout(guard, next_due - now)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = next;
+                            continue;
+                        }
+                        let mut ready = Vec::new();
+                        let mut pending = Vec::new();
+                        for task in guard.drain(..) {
+                            if task.due <= now {
+                                ready.push(task);
+                            } else {
+                                pending.push(task);
+                            }
+                        }
+                        *guard = pending;
+                        break ready;
+                    }
+                };
+                for task in due_tasks {
+                    run_idle_task(task);
+                }
+            }
+        });
 }
 
 /// 主窗口创建后调度一次轻量启动收敛：仅当全部窗口都处于隐藏态（如静默自启动）时才降级并裁剪工作集
 pub fn schedule_startup_convergence(app: &AppHandle) {
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(STARTUP_CONVERGENCE_DELAY_SECS));
-        let Some(win) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) else {
-            trim_current_process_working_set();
-            return;
-        };
-        if win.is_visible().unwrap_or(false) || has_visible_plugin_window(&app_handle) {
-            return;
-        }
-        set_webview_memory_level(&win, WebviewMemoryLevel::Low);
-        trim_process_tree_working_set(Some(&win));
-    });
+    schedule_idle_task(
+        Duration::from_secs(STARTUP_CONVERGENCE_DELAY_SECS),
+        app.clone(),
+        IdleTaskKind::StartupConvergence,
+    );
 }
 
 /// 主窗口隐藏后调度延迟降级与工作集裁剪：
@@ -273,33 +469,11 @@ pub fn schedule_startup_convergence(app: &AppHandle) {
 /// 彻底避免插件交互中途因共享进程被强行换出物理内存而卡顿掉帧。
 pub fn on_main_window_hidden(app: &AppHandle) {
     let expected_gen = next_generation();
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(IDLE_SUSPEND_DELAY_SECS));
-        if !is_current_generation(expected_gen) {
-            return;
-        }
-        let Some(win) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) else {
-            trim_current_process_working_set();
-            return;
-        };
-        if win.is_visible().unwrap_or(true) {
-            return;
-        }
-
-        // 1. 释放 Rust 侧图标内存缓存（保留磁盘 PNG 二级缓存，重新唤起时毫秒级回读）
-        crate::scanner::icon::clear_icon_mem_cache();
-
-        // 2. 将隐藏态主窗口降级为 LOW 内存目标等级（不调用 SetIsVisible(false)/TrySuspend）
-        set_webview_memory_level(&win, WebviewMemoryLevel::Low);
-
-        // 3. 仅在没有任何独立插件窗口可见时裁剪整个 WebView2 进程树工作集，避免打断活跃插件渲染
-        if has_visible_plugin_window(&app_handle) {
-            trim_current_process_working_set();
-        } else {
-            trim_process_tree_working_set(Some(&win));
-        }
-    });
+    schedule_idle_task(
+        Duration::from_secs(IDLE_SUSPEND_DELAY_SECS),
+        app.clone(),
+        IdleTaskKind::MainHidden { expected_gen },
+    );
 }
 
 /// 独立插件窗口首次创建：记录性能档位并按活跃态等级初始化表面与内存策略
@@ -335,10 +509,14 @@ pub fn on_plugin_window_shown(
         }
     };
     let _ = next_plugin_generation(label);
+    let _ = next_all_idle_generation();
     resume_webview(window, profile.active_memory_level());
+    crate::plugin::gateway::notify_fullscreen_watcher();
 }
 
-/// 独立插件窗口隐藏（热复用待机）：空闲后按档位降级，仅当所有窗口均隐藏时才裁剪进程树工作集
+/// 独立插件窗口隐藏（热复用待机）：
+/// - 一段收敛（15s）：Balanced / LowMemory 降为 Low，全部窗口均隐藏时释放缓存/DXGI 并裁剪工作集；High 保持 Normal 避免连续操作抖动；
+/// - 二段收敛（120s）：High 档位长时闲置后同样降为 Low、释放缓存/DXGI 并裁剪工作集，杜绝“用完即走”场景长期占内存。
 pub fn on_plugin_window_hidden(app: &AppHandle, label: &str) {
     let expected_gen = next_plugin_generation(label);
     let profile = plugin_profiles_map()
@@ -346,25 +524,16 @@ pub fn on_plugin_window_hidden(app: &AppHandle, label: &str) {
         .ok()
         .and_then(|m| m.get(label).copied())
         .unwrap_or_default();
-    let app_handle = app.clone();
-    let label_owned = label.to_string();
-
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(IDLE_SUSPEND_DELAY_SECS));
-        if !is_current_plugin_generation(&label_owned, expected_gen) {
-            return;
-        }
-        let Some(win) = app_handle.get_webview_window(&label_owned) else {
-            return;
-        };
-        if win.is_visible().unwrap_or(false) {
-            return;
-        }
-        set_webview_memory_level(&win, profile.idle_memory_level());
-        if !has_any_visible_window(&app_handle) {
-            trim_process_tree_working_set(Some(&win));
-        }
-    });
+    schedule_idle_task(
+        Duration::from_secs(IDLE_SUSPEND_DELAY_SECS),
+        app.clone(),
+        IdleTaskKind::PluginHidden {
+            label: label.to_string(),
+            expected_gen,
+            profile,
+            deep: false,
+        },
+    );
 }
 
 /// 独立插件窗口销毁：清理档位与代次追踪表
@@ -375,6 +544,19 @@ pub fn on_plugin_window_destroyed(label: &str) {
     if let Ok(mut map) = plugin_generations_map().lock() {
         map.remove(label);
     }
+}
+
+/// 非复用独立插件窗口销毁后：若此时全部窗口（含主窗）均不可见，调度一次 15s 空闲收敛回收 DXGI/缓存与工作集
+pub fn schedule_idle_convergence_after_plugin_destroy(app: &AppHandle) {
+    if has_any_visible_window(app) {
+        return;
+    }
+    let expected_gen = next_all_idle_generation();
+    schedule_idle_task(
+        Duration::from_secs(IDLE_SUSPEND_DELAY_SECS),
+        app.clone(),
+        IdleTaskKind::DestroyedAllIdle { expected_gen },
+    );
 }
 
 /// 唤醒并显式恢复 WebView2 控制器可见性与焦点（消除 TrySuspend 后透明空白或焦点丢失）
@@ -607,6 +789,10 @@ mod tests {
         assert_eq!(
             WindowPerformanceProfile::High.idle_memory_level(),
             WebviewMemoryLevel::Normal
+        );
+        assert_eq!(
+            WindowPerformanceProfile::High.deep_idle_memory_level(),
+            WebviewMemoryLevel::Low
         );
         assert_eq!(
             WindowPerformanceProfile::LowMemory.active_memory_level(),

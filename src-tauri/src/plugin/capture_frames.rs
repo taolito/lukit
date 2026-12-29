@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use ring::rand::{SecureRandom, SystemRandom};
+
 const MAX_CAPTURE_FRAMES: usize = 24;
 const MAX_CAPTURE_TOTAL_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 const CAPTURE_FRAME_TTL: Duration = Duration::from_secs(300);
@@ -69,6 +71,16 @@ impl CaptureFrameStore {
     }
 }
 
+fn generate_frame_id() -> String {
+    let mut bytes = [0u8; 16];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut bytes).is_ok() {
+        return format!("f{}", hex::encode(bytes));
+    }
+    let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("f{seq}")
+}
+
 /// 将截屏帧写入进程内零拷贝缓存，返回 (frame_id, total_bytes)
 pub fn put_capture_frame(
     plugin_id: &str,
@@ -78,8 +90,7 @@ pub fn put_capture_frame(
     format: &'static str,
     bytes: Vec<u8>,
 ) -> (String, usize) {
-    let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
-    let frame_id = format!("f{seq}");
+    let frame_id = generate_frame_id();
     let incoming_len = bytes.len();
     let now = Instant::now();
     let shared_bytes = Arc::new(bytes);
@@ -149,6 +160,16 @@ pub fn release_capture_frame(plugin_id: &str, frame_id: Option<&str>) -> usize {
         }
     }
     count
+}
+
+/// 主动清理所有已过期的截屏帧（供窗口深度空闲收敛调用，避免单次截图后大块 RGBA 缓冲长期滞留）
+pub fn purge_expired_frames() -> usize {
+    let Ok(mut guard) = store().lock() else {
+        return 0;
+    };
+    let before = guard.frames.len();
+    guard.purge_expired(Instant::now());
+    before.saturating_sub(guard.frames.len())
 }
 
 /// 从指定 raw_rgba 截屏帧中原生裁剪出子区域，返回 (out_w, out_h, cropped_rgba)

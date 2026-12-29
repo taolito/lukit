@@ -226,14 +226,17 @@ pub(super) async fn handle(
         }
         "fs.pickDirectory" => {
             let manifest = load_enabled_manifest(paths, plugin_id)?;
-            let allowed = manifest
-                .permissions
-                .iter()
-                .any(|p| p == "dialog.saveFile" || p == "fs.write");
+            let allowed = manifest.permissions.iter().any(|p| {
+                p == "fs.read"
+                    || p == "fs.write"
+                    || p == "dialog.openFile"
+                    || p == "dialog.saveFile"
+            });
             if !allowed {
                 return Err(LukitError::PermissionDenied {
                     plugin_id: plugin_id.to_string(),
-                    permission: "fs.write".to_string(),
+                    permission: "fs.read | fs.write | dialog.openFile | dialog.saveFile"
+                        .to_string(),
                 });
             }
             let title = payload
@@ -262,21 +265,37 @@ pub(super) async fn handle(
         }
         "fs.listAuthorizedDirs" => {
             let manifest = load_enabled_manifest(paths, plugin_id)?;
-            let allowed = manifest
-                .permissions
-                .iter()
-                .any(|p| p == "fs.read" || p == "fs.write");
+            let allowed = manifest.permissions.iter().any(|p| {
+                p == "fs.read"
+                    || p == "fs.write"
+                    || p == "dialog.openFile"
+                    || p == "dialog.saveFile"
+            });
             if !allowed {
                 return Err(LukitError::PermissionDenied {
                     plugin_id: plugin_id.to_string(),
-                    permission: "fs.read".to_string(),
+                    permission: "fs.read | fs.write | dialog.openFile | dialog.saveFile"
+                        .to_string(),
                 });
             }
             let items = list_authorized_dirs(paths, plugin_id)?;
             Ok(json!({ "items": items }))
         }
         "fs.revokeDirectory" => {
-            verify_plugin_permission(paths, plugin_id, "fs.write")?;
+            let manifest = load_enabled_manifest(paths, plugin_id)?;
+            let allowed = manifest.permissions.iter().any(|p| {
+                p == "fs.read"
+                    || p == "fs.write"
+                    || p == "dialog.openFile"
+                    || p == "dialog.saveFile"
+            });
+            if !allowed {
+                return Err(LukitError::PermissionDenied {
+                    plugin_id: plugin_id.to_string(),
+                    permission: "fs.read | fs.write | dialog.openFile | dialog.saveFile"
+                        .to_string(),
+                });
+            }
             let dir_id = payload
                 .get("dirId")
                 .and_then(|v| v.as_str())
@@ -335,7 +354,7 @@ pub(super) async fn handle(
             .map_err(|e| LukitError::InvalidPluginAction(format!("写入授权文件任务异常：{e}")))??;
             Ok(json!({
                 "ok": true,
-                "path": path.to_string_lossy(),
+                "path": super::super::system_io::strip_windows_verbatim_prefix(&path),
                 "fileName": final_name,
                 "bytesWritten": written,
             }))

@@ -7,12 +7,27 @@ use serde_json::Value;
 use crate::error::{LukitError, LukitResult};
 
 pub(in crate::plugin::gateway) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> LukitResult<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("lukit.tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.lukit.tmp"));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -47,7 +62,7 @@ pub(in crate::plugin::gateway) fn reveal_in_explorer(path: &Path) -> LukitResult
     }
     #[cfg(target_os = "windows")]
     {
-        let p_str = path.to_string_lossy().to_string();
+        let p_str = super::file_ops::strip_windows_verbatim_prefix(path);
         Command::new("explorer")
             .arg(format!("/select,{p_str}"))
             .spawn()?;

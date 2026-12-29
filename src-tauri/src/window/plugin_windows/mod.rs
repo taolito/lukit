@@ -1,7 +1,7 @@
 mod appearance;
 mod init_script;
 mod lifecycle;
-mod state;
+pub(in crate::window) mod state;
 
 pub use appearance::{
     broadcast_theme_changed, get_plugin_window_pinned, post_message_to_plugin_window,
@@ -12,12 +12,14 @@ pub use appearance::{
 pub use lifecycle::{
     close_plugin_windows, hide_plugin_window, invalidate_plugin_runtime, list_plugin_windows,
     open_plugin_window, set_plugin_window_bounds, toggle_plugin_window_for_manifest,
+    toggle_plugin_window_for_manifest_with_params,
 };
 #[allow(unused_imports)]
 pub use state::{
     broadcast_clipboard_changed, dispatch_plugin_window_message, focus_plugin_window_by_label,
     get_plugin_window_bounds, is_plugin_window_within_grace, mark_plugin_window_shown,
-    set_plugin_window_above_taskbar, PLUGIN_COLD_BLUR_GRACE_MS, PLUGIN_WARM_BLUR_GRACE_MS,
+    resolve_plugin_window_owner, set_plugin_window_above_taskbar, PLUGIN_COLD_BLUR_GRACE_MS,
+    PLUGIN_WARM_BLUR_GRACE_MS,
 };
 
 pub(crate) use appearance::resolve_owned_plugin_window;

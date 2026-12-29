@@ -87,6 +87,16 @@ pub(in crate::plugin::gateway) fn take_save_target(
     }
 }
 
+/// 清理指定插件名下全部尚未消费的保存路径令牌（插件停用/卸载/强杀时调用）
+pub fn clear_plugin_save_targets(plugin_id: &str) {
+    let pid = plugin_id.trim();
+    if let Some(store) = SAVE_TARGET_STORE.get() {
+        if let Ok(mut guard) = store.lock() {
+            guard.retain(|_, v| v.plugin_id != pid);
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::plugin::gateway) struct AuthorizedDirEntry {
@@ -109,7 +119,10 @@ pub(in crate::plugin::gateway) fn list_authorized_dirs(
         return Ok(Vec::new());
     }
     let raw = fs::read_to_string(&f)?;
-    let items: Vec<AuthorizedDirEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    let mut items: Vec<AuthorizedDirEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    for item in &mut items {
+        item.path = super::file_ops::strip_windows_verbatim_prefix(Path::new(&item.path));
+    }
     Ok(items)
 }
 
@@ -134,7 +147,7 @@ pub(in crate::plugin::gateway) fn register_authorized_dir(
     if !canonical.is_dir() {
         return Err(LukitError::InvalidPluginAction("所选路径不是有效文件夹".into()));
     }
-    let path_str = canonical.to_string_lossy().to_string();
+    let path_str = super::file_ops::strip_windows_verbatim_prefix(&canonical);
     let name = canonical
         .file_name()
         .and_then(|n| n.to_str())
@@ -276,5 +289,12 @@ mod tests {
         assert_eq!(p, PathBuf::from("/tmp/example_out.png"));
         // 消费后不可再次使用
         assert!(take_save_target("plugin-a", &token, false).is_err());
+
+        // 插件回收时应立即清空名下未消费令牌，不影响其他插件
+        let tok_a = register_save_target("plugin-a", PathBuf::from("/tmp/a.png"));
+        let tok_b = register_save_target("plugin-b", PathBuf::from("/tmp/b.png"));
+        clear_plugin_save_targets("plugin-a");
+        assert!(take_save_target("plugin-a", &tok_a, false).is_err());
+        assert!(take_save_target("plugin-b", &tok_b, false).is_ok());
     }
 }

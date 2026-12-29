@@ -12,13 +12,15 @@ pub use loader::{
 };
 pub use pages::{
     build_installed_summary, find_declared_window_page, format_shortcut_target,
-    format_shortcut_target_with_mode, normalize_shortcut_open_mode, parse_shortcut_target,
-    parse_shortcut_target_full, resolve_declared_pages,
+    format_shortcut_target_with_mode, is_safe_relative_entry, normalize_shortcut_open_mode,
+    parse_shortcut_target, parse_shortcut_target_full, resolve_declared_pages,
 };
 #[allow(unused_imports)]
 pub use schema::{
-    normalize_seed_input_policy, InstalledPluginFeatureSummary, InstalledPluginPageSummary,
-    InstalledPluginSummary, PluginAutostartSpec, PluginFeature, PluginFileMatchRule,
-    PluginManifest, PluginOverMatchRule, PluginPageDeclaration, PluginPageShortcutSpec,
-    PluginSettingField, PluginSettingOption, PluginSidecarSpec, PluginWindowSpec,
+    normalize_plugin_lifecycle, normalize_seed_input_policy, InstalledPluginFeatureSummary,
+    InstalledPluginPageSummary, InstalledPluginSummary, PluginAutostartSpec, PluginFeature,
+    PluginFileMatchRule, PluginHeadlessActionSpec, PluginInlineProviderSpec, PluginManifest,
+    PluginOverMatchRule,
+    PluginPageDeclaration, PluginPageShortcutSpec, PluginSettingField, PluginSettingOption,
+    PluginSidecarSpec, PluginWindowSpec,
 };

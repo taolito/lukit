@@ -16,7 +16,8 @@ use super::uia_snapshot::{UiTreeNode, UiTreeSnapshotResult};
 #[cfg(not(target_os = "windows"))]
 use super::window_inspect::inspect_element_at;
 use super::window_inspect::{
-    DesktopWindowInfo, ElementCandidateRect, ElementRectInfo, InspectElementOptions,
+    dedup_candidate_rects, infer_vertical_list_row_at_point, role_specificity, DesktopWindowInfo,
+    ElementCandidateRect, ElementRectInfo, InspectElementOptions,
 };
 
 struct PendingProbe {
@@ -57,6 +58,19 @@ impl LatestWinsSlot {
             guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
+
+    #[cfg(target_os = "windows")]
+    fn take_with_idle_timeout(&self, idle_timeout: std::time::Duration) -> Option<PendingProbe> {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(req) = guard.take() {
+            return Some(req);
+        }
+        let (mut guard, _) = self
+            .cvar
+            .wait_timeout(guard, idle_timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
 }
 
 struct PersistentUiaWorker {
@@ -91,15 +105,29 @@ fn run_generic_worker(slot: Arc<LatestWinsSlot>) {
 
 #[cfg(target_os = "windows")]
 fn run_windows_uia_worker(slot: Arc<LatestWinsSlot>) {
+    use std::time::Duration;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-    // 线程生命周期内仅初始化一次 COM、IUIAutomation 与 CacheRequest，并在每次探测中直接复用
+    const UIA_IDLE_RELEASE_TIMEOUT: Duration = Duration::from_secs(300);
+
+    // 线程内按需初始化 COM / IUIAutomation / CacheRequest，连续探测复用，空闲 5 分钟后自动释放
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _com_ok = hr.is_ok();
-    let warm_uia = super::window_inspect::WarmUiaContext::new();
+    let mut warm_uia: Option<super::window_inspect::WarmUiaContext> = None;
 
     loop {
-        let req = slot.take_blocking();
+        let req_opt = if warm_uia.is_some() {
+            slot.take_with_idle_timeout(UIA_IDLE_RELEASE_TIMEOUT)
+        } else {
+            Some(slot.take_blocking())
+        };
+        let Some(req) = req_opt else {
+            warm_uia = None;
+            continue;
+        };
+        if warm_uia.is_none() {
+            warm_uia = super::window_inspect::WarmUiaContext::new();
+        }
         let res = super::window_inspect::inspect_element_at_with_uia(
             req.x,
             req.y,
@@ -132,11 +160,13 @@ pub(in crate::plugin::gateway) fn probe_element_at_latest(
     rx.recv().ok().flatten()
 }
 
-/// 快照内预排序节点条目（按 `window_idx` 升序、`area` 升序排列）
+/// 快照内预排序节点条目（按 `window_idx` 升序、`area` 升序、语义精细度降序、深度降序排列）
 struct IndexedNode {
     node_idx: usize,
     window_idx: usize,
     area: u64,
+    specificity: u8,
+    depth: u8,
     bounds: window::DisplayRect,
 }
 
@@ -216,11 +246,20 @@ pub(in crate::plugin::gateway) fn store_ui_snapshot(
             node_idx: idx,
             window_idx: n.window_idx,
             area: (n.bounds.width as u64).saturating_mul(n.bounds.height as u64),
+            specificity: role_specificity(&n.role),
+            depth: n.depth,
             bounds: n.bounds,
         })
         .collect();
-    // Z-Order 最前窗口优先；同一窗口内面积最小（最深层叶子控件）优先
-    sorted_indices.sort_by_key(|item| (item.window_idx, item.area));
+    // Z-Order 最前窗口优先；同窗口内面积最小优先；同面积优先高语义控件（如 hyperlink/listItem 优先于同尺寸 group）与更深层节点
+    sorted_indices.sort_by_key(|item| {
+        (
+            item.window_idx,
+            item.area,
+            std::cmp::Reverse(item.specificity),
+            std::cmp::Reverse(item.depth),
+        )
+    });
 
     let entry = IndexedUiSnapshot {
         snapshot_id: snapshot_id.clone(),
@@ -251,6 +290,8 @@ pub(in crate::plugin::gateway) fn hit_test_snapshot(
     y: i32,
     include_ancestors: bool,
     max_ancestors: usize,
+    include_siblings: bool,
+    max_siblings: usize,
 ) -> Option<SnapshotHitResult> {
     let map = snapshot_store().lock().ok()?;
     let snap = map.get(plugin_id)?;
@@ -262,10 +303,50 @@ pub(in crate::plugin::gateway) fn hit_test_snapshot(
     let node = snap.nodes.get(hit.node_idx)?;
     let win = snap.windows.get(node.window_idx);
 
+    let mut final_bounds = node.bounds;
+    let mut final_role = node.role.clone();
+    let mut final_ct_id = node.control_type_id;
+    let mut promoted_container_anc: Option<ElementCandidateRect> = None;
+    let mut inferred_siblings: Option<Vec<ElementCandidateRect>> = None;
+
+    // 若命中快照中的粗粒度列表容器，且其直接子节点构成整齐纵向列表，则在光标所处行留白处推导精确列表行
+    if is_coarse_container_role(&node.role) {
+        let hit_id = hit.node_idx as i32;
+        let direct_children: Vec<ElementCandidateRect> = snap
+            .nodes
+            .iter()
+            .filter(|n| n.parent_idx == hit_id && n.window_idx == node.window_idx)
+            .map(|n| ElementCandidateRect {
+                bounds: n.bounds,
+                role: Some(n.role.clone()),
+                control_type_id: n.control_type_id,
+                depth_offset: 0,
+            })
+            .collect();
+        if let Some((row_rect, row_sibs)) =
+            infer_vertical_list_row_at_point(node.bounds, &node.role, &direct_children, x, y)
+        {
+            promoted_container_anc = Some(ElementCandidateRect {
+                bounds: node.bounds,
+                role: Some(node.role.clone()),
+                control_type_id: node.control_type_id,
+                depth_offset: -1,
+            });
+            final_bounds = row_rect;
+            final_role = "listItem".to_string();
+            final_ct_id = Some(50007);
+            inferred_siblings = Some(row_sibs);
+        }
+    }
+
     let ancestors = if include_ancestors && max_ancestors > 0 {
         let mut list = Vec::new();
-        let mut cur_parent = node.parent_idx;
         let mut offset = -1i32;
+        if let Some(c_anc) = promoted_container_anc {
+            list.push(c_anc);
+            offset = -2;
+        }
+        let mut cur_parent = node.parent_idx;
         while cur_parent >= 0 && list.len() < max_ancestors {
             let Some(pnode) = snap.nodes.get(cur_parent as usize) else {
                 break;
@@ -282,7 +363,47 @@ pub(in crate::plugin::gateway) fn hit_test_snapshot(
         if list.is_empty() {
             None
         } else {
-            Some(list)
+            Some(dedup_candidate_rects(list, Some(final_bounds), max_ancestors))
+        }
+    } else {
+        None
+    };
+
+    let siblings = if include_siblings && max_siblings > 0 {
+        if let Some(row_sibs) = inferred_siblings {
+            Some(dedup_candidate_rects(row_sibs, Some(final_bounds), max_siblings))
+        } else {
+            let mut best: Vec<ElementCandidateRect> = Vec::new();
+            let mut cur_parent = node.parent_idx;
+            for step in 0..3i32 {
+                if cur_parent < 0 {
+                    break;
+                }
+                let raw_sibs: Vec<ElementCandidateRect> = snap
+                    .nodes
+                    .iter()
+                    .filter(|n| n.parent_idx == cur_parent && n.window_idx == node.window_idx)
+                    .map(|n| ElementCandidateRect {
+                        bounds: n.bounds,
+                        role: Some(n.role.clone()),
+                        control_type_id: n.control_type_id,
+                        depth_offset: -step,
+                    })
+                    .collect();
+                let deduped = dedup_candidate_rects(raw_sibs, Some(final_bounds), max_siblings);
+                if deduped.len() > best.len() {
+                    best = deduped;
+                }
+                if best.len() >= 2 {
+                    break;
+                }
+                cur_parent = snap
+                    .nodes
+                    .get(cur_parent as usize)
+                    .map(|p| p.parent_idx)
+                    .unwrap_or(-1);
+            }
+            if best.is_empty() { None } else { Some(best) }
         }
     } else {
         None
@@ -293,17 +414,19 @@ pub(in crate::plugin::gateway) fn hit_test_snapshot(
         title: win.map(|w| w.title.clone()).unwrap_or_default(),
         class_name: node.class_name.clone().unwrap_or_default(),
         process_name: win.map(|w| w.process_name.clone()).unwrap_or_default(),
-        bounds: node.bounds,
-        window_bounds: win.map(|w| w.bounds).unwrap_or(node.bounds),
+        bounds: final_bounds,
+        window_bounds: win.map(|w| w.bounds).unwrap_or(final_bounds),
         source: "snapshot".to_string(),
+        role: Some(final_role.clone()),
+        control_type_id: final_ct_id,
         ancestors,
-        siblings: None,
+        siblings,
     };
 
     Some(SnapshotHitResult {
         snapshot_id: snap.snapshot_id.clone(),
         element: info,
-        role: node.role.clone(),
+        role: final_role,
         truncated: snap.truncated,
     })
 }
@@ -374,14 +497,129 @@ mod tests {
         let meta = store_ui_snapshot("test-probe", snap);
         assert_eq!(meta.node_count, 2);
 
-        let res = hit_test_snapshot("test-probe", 150, 120, true, 4).expect("should hit button");
+        let res = hit_test_snapshot("test-probe", 150, 120, true, 4, false, 0).expect("should hit button");
         assert_eq!(res.element.bounds.width, 200);
         assert_eq!(res.element.source, "snapshot");
         assert_eq!(res.role, "button");
+        assert_eq!(res.element.role.as_deref(), Some("button"));
+        assert_eq!(res.element.control_type_id, Some(50000));
         assert!(!res.truncated);
         assert_eq!(res.element.ancestors.as_ref().map(|v| v.len()), Some(1));
 
         clear_ui_snapshot("test-probe");
-        assert!(hit_test_snapshot("test-probe", 150, 120, false, 0).is_none());
+        assert!(hit_test_snapshot("test-probe", 150, 120, false, 0, false, 0).is_none());
+    }
+
+    #[test]
+    fn test_snapshot_prefers_semantic_role_on_equal_area_and_infers_list_row_blank() {
+        let win0 = DesktopWindowInfo {
+            hwnd: "0x2".into(),
+            title: "Gemini".into(),
+            process_name: "msedge.exe".into(),
+            bounds: mk_rect(0, 0, 1280, 800),
+            is_minimized: false,
+            z_index: 0,
+        };
+        let snap = UiTreeSnapshotResult {
+            platform: "test".into(),
+            source: "uia".into(),
+            elapsed_ms: 4,
+            truncated: false,
+            viewport: mk_rect(0, 0, 1280, 800),
+            windows: vec![win0],
+            nodes: vec![
+                UiTreeNode {
+                    id: 0,
+                    parent_idx: -1,
+                    window_idx: 0,
+                    depth: 0,
+                    bounds: mk_rect(0, 0, 1280, 800),
+                    role: "window".into(),
+                    control_type_id: Some(50032),
+                    name: None,
+                    class_name: None,
+                },
+                UiTreeNode {
+                    id: 1,
+                    parent_idx: 0,
+                    window_idx: 0,
+                    depth: 1,
+                    bounds: mk_rect(0, 80, 260, 500),
+                    role: "group".into(),
+                    control_type_id: Some(50026),
+                    name: None,
+                    class_name: None,
+                },
+                // 行 1：同面积 group + hyperlink 重叠，hyperlink 应胜出
+                UiTreeNode {
+                    id: 2,
+                    parent_idx: 1,
+                    window_idx: 0,
+                    depth: 2,
+                    bounds: mk_rect(12, 100, 120, 28),
+                    role: "group".into(),
+                    control_type_id: Some(50026),
+                    name: None,
+                    class_name: None,
+                },
+                UiTreeNode {
+                    id: 3,
+                    parent_idx: 2,
+                    window_idx: 0,
+                    depth: 3,
+                    bounds: mk_rect(12, 100, 120, 28),
+                    role: "hyperlink".into(),
+                    control_type_id: Some(50005),
+                    name: None,
+                    class_name: None,
+                },
+                UiTreeNode {
+                    id: 4,
+                    parent_idx: 1,
+                    window_idx: 0,
+                    depth: 2,
+                    bounds: mk_rect(12, 136, 130, 28),
+                    role: "hyperlink".into(),
+                    control_type_id: Some(50005),
+                    name: None,
+                    class_name: None,
+                },
+                UiTreeNode {
+                    id: 5,
+                    parent_idx: 1,
+                    window_idx: 0,
+                    depth: 2,
+                    bounds: mk_rect(12, 172, 100, 28),
+                    role: "hyperlink".into(),
+                    control_type_id: Some(50005),
+                    name: None,
+                    class_name: None,
+                },
+            ],
+        };
+
+        store_ui_snapshot("test-list-blank", snap);
+
+        // 同面积重叠处：hyperlink 优先于 group
+        let hit_link = hit_test_snapshot("test-list-blank", 50, 110, true, 8, false, 0)
+            .expect("should hit hyperlink");
+        assert_eq!(hit_link.role, "hyperlink");
+        assert_eq!(hit_link.element.control_type_id, Some(50005));
+
+        // 列表项右侧留白处 (210, 150)：推导为整行 listItem，而非 260x500 整片任务区
+        let hit_blank = hit_test_snapshot("test-list-blank", 210, 150, true, 8, true, 16)
+            .expect("should infer list row on blank area");
+        assert_eq!(hit_blank.role, "listItem");
+        assert_eq!(hit_blank.element.bounds, mk_rect(12, 136, 236, 28));
+        assert_eq!(hit_blank.element.siblings.as_ref().map(|v| v.len()), Some(2));
+        // 原列表容器保留在祖先链中，支持滚轮/Tab 切换整片任务区
+        assert!(hit_blank
+            .element
+            .ancestors
+            .as_ref()
+            .map(|a| a.iter().any(|c| c.bounds == mk_rect(0, 80, 260, 500)))
+            .unwrap_or(false));
+
+        clear_ui_snapshot("test-list-blank");
     }
 }

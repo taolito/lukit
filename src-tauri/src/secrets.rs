@@ -1,14 +1,60 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::write_json_atomic;
-use crate::crypto::{decrypt_secret, encrypt_secret};
+use crate::crypto::{decrypt_vault_secret, encrypt_vault_secret};
 use crate::error::{LukitError, LukitResult};
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::validate_plugin_id;
+
+static PENDING_SECRET_PROMPTS: OnceLock<Mutex<HashMap<String, Sender<serde_json::Value>>>> =
+    OnceLock::new();
+static SECRET_PROMPT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn pending_secret_prompts() -> &'static Mutex<HashMap<String, Sender<serde_json::Value>>> {
+    PENDING_SECRET_PROMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 为独立插件窗口发起的 `secrets.requestInput` 注册等待通道（由主窗原生安全弹窗回填）
+pub fn register_secret_prompt() -> LukitResult<(String, Receiver<serde_json::Value>)> {
+    let request_id = format!("sec-{}", SECRET_PROMPT_SEQ.fetch_add(1, Ordering::Relaxed));
+    let (tx, rx) = mpsc::channel();
+    let mut map = pending_secret_prompts()
+        .lock()
+        .map_err(|_| LukitError::StateLock)?;
+    if !map.is_empty() {
+        return Err(LukitError::InvalidPluginAction(
+            "当前已有正在等待录入的凭证弹窗，请先完成或取消".into(),
+        ));
+    }
+    map.insert(request_id.clone(), tx);
+    Ok((request_id, rx))
+}
+
+pub fn resolve_secret_prompt(request_id: &str, result: serde_json::Value) -> bool {
+    let tx = pending_secret_prompts()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(request_id.trim()));
+    if let Some(sender) = tx {
+        let _ = sender.send(result);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn cancel_secret_prompt(request_id: &str) {
+    if let Ok(mut map) = pending_secret_prompts().lock() {
+        map.remove(request_id.trim());
+    }
+}
 
 /// 参考 DBX 凭证安全模型：插件凭证由宿主隔离加密托管于 ~/.lukit/secrets.vault.json
 /// - 永不以明文落盘，永不上传至 WebDAV，日志与元数据仅返回脱敏摘要
@@ -112,7 +158,7 @@ pub fn set_plugin_secret(
         return Err(LukitError::InvalidPluginAction("凭证内容不能为空".into()));
     }
 
-    let ciphertext = encrypt_secret(paths, plaintext)?;
+    let ciphertext = encrypt_vault_secret(paths, plugin_id, plaintext)?;
     let masked = mask_secret_preview(plaintext);
     let ts = now_ms();
     let display_label = label
@@ -155,7 +201,7 @@ pub fn get_plugin_secret_plaintext(
     let Some(entry) = vault.plugins.get(plugin_id).and_then(|m| m.get(key)) else {
         return Ok(None);
     };
-    let plain = decrypt_secret(paths, &entry.ciphertext)?;
+    let plain = decrypt_vault_secret(paths, plugin_id, &entry.ciphertext)?;
     Ok(Some(plain))
 }
 
@@ -189,6 +235,21 @@ pub fn delete_plugin_secret(
     };
     let removed = bucket.remove(key).is_some();
     if removed {
+        save_vault(paths, &vault)?;
+    }
+    Ok(removed)
+}
+
+/// 插件卸载时清理其在凭证库中的全部托管凭证
+pub fn delete_all_plugin_secrets(paths: &LukitPaths, plugin_id: &str) -> LukitResult<usize> {
+    validate_plugin_id(plugin_id)?;
+    let mut vault = load_vault(paths)?;
+    let removed = vault
+        .plugins
+        .remove(plugin_id)
+        .map(|b| b.len())
+        .unwrap_or(0);
+    if removed > 0 {
         save_vault(paths, &vault)?;
     }
     Ok(removed)

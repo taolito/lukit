@@ -1,4 +1,8 @@
 use super::*;
+use crate::plugin::manifest::PluginWindowSpec;
+use crate::window::plugin_windows::state::{
+    clear_plugin_window_tracking, should_debounce_plugin_toggle,
+};
 
 
 #[test]

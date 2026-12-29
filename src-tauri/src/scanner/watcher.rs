@@ -186,7 +186,7 @@ fn spawn_windows_apps_watcher(app: AppHandle) {
 
     const DEBOUNCE_MS: u64 = 2500;
     const MAX_SETTLE_MS: u64 = 8000;
-    const FALLBACK_POLL_MS: u32 = 10 * 60 * 1000; // 10 分钟兜底巡检，覆盖非标准注册表安装场景
+    const FALLBACK_POLL_MS: u32 = 60 * 60 * 1000; // 60 分钟低频兜底巡检（日常完全依赖原生目录通知零轮询）
 
     std::thread::spawn(move || {
         let targets = collect_watch_targets();

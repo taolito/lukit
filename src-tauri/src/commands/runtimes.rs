@@ -1,14 +1,15 @@
 use tauri::{AppHandle, State};
 
-use crate::commands::AppState;
+use super::{require_main_window, AppState};
 use crate::plugin::gateway::ocr::{self, OcrCapabilities};
-use crate::store::runtimes::{
-    self, InstalledRuntimePackage, RuntimesManifestDocument, RUNTIME_CATEGORY_OCR_ENGINE,
-    RUNTIME_CATEGORY_OCR_MODEL,
-};
+use crate::store::runtimes::{self, InstalledRuntimePackage, RuntimesManifestDocument};
 
 #[tauri::command]
-pub fn get_ocr_capabilities(state: State<'_, AppState>) -> Result<OcrCapabilities, String> {
+pub fn get_ocr_capabilities(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<OcrCapabilities, String> {
+    require_main_window(&window, "get_ocr_capabilities").map_err(|e| e.to_string())?;
     let ocr_cfg = state
         .config
         .lock()
@@ -19,16 +20,19 @@ pub fn get_ocr_capabilities(state: State<'_, AppState>) -> Result<OcrCapabilitie
 }
 
 #[tauri::command]
-pub fn shutdown_ocr_sidecar() -> Result<bool, String> {
+pub fn shutdown_ocr_sidecar(window: tauri::WebviewWindow) -> Result<bool, String> {
+    require_main_window(&window, "shutdown_ocr_sidecar").map_err(|e| e.to_string())?;
     ocr::shutdown_ocr_sidecar();
     Ok(true)
 }
 
 #[tauri::command]
 pub async fn fetch_runtimes_manifest(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     force_refresh: Option<bool>,
 ) -> Result<RuntimesManifestDocument, String> {
+    require_main_window(&window, "fetch_runtimes_manifest").map_err(|e| e.to_string())?;
     let paths = state.paths.clone();
     runtimes::fetch_runtimes_manifest(&paths, force_refresh.unwrap_or(false))
         .await
@@ -37,9 +41,11 @@ pub async fn fetch_runtimes_manifest(
 
 #[tauri::command]
 pub fn list_installed_runtimes(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     category: Option<String>,
 ) -> Result<Vec<InstalledRuntimePackage>, String> {
+    require_main_window(&window, "list_installed_runtimes").map_err(|e| e.to_string())?;
     Ok(runtimes::list_installed_runtime_packages(
         &state.paths,
         category.as_deref(),
@@ -48,11 +54,13 @@ pub fn list_installed_runtimes(
 
 #[tauri::command]
 pub async fn install_runtime_package(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     package_id: String,
     category: Option<String>,
 ) -> Result<InstalledRuntimePackage, String> {
+    require_main_window(&window, "install_runtime_package").map_err(|e| e.to_string())?;
     let paths = state.paths.clone();
     let manifest = runtimes::fetch_runtimes_manifest(&paths, false)
         .await
@@ -75,38 +83,51 @@ pub async fn install_runtime_package(
         .await
         .map_err(|e| e.to_string())?;
 
-    // 安装或更新 OCR 运行时/模型后主动关闭旧 Sidecar，确保下次调用加载新版本
-    if pkg.category == RUNTIME_CATEGORY_OCR_ENGINE || pkg.category == RUNTIME_CATEGORY_OCR_MODEL {
-        ocr::shutdown_ocr_sidecar();
-    }
+    // 安装或更新运行时/模型后通过能力注册表通知对应引擎失效（例如关闭旧 OCR Sidecar）
+    runtimes::notify_runtime_category_changed(&pkg.category);
 
     Ok(installed)
 }
 
 #[tauri::command]
 pub fn remove_runtime_package(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     category: String,
     package_id: String,
 ) -> Result<bool, String> {
-    if category == RUNTIME_CATEGORY_OCR_ENGINE || category == RUNTIME_CATEGORY_OCR_MODEL {
-        ocr::shutdown_ocr_sidecar();
-    }
+    require_main_window(&window, "remove_runtime_package").map_err(|e| e.to_string())?;
+    runtimes::notify_runtime_category_changed(&category);
     runtimes::remove_runtime_package(&state.paths, &category, &package_id)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn pause_runtime_download(category: String, package_id: String) -> Result<bool, String> {
+pub fn pause_runtime_download(
+    window: tauri::WebviewWindow,
+    category: String,
+    package_id: String,
+) -> Result<bool, String> {
+    require_main_window(&window, "pause_runtime_download").map_err(|e| e.to_string())?;
     Ok(runtimes::pause_runtime_download(&category, &package_id))
 }
 
 #[tauri::command]
-pub fn resume_runtime_download(category: String, package_id: String) -> Result<bool, String> {
+pub fn resume_runtime_download(
+    window: tauri::WebviewWindow,
+    category: String,
+    package_id: String,
+) -> Result<bool, String> {
+    require_main_window(&window, "resume_runtime_download").map_err(|e| e.to_string())?;
     Ok(runtimes::resume_runtime_download(&category, &package_id))
 }
 
 #[tauri::command]
-pub fn cancel_runtime_download(category: String, package_id: String) -> Result<bool, String> {
+pub fn cancel_runtime_download(
+    window: tauri::WebviewWindow,
+    category: String,
+    package_id: String,
+) -> Result<bool, String> {
+    require_main_window(&window, "cancel_runtime_download").map_err(|e| e.to_string())?;
     Ok(runtimes::cancel_runtime_download(&category, &package_id))
 }

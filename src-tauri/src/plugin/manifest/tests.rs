@@ -1,6 +1,11 @@
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::HashMap;
+
+    use crate::plugin::manifest::{
+        build_indexed_items_for_manifest, build_installed_summary, validate_plugin_id,
+        PluginFeature, PluginManifest, PluginOverMatchRule,
+    };
 
     #[test]
     fn test_validate_plugin_id_blocks_traversal() {

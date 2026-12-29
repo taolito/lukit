@@ -11,8 +11,8 @@ pub mod providers;
 
 #[allow(unused_imports)]
 pub use dir_watch::{
-    list_dir_entries, natural_cmp, start_dir_watcher, stop_dir_watcher, DirEntryItem,
-    EVENT_FS_DIR_CHANGED,
+    list_dir_entries, natural_cmp, start_dir_watcher, stop_all_dir_watchers, stop_dir_watcher,
+    DirEntryItem, EVENT_FS_DIR_CHANGED,
 };
 #[allow(unused_imports)]
 pub use grant_store::{
@@ -20,13 +20,17 @@ pub use grant_store::{
     revoke_dir, verify_path_authorized,
 };
 pub use protocol::{
-    build_media_file_url, build_media_thumb_url, handle_lukit_media_request_async,
+    build_media_file_url, build_media_thumb_url, clear_all_thumb_cache,
+    handle_lukit_media_request_async,
 };
 #[allow(unused_imports)]
 pub use providers::{extract_image_metadata, provider_for_ext, ImageMediaProvider, MediaProvider};
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::time::UNIX_EPOCH;
+
     use super::*;
 
     #[test]

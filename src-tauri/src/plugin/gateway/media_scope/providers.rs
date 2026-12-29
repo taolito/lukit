@@ -204,7 +204,7 @@ pub fn extract_image_metadata(path: &Path) -> LukitResult<Value> {
         .unwrap_or(1);
 
     Ok(json!({
-        "path": path.to_string_lossy().to_string(),
+        "path": crate::plugin::gateway::strip_windows_verbatim_prefix(path),
         "name": path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
         "format": format,
         "ext": ext,

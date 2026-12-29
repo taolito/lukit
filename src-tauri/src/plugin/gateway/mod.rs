@@ -1,5 +1,7 @@
 pub mod media_scope;
 pub mod ocr;
+pub mod runtime_pool;
+pub mod stream;
 mod attachment;
 mod codec_crypto;
 mod dispatch_async;
@@ -17,6 +19,7 @@ use crate::plugin::manifest::PluginManifest;
 
 #[allow(unused_imports)]
 pub use dispatch_async::dispatch_plugin_action_async;
+pub(crate) use dispatch_async::invoke_oneshot_sidecar_rpc;
 #[allow(unused_imports)]
 pub use dispatch_sync::dispatch_plugin_action;
 #[allow(unused_imports)]
@@ -25,7 +28,9 @@ pub use system_io::{
     rgba_to_png_bytes_with_compression, PngCompression,
 };
 pub use attachment::{clear_plugin_attachment_scope, set_plugin_attachment_scope};
-pub(crate) use system_io::{open_external_url, pick_open_file, FileDialogFilter};
+pub(crate) use system_io::{
+    open_external_url, pick_open_file, strip_windows_verbatim_prefix, FileDialogFilter,
+};
 
 pub(super) const MAX_HTTP_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 pub(super) const HTTP_TIMEOUT_SECS: u64 = 15;
@@ -107,6 +112,148 @@ pub fn is_http_host_allowed(permissions: &[String], host: &str) -> bool {
     false
 }
 
+fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64; // 100.64.0.0/10 RFC 6598
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
+}
+
+pub(crate) fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_private_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_private_ipv4(mapped_v4);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// 判断目标主机名是否为回环/内网私有地址（用于拦截通过重定向或通配权限触发的 SSRF）
+pub fn is_private_or_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed == "localhost"
+        || trimmed.ends_with(".localhost")
+        || trimmed.ends_with(".local")
+    {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return is_private_ip(ip);
+    }
+    false
+}
+
+/// 校验插件是否显式精确声明了该主机权限（不接受通配符），用于按需放行本地开发服务如 `http.fetch:localhost`
+pub fn is_http_host_explicitly_declared(permissions: &[String], host: &str) -> bool {
+    let target = host.trim().to_ascii_lowercase();
+    permissions.iter().any(|perm| {
+        perm.strip_prefix("http.fetch:")
+            .map(|p| p.trim().to_ascii_lowercase() == target)
+            .unwrap_or(false)
+    })
+}
+
+/// 校验插件是否具备执行指定命令的权限（兼容旧 `shell.exec` 与细粒度 `shell.exec:<binary>`；
+/// 细粒度权限仅允许裸命令名走系统 PATH 解析，严禁路径分隔符与 `.bat`/`.cmd` 劫持）
+pub fn is_shell_command_allowed(permissions: &[String], command: &str) -> bool {
+    if permissions.iter().any(|p| p == "shell.exec") {
+        return true;
+    }
+    let cmd_trimmed = command.trim();
+    if cmd_trimmed.is_empty()
+        || cmd_trimmed.contains('/')
+        || cmd_trimmed.contains('\\')
+        || cmd_trimmed.contains(':')
+        || cmd_trimmed.contains("..")
+    {
+        return false;
+    }
+    let cmd_name = cmd_trimmed.to_ascii_lowercase();
+    let cmd_stem = cmd_name.strip_suffix(".exe").unwrap_or(&cmd_name);
+
+    permissions.iter().any(|p| {
+        let Some(allowed_raw) = p.strip_prefix("shell.exec:") else {
+            return false;
+        };
+        let allowed = allowed_raw.trim().to_ascii_lowercase();
+        if allowed.is_empty()
+            || allowed.contains('/')
+            || allowed.contains('\\')
+            || allowed.contains(':')
+        {
+            return false;
+        }
+        let allowed_stem = allowed.strip_suffix(".exe").unwrap_or(&allowed);
+        allowed == cmd_name || (allowed_stem == cmd_stem && (cmd_name == cmd_stem || cmd_name.ends_with(".exe")))
+    })
+}
+
+/// 针对细粒度 `shell.exec:<binary>` 权限，显式从系统 `PATH` 解析可执行文件绝对路径：
+/// 跳过空段、`.`、`plugin_dir` 与当前 `cwd`，且在 Windows 上仅允许直接 PE（`.exe`/`.com`），杜绝 `.bat`/`.cmd` 与同目录劫持。
+pub(crate) fn resolve_shell_exec_from_path(
+    command: &str,
+    excluded_dirs: &[&std::path::Path],
+) -> LukitResult<std::path::PathBuf> {
+    let cmd_trimmed = command.trim();
+    let excluded_canon: Vec<std::path::PathBuf> = excluded_dirs
+        .iter()
+        .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+        .collect();
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<String> = {
+        let lower = cmd_trimmed.to_ascii_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".com") {
+            vec![cmd_trimmed.to_string()]
+        } else if lower.contains('.') {
+            return Err(LukitError::InvalidPluginAction(format!(
+                "细粒度 shell.exec 仅允许直接可执行文件（.exe/.com）：{cmd_trimmed}"
+            )));
+        } else {
+            vec![format!("{cmd_trimmed}.exe"), format!("{cmd_trimmed}.com")]
+        }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let candidates: Vec<String> = vec![cmd_trimmed.to_string()];
+
+    for raw_dir in std::env::split_paths(&path_var) {
+        if raw_dir.as_os_str().is_empty() || raw_dir == std::path::Path::new(".") || !raw_dir.is_absolute() {
+            continue;
+        }
+        let dir_canon = std::fs::canonicalize(&raw_dir).unwrap_or_else(|_| raw_dir.clone());
+        if excluded_canon
+            .iter()
+            .any(|ex| dir_canon == *ex || dir_canon.starts_with(ex))
+        {
+            continue;
+        }
+        for name in &candidates {
+            let full = raw_dir.join(name);
+            if full.is_file() {
+                return Ok(full);
+            }
+        }
+    }
+
+    Err(LukitError::InvalidPluginAction(format!(
+        "在系统 PATH 中未找到受信任的可执行文件：{cmd_trimmed}"
+    )))
+}
+
 /// 仅允许安全的外链协议，阻止 file:// / javascript: / cmd: 等危险 URI
 pub fn validate_external_url(raw: &str) -> LukitResult<String> {
     let trimmed = raw.trim();
@@ -150,4 +297,8 @@ pub(super) fn write_plugin_blob_bytes(
     Ok((bytes.len(), total))
 }
 
-pub use system_io::{get_taskbar_appearance, start_fullscreen_watcher, start_system_event_watchers};
+pub(crate) use http::clear_pinned_http_clients;
+pub use system_io::{
+    clear_plugin_save_targets, get_taskbar_appearance, notify_fullscreen_watcher,
+    release_dxgi_state, start_fullscreen_watcher, start_system_event_watchers,
+};

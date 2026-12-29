@@ -4,7 +4,7 @@ use crate::config::{save_config, LukitConfig};
 use crate::error::{LukitError, LukitResult};
 use crate::plugin::manifest::validate_plugin_id;
 
-use super::AppState;
+use super::{require_main_window, AppState};
 
 /// 检查快捷键是否与主唤起键或其他插件冲突（忽略大小写）
 pub fn check_shortcut_conflict(
@@ -31,9 +31,11 @@ pub fn check_shortcut_conflict(
     Ok(())
 }
 
-/// 统一重新注册主唤起快捷键与全部插件专属快捷键
+/// 统一重新注册主唤起快捷键与全部已启用插件的专属快捷键（已禁用插件自动释放系统热键，避免占用其他应用）
 #[cfg(desktop)]
 pub fn reregister_all_shortcuts(app: &AppHandle, cfg: &LukitConfig) -> LukitResult<()> {
+    use std::collections::HashSet;
+    use tauri::Manager;
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
 
     let _ = app.global_shortcut().unregister_all();
@@ -49,11 +51,22 @@ pub fn reregister_all_shortcuts(app: &AppHandle, cfg: &LukitConfig) -> LukitResu
         )));
     }
 
-    for (plugin_id, raw_key) in &cfg.plugin_shortcuts {
+    let enabled_set: Option<HashSet<String>> = app
+        .try_state::<AppState>()
+        .and_then(|state| crate::config::load_enabled_plugins(&state.paths).ok())
+        .map(|list| list.into_iter().collect());
+
+    for (target_key, raw_key) in &cfg.plugin_shortcuts {
+        let (owner_plugin_id, _) = crate::plugin::manifest::parse_shortcut_target(target_key);
+        if let Some(ref enabled) = enabled_set {
+            if !enabled.contains(owner_plugin_id) {
+                continue;
+            }
+        }
         if let Ok((sc, _)) = crate::hotkey::parse_hotkey(raw_key) {
             if let Err(err) = app.global_shortcut().register(sc) {
                 eprintln!(
-                    "[lukit] failed to register plugin shortcut {raw_key} for {plugin_id}: {err}"
+                    "[lukit] failed to register plugin shortcut {raw_key} for {target_key}: {err}"
                 );
             }
         }
@@ -63,9 +76,11 @@ pub fn reregister_all_shortcuts(app: &AppHandle, cfg: &LukitConfig) -> LukitResu
 
 #[tauri::command]
 pub fn start_hotkey_recording(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<()> {
+    require_main_window(&window, "start_hotkey_recording")?;
     use std::sync::atomic::Ordering;
 
     let my_gen = state.hotkey_recording_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -94,9 +109,11 @@ pub fn start_hotkey_recording(
 
 #[tauri::command]
 pub fn stop_hotkey_recording(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<()> {
+    require_main_window(&window, "stop_hotkey_recording")?;
     use std::sync::atomic::Ordering;
 
     state.hotkey_recording_gen.fetch_add(1, Ordering::SeqCst);
@@ -118,9 +135,11 @@ pub fn stop_hotkey_recording(
 #[tauri::command]
 pub fn update_hotkey(
     hotkey: String,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
+    require_main_window(&window, "update_hotkey")?;
     use std::sync::atomic::Ordering;
     state.hotkey_recording_gen.fetch_add(1, Ordering::SeqCst);
     let was_paused = state.hotkey_shortcuts_paused.swap(false, Ordering::SeqCst);
@@ -157,10 +176,14 @@ pub fn update_hotkey(
             return Err(err);
         }
 
-        let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
-        cfg.shortcut = next_cfg.shortcut;
-        save_config(&state.paths, &cfg)?;
-        Ok(cfg.clone())
+        let updated = {
+            let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
+            cfg.shortcut = next_cfg.shortcut;
+            save_config(&state.paths, &cfg)?;
+            cfg.clone()
+        };
+        let _ = crate::plugin::plugin_tray::rebuild_lukit_tray_menu(&app);
+        Ok(updated)
     }
 
     #[cfg(not(desktop))]
@@ -184,16 +207,25 @@ pub fn bind_plugin_shortcut_internal(
     if let Some(fc) = clean_feature {
         validate_plugin_id(fc)?;
     }
-    // 严格校验目标页面是否在 manifest.pages 中声明且允许绑定快捷键（解绑时不阻拦，允许清理历史键）
+    // 严格校验目标页面是否在已启用插件 manifest.pages 中声明且允许绑定快捷键（解绑时不阻拦，允许清理历史键）
+    let is_binding = hotkey.map(str::trim).filter(|s| !s.is_empty()).is_some();
     let mut resolved_page_id: Option<String> = clean_feature.map(str::to_string);
     let mut is_default_page = clean_feature.is_none();
-    if let Ok(manifest) = crate::plugin::cache::get_enabled_manifest_cached(&state.paths, plugin_id) {
+    let manifest_opt = if is_binding {
+        Some(crate::plugin::cache::get_enabled_manifest_cached(
+            &state.paths,
+            plugin_id,
+        )?)
+    } else {
+        crate::plugin::cache::get_enabled_manifest_cached(&state.paths, plugin_id).ok()
+    };
+    if let Some(manifest) = manifest_opt {
         let pages = crate::plugin::manifest::resolve_declared_pages(&manifest);
         let matched = match clean_feature {
             Some(pid) => pages.iter().find(|p| p.id == pid),
             None => pages.iter().find(|p| p.default).or_else(|| pages.first()),
         };
-        if hotkey.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        if is_binding {
             let page = matched.ok_or_else(|| {
                 LukitError::InvalidPluginAction(format!(
                     "页面「{}」未在插件 manifest.json 的 pages 中声明或权限不足，无法绑定快捷键",
@@ -249,7 +281,6 @@ pub fn bind_plugin_shortcut_internal(
 
     #[cfg(desktop)]
     {
-        use tauri::Emitter;
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
         let normalized = match hotkey.map(str::trim).filter(|s| !s.is_empty()) {
@@ -297,7 +328,7 @@ pub fn bind_plugin_shortcut_internal(
             save_config(&state.paths, &cfg)?;
             cfg.clone()
         };
-        let _ = app.emit("lukit:config-updated", &updated);
+        crate::window::emit_to_main(app, "lukit:config-updated", &updated);
         Ok((updated, target_key))
     }
 
@@ -314,9 +345,11 @@ pub fn set_plugin_shortcut(
     feature_code: Option<String>,
     open_mode: Option<String>,
     hotkey: Option<String>,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
+    require_main_window(&window, "set_plugin_shortcut")?;
     use std::sync::atomic::Ordering;
     state.hotkey_recording_gen.fetch_add(1, Ordering::SeqCst);
     let was_paused = state.hotkey_shortcuts_paused.swap(false, Ordering::SeqCst);

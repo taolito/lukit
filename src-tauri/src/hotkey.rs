@@ -165,6 +165,33 @@ fn parse_key_code(lower: &str) -> LukitResult<(Code, String)> {
 }
 
 
+/// 判断规范化后的全局快捷键是否属于系统/通用编辑保留键（禁止插件通过 `shortcuts.bind` 劫持）
+pub fn is_reserved_system_hotkey(canonical: &str) -> bool {
+    matches!(
+        canonical.trim().to_ascii_lowercase().as_str(),
+        "ctrl+c"
+            | "ctrl+v"
+            | "ctrl+x"
+            | "ctrl+a"
+            | "ctrl+z"
+            | "ctrl+y"
+            | "ctrl+s"
+            | "ctrl+w"
+            | "ctrl+q"
+            | "ctrl+f"
+            | "ctrl+p"
+            | "ctrl+n"
+            | "ctrl+t"
+            | "alt+f4"
+            | "alt+tab"
+            | "super+l"
+            | "super+d"
+            | "super+e"
+            | "super+r"
+            | "super+tab"
+    )
+}
+
 pub const EVENT_HOTKEY_RECORDED: &str = "lukit://hotkey-recorded";
 
 /// Windows 平台专用底层键盘轮询录制器：
@@ -177,7 +204,7 @@ pub fn spawn_windows_hotkey_recorder(
 ) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
-    use tauri::{Emitter, Manager};
+    use tauri::Manager;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
     const CANDIDATE_KEYS: &[(i32, &str, bool)] = &[
@@ -250,7 +277,7 @@ pub fn spawn_windows_hotkey_recorder(
 
                 if *label == "Escape" {
                     if generation.load(Ordering::SeqCst) == my_gen {
-                        let _ = app.emit(EVENT_HOTKEY_RECORDED, "Escape");
+                        crate::window::emit_to_main(&app, EVENT_HOTKEY_RECORDED, "Escape");
                     }
                     return;
                 }
@@ -273,7 +300,7 @@ pub fn spawn_windows_hotkey_recorder(
                     mods.push(label);
                     let combo = mods.join("+");
                     if generation.load(Ordering::SeqCst) == my_gen {
-                        let _ = app.emit(EVENT_HOTKEY_RECORDED, combo);
+                        crate::window::emit_to_main(&app, EVENT_HOTKEY_RECORDED, combo);
                     }
                     return;
                 }
@@ -296,5 +323,12 @@ mod tests {
 
         assert!(parse_hotkey("a").is_err(), "single letter without modifier must fail");
         assert!(parse_hotkey("F4").is_ok(), "function key alone is allowed");
+
+        assert!(is_reserved_system_hotkey("Ctrl+C"));
+        assert!(is_reserved_system_hotkey("alt+f4"));
+        assert!(is_reserved_system_hotkey("Super+L"));
+        assert!(!is_reserved_system_hotkey("Ctrl+Shift+V"));
+        assert!(!is_reserved_system_hotkey("Alt+Shift+A"));
+        assert!(!is_reserved_system_hotkey("F4"));
     }
 }

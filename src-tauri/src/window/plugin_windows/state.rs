@@ -56,10 +56,23 @@ pub(super) fn plugin_owner_map() -> &'static Mutex<HashMap<String, String>> {
     PLUGIN_WINDOW_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 查询独立插件窗口 label 对应的权威归属插件 ID（供 IPC 网关校验调用方身份，防跨插件伪造 pluginId）
+pub fn resolve_plugin_window_owner(label: &str) -> Option<String> {
+    plugin_owner_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(label).cloned())
+}
+
 pub fn mark_plugin_window_shown(label: &str, grace_ms: u64) {
     if let Ok(mut map) = plugin_shown_map().lock() {
         map.insert(label.to_string(), (now_ms(), grace_ms));
     }
+    // 窗口重新显示时唤醒任务栏置顶保活与全屏监听线程
+    if let Some((_, cvar)) = ABOVE_TASKBAR_WINDOWS.get() {
+        cvar.notify_one();
+    }
+    crate::plugin::gateway::notify_fullscreen_watcher();
 }
 
 pub fn is_plugin_window_within_grace(label: &str) -> bool {
@@ -72,7 +85,7 @@ pub fn is_plugin_window_within_grace(label: &str) -> bool {
     now_ms().saturating_sub(shown_ms) < grace_ms
 }
 
-pub(super) fn should_debounce_plugin_toggle(label: &str) -> bool {
+pub(in crate::window) fn should_debounce_plugin_toggle(label: &str) -> bool {
     let now = now_ms();
     let Ok(mut map) = plugin_toggle_map().lock() else {
         return false;
@@ -86,12 +99,19 @@ pub(super) fn should_debounce_plugin_toggle(label: &str) -> bool {
     false
 }
 
-static ABOVE_TASKBAR_WINDOWS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+static ABOVE_TASKBAR_WINDOWS: OnceLock<(Mutex<std::collections::HashSet<String>>, std::sync::Condvar)> =
+    OnceLock::new();
 static ABOVE_TASKBAR_WATCHER_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub(super) fn above_taskbar_state(
+) -> &'static (Mutex<std::collections::HashSet<String>>, std::sync::Condvar) {
+    ABOVE_TASKBAR_WINDOWS
+        .get_or_init(|| (Mutex::new(std::collections::HashSet::new()), std::sync::Condvar::new()))
+}
+
 pub(super) fn above_taskbar_set() -> &'static Mutex<std::collections::HashSet<String>> {
-    ABOVE_TASKBAR_WINDOWS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+    &above_taskbar_state().0
 }
 
 pub(super) fn ensure_above_taskbar_watcher(app: &AppHandle) {
@@ -101,43 +121,57 @@ pub(super) fn ensure_above_taskbar_watcher(app: &AppHandle) {
     let app_clone = app.clone();
     let _ = std::thread::Builder::new()
         .name("lukit-above-taskbar".into())
-        .spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            let labels: Vec<String> = above_taskbar_set()
-                .lock()
-                .ok()
-                .map(|s| s.iter().cloned().collect())
-                .unwrap_or_default();
-            if labels.is_empty() {
-                continue;
-            }
-            for lbl in labels {
-                let Some(win) = app_clone.get_webview_window(&lbl) else {
-                    if let Ok(mut s) = above_taskbar_set().lock() {
-                        s.remove(&lbl);
+        .spawn(move || {
+            let (lock, cvar) = above_taskbar_state();
+            loop {
+                let labels: Vec<String> = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        // 清理已销毁的窗口标签
+                        guard.retain(|lbl| app_clone.get_webview_window(lbl).is_some());
+                        let any_visible = guard.iter().any(|lbl| {
+                            app_clone
+                                .get_webview_window(lbl)
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(false)
+                        });
+                        // 集合为空或所有复用窗口均处于隐藏态时进入零唤醒休眠，由 mark_plugin_window_shown 唤醒
+                        if guard.is_empty() || !any_visible {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        break guard.iter().cloned().collect();
                     }
-                    continue;
                 };
-                if !win.is_visible().unwrap_or(false) {
-                    continue;
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    if let Ok(hwnd) = win.hwnd() {
-                        use windows_sys::Win32::UI::WindowsAndMessaging::{
-                            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-                            SWP_NOOWNERZORDER, SWP_NOSIZE,
-                        };
-                        unsafe {
-                            SetWindowPos(
-                                hwnd.0 as _,
-                                HWND_TOPMOST,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                            );
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                for lbl in labels {
+                    let Some(win) = app_clone.get_webview_window(&lbl) else {
+                        if let Ok(mut s) = lock.lock() {
+                            s.remove(&lbl);
+                        }
+                        continue;
+                    };
+                    if !win.is_visible().unwrap_or(false) {
+                        continue;
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        if let Ok(hwnd) = win.hwnd() {
+                            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                                SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+                                SWP_NOOWNERZORDER, SWP_NOSIZE,
+                            };
+                            unsafe {
+                                SetWindowPos(
+                                    hwnd.0 as _,
+                                    HWND_TOPMOST,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                                );
+                            }
                         }
                     }
                 }
@@ -154,19 +188,21 @@ pub fn set_plugin_window_above_taskbar(
 ) -> LukitResult<bool> {
     let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
     let label = win.label().to_string();
+    let (lock, cvar) = above_taskbar_state();
     if enabled {
         win.set_always_on_top(true)?;
-        if let Ok(mut s) = above_taskbar_set().lock() {
+        if let Ok(mut s) = lock.lock() {
             s.insert(label);
+            cvar.notify_one();
         }
         ensure_above_taskbar_watcher(app);
-    } else if let Ok(mut s) = above_taskbar_set().lock() {
+    } else if let Ok(mut s) = lock.lock() {
         s.remove(&label);
     }
     Ok(enabled)
 }
 
-pub(super) fn clear_plugin_window_tracking(label: &str) {
+pub(in crate::window) fn clear_plugin_window_tracking(label: &str) {
     if let Ok(mut s) = above_taskbar_set().lock() {
         s.remove(label);
     }
@@ -191,6 +227,11 @@ pub(super) fn clear_plugin_window_tracking(label: &str) {
     if let Ok(mut map) = plugin_bounds_throttle_map().lock() {
         map.remove(label);
     }
+    if let Some((lock, _)) = BOUNDS_COALESCER.get() {
+        if let Ok(mut pending) = lock.lock() {
+            pending.remove(label);
+        }
+    }
     crate::memory::on_plugin_window_destroyed(label);
 }
 
@@ -204,7 +245,7 @@ pub fn dispatch_plugin_window_message(win: &WebviewWindow, payload: &serde_json:
     }
     if let Ok(serialized) = serde_json::to_string(&normalized) {
         let script = format!(
-            "if (typeof window.__lukitDispatchHostMessage === 'function') {{ window.__lukitDispatchHostMessage({serialized}); }} else {{ try {{ window.postMessage({serialized}, '*'); }} catch (_) {{}} }}"
+            "if (typeof window.__lukitDispatchHostMessage === 'function') {{ window.__lukitDispatchHostMessage({serialized}); }} else {{ try {{ var o = (window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : '*'; window.postMessage({serialized}, o); }} catch (_) {{}} }}"
         );
         let _ = win.eval(&script);
     }
@@ -260,6 +301,93 @@ pub(super) fn snapshot_window_bounds_json(win: &WebviewWindow, label: &str, reas
     obj
 }
 
+struct PendingBoundsFlush {
+    seq: u64,
+    due: std::time::Instant,
+    win: WebviewWindow,
+    reason: String,
+}
+
+static BOUNDS_COALESCER: OnceLock<(Mutex<HashMap<String, PendingBoundsFlush>>, std::sync::Condvar)> =
+    OnceLock::new();
+static BOUNDS_COALESCER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn bounds_coalescer() -> &'static (Mutex<HashMap<String, PendingBoundsFlush>>, std::sync::Condvar) {
+    BOUNDS_COALESCER.get_or_init(|| (Mutex::new(HashMap::new()), std::sync::Condvar::new()))
+}
+
+fn ensure_bounds_coalescer() {
+    if BOUNDS_COALESCER_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("lukit-bounds-coalescer".into())
+        .spawn(move || {
+            let (lock, cvar) = bounds_coalescer();
+            loop {
+                let due_items: Vec<(String, PendingBoundsFlush)> = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if guard.is_empty() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        let now = std::time::Instant::now();
+                        let earliest = guard.values().map(|e| e.due).min();
+                        let Some(earliest) = earliest else {
+                            continue;
+                        };
+                        if earliest > now {
+                            let wait = earliest.saturating_duration_since(now);
+                            let (next, _) = cvar
+                                .wait_timeout(guard, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = next;
+                            continue;
+                        }
+                        let ready_keys: Vec<String> = guard
+                            .iter()
+                            .filter(|(_, e)| e.due <= now)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let mut out = Vec::with_capacity(ready_keys.len());
+                        for k in ready_keys {
+                            if let Some(item) = guard.remove(&k) {
+                                out.push((k, item));
+                            }
+                        }
+                        break out;
+                    }
+                };
+                for (label_owned, item) in due_items {
+                    let is_latest = plugin_bounds_throttle_map()
+                        .lock()
+                        .ok()
+                        .and_then(|mut map| match map.get_mut(&label_owned) {
+                            Some(entry) if entry.1 == item.seq => {
+                                entry.0 = now_ms();
+                                Some(true)
+                            }
+                            _ => Some(false),
+                        })
+                        .unwrap_or(false);
+                    if !is_latest {
+                        continue;
+                    }
+                    let app_h = item.win.app_handle().clone();
+                    let win_c = item.win;
+                    let reason_c = item.reason;
+                    let _ = app_h.run_on_main_thread(move || {
+                        let payload =
+                            snapshot_window_bounds_json(&win_c, &label_owned, Some(&reason_c));
+                        dispatch_plugin_window_message(&win_c, &payload);
+                    });
+                }
+            }
+        });
+}
+
 pub(super) fn emit_plugin_window_bounds(win: &WebviewWindow, label: &str, reason: &str) {
     let now = now_ms();
     let (should_emit_now, seq) = {
@@ -279,37 +407,31 @@ pub(super) fn emit_plugin_window_bounds(win: &WebviewWindow, label: &str, reason
         }
     };
     if should_emit_now {
+        if let Some((lock, _)) = BOUNDS_COALESCER.get() {
+            if let Ok(mut pending) = lock.lock() {
+                pending.remove(label);
+            }
+        }
         let payload = snapshot_window_bounds_json(win, label, Some(reason));
         dispatch_plugin_window_message(win, &payload);
         return;
     }
-    // 尾沿合并：确保拖拽/缩放停止后的最终坐标与尺寸在 1 帧后精准送达插件
-    let win_clone = win.clone();
-    let label_owned = label.to_string();
-    let reason_owned = reason.to_string();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(PLUGIN_BOUNDS_EMIT_INTERVAL_MS));
-        let is_latest = {
-            let Ok(mut map) = plugin_bounds_throttle_map().lock() else {
-                return;
-            };
-            match map.get_mut(&label_owned) {
-                Some(entry) if entry.1 == seq => {
-                    entry.0 = now_ms();
-                    true
-                }
-                _ => false,
-            }
-        };
-        if !is_latest {
-            return;
-        }
-        let app_h = win_clone.app_handle().clone();
-        let _ = app_h.run_on_main_thread(move || {
-            let payload = snapshot_window_bounds_json(&win_clone, &label_owned, Some(&reason_owned));
-            dispatch_plugin_window_message(&win_clone, &payload);
-        });
-    });
+    // 单线程尾沿合并：拖动/缩放期间仅覆写最新记录并唤醒单条 Condvar 线程，杜绝高频 spawn OS 线程
+    ensure_bounds_coalescer();
+    let (lock, cvar) = bounds_coalescer();
+    if let Ok(mut pending) = lock.lock() {
+        pending.insert(
+            label.to_string(),
+            PendingBoundsFlush {
+                seq,
+                due: std::time::Instant::now()
+                    + std::time::Duration::from_millis(PLUGIN_BOUNDS_EMIT_INTERVAL_MS),
+                win: win.clone(),
+                reason: reason.to_string(),
+            },
+        );
+        cvar.notify_one();
+    }
 }
 
 /// 读取指定插件独立窗口的实时逻辑坐标与物理坐标（支持记忆悬浮窗位置）

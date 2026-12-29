@@ -3,6 +3,20 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{LukitError, LukitResult};
 
+/// 剥离 Windows `fs::canonicalize()` 产生的 `\\?\` / `\\?\UNC\` 逐字路径前缀：
+/// `SHFileOperationW`、`ShellExecuteExW`、`rundll32 OpenAs_RunDLL`、`SystemParametersInfoW`、
+/// `explorer /select,` 及众多命令行工具均不兼容 `\\?\` 路径。
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
 /// 将文件移入系统回收站（而非永久删除）
 pub fn trash_file(path: &Path) -> LukitResult<()> {
     if !path.exists() {
@@ -17,8 +31,9 @@ pub fn trash_file(path: &Path) -> LukitResult<()> {
             FO_DELETE, SHFILEOPSTRUCTW,
         };
 
-        // SHFileOperationW 要求 pFrom 以双 \0 结尾
-        let mut from_w: Vec<u16> = OsStr::new(path)
+        let clean_path = strip_windows_verbatim_prefix(path);
+        // SHFileOperationW 要求 pFrom 以双 \0 结尾，且不支持 \\?\ 逐字路径前缀
+        let mut from_w: Vec<u16> = OsStr::new(&clean_path)
             .encode_wide()
             .collect();
         from_w.push(0);
@@ -150,8 +165,9 @@ pub fn show_file_properties(path: &Path) -> LukitResult<()> {
         use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW};
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
+        let clean_path = strip_windows_verbatim_prefix(path);
         let verb: Vec<u16> = OsStr::new("properties").encode_wide().chain(Some(0)).collect();
-        let file: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new(&clean_path).encode_wide().chain(Some(0)).collect();
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_INVOKEIDLIST;
@@ -178,9 +194,9 @@ pub fn open_with_dialog(path: &Path) -> LukitResult<()> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let arg = format!("shell32.dll,OpenAs_RunDLL {}", path.to_string_lossy());
+        let clean_path = strip_windows_verbatim_prefix(path);
         std::process::Command::new("rundll32.exe")
-            .arg(arg)
+            .args(["shell32.dll,OpenAs_RunDLL", &clean_path])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| LukitError::InvalidPluginAction(format!("打开系统「打开方式」失败：{e}")))?;
@@ -245,7 +261,8 @@ pub fn set_wallpaper(path: &Path, fit_mode: &str) -> LukitResult<()> {
             unsafe { RegCloseKey(hkey) };
         }
 
-        let path_w: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+        let clean_path = strip_windows_verbatim_prefix(path);
+        let path_w: Vec<u16> = OsStr::new(&clean_path).encode_wide().chain(Some(0)).collect();
         let ok = unsafe {
             SystemParametersInfoW(
                 SPI_SETDESKWALLPAPER,
@@ -263,5 +280,26 @@ pub fn set_wallpaper(path: &Path, fit_mode: &str) -> LukitResult<()> {
     {
         let _ = fit_mode;
         Err(LukitError::InvalidPluginAction("当前平台暂不支持设置桌面壁纸".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_normal_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\my photo.png")),
+            r"C:\Users\demo\my photo.png"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\pic.png")),
+            r"\\server\share\pic.png"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"C:\Normal\path.png")),
+            r"C:\Normal\path.png"
+        );
     }
 }

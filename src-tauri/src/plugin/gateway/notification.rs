@@ -57,6 +57,7 @@ pub struct OsNotificationRequest {
     pub silent: bool,
     pub tag: Option<String>,
     pub group: String,
+    #[allow(dead_code)]
     pub level: NotificationLevel,
 }
 

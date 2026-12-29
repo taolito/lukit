@@ -3,7 +3,7 @@ use std::fs;
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::config::{load_config, load_enabled_plugins, save_config, save_enabled_plugins, write_json_atomic};
 use crate::error::{LukitError, LukitResult};
@@ -21,14 +21,16 @@ use crate::store::{
 use crate::sync;
 use crate::window;
 
-use super::{hot_reload_plugins, reregister_all_shortcuts, AppState, PluginSession};
+use super::{hot_reload_plugins, require_main_window, reregister_all_shortcuts, AppState, PluginSession};
 
 #[tauri::command]
 pub async fn fetch_store_plugins(
     force_refresh: Option<bool>,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<StoreCatalogResponse> {
+    require_main_window(&window, "fetch_store_plugins")?;
     let installed_ids: HashSet<String> = scan_installed_manifests(&state.paths)
         .into_iter()
         .map(|m| m.id)
@@ -51,8 +53,10 @@ pub async fn fetch_store_plugin_detail(
     version: String,
     detail_path: Option<String>,
     detail_url: Option<String>,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<StorePluginDetail> {
+    require_main_window(&window, "fetch_store_plugin_detail")?;
     fetch_store_detail_impl(
         &state.paths,
         &plugin_id,
@@ -66,9 +70,11 @@ pub async fn fetch_store_plugin_detail(
 #[tauri::command]
 pub async fn install_store_plugin(
     plugin: StorePluginEntry,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<InstalledPluginSummary> {
+    require_main_window(&window, "install_store_plugin")?;
     let paths = state.paths.clone();
     let manifest = download_and_install_plugin(Some(&app), &paths, &plugin).await?;
 
@@ -78,8 +84,8 @@ pub async fn install_store_plugin(
         save_enabled_plugins(&paths, &enabled)?;
     }
 
-    hot_reload_plugins(&app, &state)?;
     window::invalidate_plugin_runtime(&app, &manifest.id);
+    hot_reload_plugins(&app, &state)?;
 
     let (shortcuts, auto_install_runtimes, preferred_ocr_model) = state
         .config
@@ -105,8 +111,10 @@ pub async fn install_store_plugin(
 
 #[tauri::command]
 pub fn list_installed_plugins(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<InstalledPluginSummary>> {
+    require_main_window(&window, "list_installed_plugins")?;
     let enabled = load_enabled_plugins(&state.paths)?;
     let shortcuts = state
         .config
@@ -120,9 +128,11 @@ pub fn list_installed_plugins(
 pub fn toggle_plugin_enabled(
     plugin_id: String,
     enabled: bool,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<InstalledPluginSummary>> {
+    require_main_window(&window, "toggle_plugin_enabled")?;
     validate_plugin_id(&plugin_id)?;
     let mut list = load_enabled_plugins(&state.paths)?;
     if enabled {
@@ -131,16 +141,17 @@ pub fn toggle_plugin_enabled(
         }
     } else {
         window::invalidate_plugin_runtime(&app, &plugin_id);
-        crate::plugin::gateway::clear_plugin_attachment_scope(&plugin_id);
-        crate::plugin::gateway::media_scope::clear_plugin_media_scope(&plugin_id);
         list.retain(|id| id != &plugin_id);
     }
     save_enabled_plugins(&state.paths, &list)?;
     hot_reload_plugins(&app, &state)?;
-    let shortcuts = state
-        .config
-        .lock()
-        .map(|c| c.plugin_shortcuts.clone())
+    let cfg_snapshot = state.config.lock().ok().map(|c| c.clone());
+    #[cfg(desktop)]
+    if let Some(ref cfg) = cfg_snapshot {
+        let _ = reregister_all_shortcuts(&app, cfg);
+    }
+    let shortcuts = cfg_snapshot
+        .map(|c| c.plugin_shortcuts)
         .unwrap_or_default();
     Ok(list_installed_summaries(&state.paths, &list, &shortcuts))
 }
@@ -148,14 +159,15 @@ pub fn toggle_plugin_enabled(
 #[tauri::command]
 pub fn uninstall_plugin(
     plugin_id: String,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<InstalledPluginSummary>> {
+    require_main_window(&window, "uninstall_plugin")?;
     validate_plugin_id(&plugin_id)?;
     window::invalidate_plugin_runtime(&app, &plugin_id);
-    crate::plugin::gateway::clear_plugin_attachment_scope(&plugin_id);
-    crate::plugin::gateway::media_scope::clear_plugin_media_scope(&plugin_id);
     let _ = crate::file_associations::unregister_file_associations(&plugin_id);
+    let _ = secrets::delete_all_plugin_secrets(&state.paths, &plugin_id);
     let dir = state.paths.plugin_dir(&plugin_id);
     if dir.exists() {
         crate::store::remove_dir_all_with_retry(&dir)?;
@@ -165,26 +177,58 @@ pub fn uninstall_plugin(
     list.retain(|id| id != &plugin_id);
     save_enabled_plugins(&state.paths, &list)?;
 
-    let shortcuts = {
+    let (shortcuts, updated_regex_rules) = {
         let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
-        let before = cfg.plugin_shortcuts.len();
+        let before_sc = cfg.plugin_shortcuts.len();
         cfg.plugin_shortcuts
             .retain(|k, _| parse_shortcut_target(k).0 != plugin_id);
+        let shortcuts_changed = cfg.plugin_shortcuts.len() != before_sc;
+
+        let before_auto = cfg.plugin_autostart.len();
         cfg.plugin_autostart.retain(|id| id != &plugin_id);
+
         let before_assoc = cfg.file_association_defaults.len();
         cfg.file_association_defaults.retain(|_, pid| pid != &plugin_id);
-        if cfg.file_association_defaults.len() != before_assoc {
+
+        let before_ov = cfg.plugin_window_overrides.len();
+        let ov_prefix = format!("{plugin_id}:");
+        cfg.plugin_window_overrides
+            .retain(|k, _| k != &plugin_id && !k.starts_with(&ov_prefix));
+
+        let item_prefix = format!("plugin:{plugin_id}:");
+        let before_recent = cfg.recent_ids.len();
+        cfg.recent_ids.retain(|id| !id.starts_with(&item_prefix));
+
+        let before_regex = cfg.custom_regex_rules.len();
+        cfg.custom_regex_rules
+            .retain(|r| !r.target_id.starts_with(&item_prefix));
+        let regex_changed = cfg.custom_regex_rules.len() != before_regex;
+
+        let any_cfg_changed = shortcuts_changed
+            || cfg.plugin_autostart.len() != before_auto
+            || cfg.file_association_defaults.len() != before_assoc
+            || cfg.plugin_window_overrides.len() != before_ov
+            || cfg.recent_ids.len() != before_recent
+            || regex_changed;
+        if any_cfg_changed {
             let _ = save_config(&state.paths, &cfg);
         }
-        if cfg.plugin_shortcuts.len() != before {
-            let _ = save_config(&state.paths, &cfg);
+        if shortcuts_changed {
             #[cfg(desktop)]
             {
                 let _ = reregister_all_shortcuts(&app, &cfg);
             }
         }
-        cfg.plugin_shortcuts.clone()
+        (
+            cfg.plugin_shortcuts.clone(),
+            regex_changed.then(|| cfg.custom_regex_rules.clone()),
+        )
     };
+    if let Some(rules) = updated_regex_rules {
+        if let Ok(mut engine) = state.search_engine.lock() {
+            engine.set_custom_regex_rules(&rules);
+        }
+    }
 
     hot_reload_plugins(&app, &state)?;
     Ok(list_installed_summaries(&state.paths, &list, &shortcuts))
@@ -193,8 +237,10 @@ pub fn uninstall_plugin(
 #[tauri::command]
 pub fn open_plugin_settings_page(
     plugin_id: String,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<PluginSession> {
+    require_main_window(&window, "open_plugin_settings_page")?;
     validate_plugin_id(&plugin_id)?;
     let manifest = crate::plugin::cache::get_enabled_manifest_cached(&state.paths, &plugin_id)?;
     let settings_entry = manifest
@@ -205,7 +251,7 @@ pub fn open_plugin_settings_page(
         .ok_or_else(|| {
             LukitError::InvalidPluginAction(format!("插件 {} 未提供自定义设置页面", manifest.name))
         })?;
-    if settings_entry.contains("..") || settings_entry.starts_with('/') || settings_entry.starts_with('\\') {
+    if !crate::plugin::manifest::is_safe_relative_entry(settings_entry) {
         return Err(LukitError::InvalidPluginAction(
             "插件设置页面入口路径不合法".to_string(),
         ));
@@ -226,7 +272,9 @@ pub fn open_plugin_settings_page(
         icon_url,
         placeholder: Some(format!("搜索 {} 设置", manifest.name)),
         seed_input_from_attachment: Some("none".to_string()),
+        lifecycle: "ephemeral".to_string(),
         permissions: manifest.permissions.clone(),
+        route_params: None,
     })
 }
 
@@ -241,8 +289,10 @@ pub struct PluginSettingsPayload {
 #[tauri::command]
 pub fn get_plugin_settings(
     plugin_id: String,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<PluginSettingsPayload> {
+    require_main_window(&window, "get_plugin_settings")?;
     validate_plugin_id(&plugin_id)?;
     let manifest_path = state.paths.plugin_dir(&plugin_id).join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)
@@ -296,8 +346,11 @@ pub fn get_plugin_settings(
 pub fn save_plugin_settings(
     plugin_id: String,
     values: serde_json::Map<String, Value>,
+    window: tauri::WebviewWindow,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<PluginSettingsPayload> {
+    require_main_window(&window, "save_plugin_settings")?;
     validate_plugin_id(&plugin_id)?;
     let manifest_path = state.paths.plugin_dir(&plugin_id).join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)
@@ -353,7 +406,31 @@ pub fn save_plugin_settings(
         sync::write_plugin_sync_data(&state.paths, &plugin_id, &Value::Object(sync_data), max_bytes)?;
     }
 
-    get_plugin_settings(plugin_id, state)
+    let updated = get_plugin_settings(plugin_id.clone(), window, state)?;
+    let event_payload = serde_json::json!({
+        "type": "lukit:settings-changed",
+        "pluginId": plugin_id,
+        "values": updated.values,
+    });
+    if let Some(main_win) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL) {
+        let _ = main_win.emit_to(
+            main_win.label(),
+            "lukit://plugin-settings-changed",
+            event_payload.clone(),
+        );
+    }
+    let prefix = crate::window::plugin_window_prefix(&plugin_id);
+    for (label, win) in app.webview_windows() {
+        if label.starts_with(&prefix) {
+            crate::window::dispatch_plugin_window_message(&win, &event_payload);
+        }
+    }
+    crate::plugin::sidecar_sessions::broadcast_host_event_to_sidecars(
+        Some(&plugin_id),
+        "settings-changed",
+        serde_json::json!({ "values": updated.values }),
+    );
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -362,16 +439,30 @@ pub fn set_plugin_secret_from_host(
     key: String,
     label: Option<String>,
     plaintext: String,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<SecretMetadata> {
+    require_main_window(&window, "set_plugin_secret_from_host")?;
     secrets::set_plugin_secret(&state.paths, &plugin_id, &key, label.as_deref(), &plaintext)
+}
+
+#[tauri::command]
+pub fn resolve_host_secret_prompt(
+    request_id: String,
+    result: Value,
+    window: tauri::WebviewWindow,
+) -> LukitResult<bool> {
+    require_main_window(&window, "resolve_host_secret_prompt")?;
+    Ok(secrets::resolve_secret_prompt(&request_id, result))
 }
 
 #[tauri::command]
 pub fn list_plugin_secrets_meta(
     plugin_id: String,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<Vec<SecretMetadata>> {
+    require_main_window(&window, "list_plugin_secrets_meta")?;
     secrets::list_plugin_secrets(&state.paths, &plugin_id)
 }
 
@@ -379,8 +470,10 @@ pub fn list_plugin_secrets_meta(
 pub fn delete_plugin_secret_from_host(
     plugin_id: String,
     key: String,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<bool> {
+    require_main_window(&window, "delete_plugin_secret_from_host")?;
     secrets::delete_plugin_secret(&state.paths, &plugin_id, &key)
 }
 
@@ -394,9 +487,11 @@ pub struct LocalImportResult {
 
 #[tauri::command]
 pub async fn import_local_plugin_package(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<LocalImportResult> {
+    require_main_window(&window, "import_local_plugin_package")?;
     let picked = tauri::async_runtime::spawn_blocking(|| {
         let filters = vec![crate::plugin::gateway::FileDialogFilter {
             name: "Lukit 插件包 (*.zip)".to_string(),
@@ -442,8 +537,8 @@ pub async fn import_local_plugin_package(
         save_enabled_plugins(&paths, &enabled)?;
     }
 
-    hot_reload_plugins(&app, &state)?;
     window::invalidate_plugin_runtime(&app, &manifest.id);
+    hot_reload_plugins(&app, &state)?;
 
     let (shortcuts, auto_install_runtimes, preferred_ocr_model) = state
         .config
@@ -479,12 +574,7 @@ pub fn sync_plugin_attachment_scope(
     paths: Vec<String>,
     window: tauri::WebviewWindow,
 ) -> LukitResult<()> {
-    if window.label() != crate::window::MAIN_WINDOW_LABEL {
-        return Err(LukitError::PermissionDenied {
-            plugin_id,
-            permission: "host.syncAttachmentScope".to_string(),
-        });
-    }
+    require_main_window(&window, "sync_plugin_attachment_scope")?;
     validate_plugin_id(&plugin_id)?;
     crate::plugin::gateway::set_plugin_attachment_scope(&plugin_id, &paths);
     Ok(())
@@ -493,9 +583,11 @@ pub fn sync_plugin_attachment_scope(
 
 #[tauri::command]
 pub fn get_task_manager_snapshot(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<crate::plugin::task_manager::TaskManagerSnapshot> {
+    require_main_window(&window, "get_task_manager_snapshot")?;
     let cfg = state
         .config
         .lock()
@@ -508,9 +600,11 @@ pub fn get_task_manager_snapshot(
 pub fn force_kill_plugin_runtime(
     plugin_id: String,
     disable_autostart: Option<bool>,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<bool> {
+    require_main_window(&window, "force_kill_plugin_runtime")?;
     validate_plugin_id(&plugin_id)?;
     crate::plugin::task_manager::force_kill_plugin_runtime(
         &app,
@@ -525,14 +619,21 @@ pub fn force_kill_plugin_runtime(
 pub fn set_plugin_autostart(
     plugin_id: String,
     enabled: bool,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<bool> {
+    require_main_window(&window, "set_plugin_autostart")?;
     validate_plugin_id(&plugin_id)?;
     let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
     crate::plugin::task_manager::set_plugin_autostart(&state.paths, &mut cfg, &plugin_id, enabled)
 }
 
 #[tauri::command]
-pub fn focus_plugin_window_by_label(label: String, app: AppHandle) -> LukitResult<bool> {
+pub fn focus_plugin_window_by_label(
+    label: String,
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> LukitResult<bool> {
+    require_main_window(&window, "focus_plugin_window_by_label")?;
     window::focus_plugin_window_by_label(&app, &label)
 }

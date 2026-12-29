@@ -14,8 +14,9 @@ use super::super::media_scope::{
     stop_dir_watcher, verify_path_authorized,
 };
 use super::super::system_io::{
-    copy_file, decode_image_file_to_rgba, encode_rgba_to_format, move_file, open_with_dialog,
-    rename_file, set_wallpaper, show_file_properties, transform_rgba, trash_file,
+    copy_file, decode_image_file_to_rgba, encode_rgba_to_format, list_authorized_dirs, move_file,
+    open_with_dialog, rename_file, set_wallpaper, show_file_properties,
+    strip_windows_verbatim_prefix, transform_rgba, trash_file,
 };
 
 fn require_any_permission(
@@ -60,6 +61,82 @@ fn parse_string_vec(payload: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 校验插件传入的磁盘路径是否已具备可信用户授权来源：
+/// 1) 当前会话媒体作用域（经由 dialog.openFile / DragDrop / 系统文件关联授予）；
+/// 2) 当前会话附件白名单（经由主搜索框粘贴/拖入授予）；
+/// 3) 持久化授权目录表（经由 fs.pickDirectory 授予）。
+/// 杜绝插件凭空传入任意路径自我授权读写全盘文件。
+pub(super) fn verify_trusted_path_origin(
+    paths: &LukitPaths,
+    plugin_id: &str,
+    raw_path: &str,
+) -> LukitResult<std::path::PathBuf> {
+    if let Ok(canonical) = verify_path_authorized(plugin_id, raw_path) {
+        return Ok(canonical);
+    }
+    if let Some(canonical) =
+        super::super::attachment::verify_path_in_attachment_scope(plugin_id, raw_path)
+    {
+        return Ok(canonical);
+    }
+    let canonical = std::fs::canonicalize(Path::new(raw_path.trim()))
+        .map_err(|e| LukitError::InvalidPluginAction(format!("文件或目录不存在：{e}")))?;
+    if let Ok(auth_dirs) = list_authorized_dirs(paths, plugin_id) {
+        for entry in auth_dirs {
+            if let Ok(dir_canon) = std::fs::canonicalize(&entry.path) {
+                if canonical.starts_with(&dir_canon) {
+                    return Ok(canonical);
+                }
+            }
+        }
+    }
+    Err(LukitError::PermissionDenied {
+        plugin_id: plugin_id.to_string(),
+        permission: "media.scope(untrusted-path)".to_string(),
+    })
+}
+
+/// 校验写入/复制/移动的目标路径安全落于插件已授权作用域内：
+/// 禁止 `..` 组件、要求单一合法文件名、经由 `canonical_parent.join(file_name)` 重构并拦截已存在的符号链接目标。
+fn resolve_authorized_dest_path(plugin_id: &str, dest_raw: &str) -> LukitResult<std::path::PathBuf> {
+    use std::path::Component;
+
+    let dest_path = Path::new(dest_raw.trim());
+    if !dest_path.is_absolute() {
+        return Err(LukitError::InvalidPluginAction(
+            "目标路径必须为绝对路径".into(),
+        ));
+    }
+    if dest_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(LukitError::InvalidPluginAction(
+            "目标路径禁止包含相对跳级段 ..".into(),
+        ));
+    }
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| LukitError::InvalidPluginAction("目标路径缺少合法文件名".into()))?;
+    let parent = dest_path
+        .parent()
+        .ok_or_else(|| LukitError::InvalidPluginAction("目标路径缺少有效的父目录".into()))?;
+    let canonical_parent = verify_path_authorized(plugin_id, &parent.to_string_lossy())?;
+    let safe_dest = canonical_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&safe_dest) {
+        if meta.file_type().is_symlink() {
+            return Err(LukitError::PermissionDenied {
+                plugin_id: plugin_id.to_string(),
+                permission: "media.scope(symlink-dest)".to_string(),
+            });
+        }
+    }
+    Ok(safe_dest)
+}
+
 pub async fn handle(
     app: &AppHandle,
     paths: &LukitPaths,
@@ -82,15 +159,14 @@ pub async fn handle(
                 .map(|v| v as u32)
                 .unwrap_or(256);
 
-            let file_path = Path::new(raw_path);
-            let token = grant_file_with_sibling_dir(plugin_id, file_path)?;
-            let canonical = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+            let canonical = verify_trusted_path_origin(paths, plugin_id, raw_path)?;
+            let token = grant_file_with_sibling_dir(plugin_id, &canonical)?;
             let dir = canonical
                 .parent()
-                .map(|p| p.to_string_lossy().to_string())
+                .map(strip_windows_verbatim_prefix)
                 .unwrap_or_default();
             Ok(json!({
-                "path": canonical.to_string_lossy().to_string(),
+                "path": strip_windows_verbatim_prefix(&canonical),
                 "dir": dir,
                 "token": token,
                 "fileUrl": build_media_file_url(plugin_id, &token, &canonical),
@@ -110,7 +186,12 @@ pub async fn handle(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if grant {
-                let _ = grant_dir(plugin_id, Path::new(raw_dir));
+                // 仅允许将已在可信来源（持久化授权目录或会话附件）内的目录回填到媒体作用域，严禁凭空自授权
+                if let Ok(trusted_dir) = verify_trusted_path_origin(paths, plugin_id, raw_dir) {
+                    if trusted_dir.is_dir() {
+                        let _ = grant_dir(plugin_id, &trusted_dir);
+                    }
+                }
             }
             let extensions = parse_string_vec(&payload, "extensions");
             let sort_by = payload
@@ -150,7 +231,7 @@ pub async fn handle(
             .map_err(|e| LukitError::InvalidPluginAction(format!("枚举目录任务异常：{e}")))??;
 
             Ok(json!({
-                "dir": canonical_dir.to_string_lossy().to_string(),
+                "dir": strip_windows_verbatim_prefix(&canonical_dir),
                 "total": items.len(),
                 "items": items,
             }))
@@ -167,7 +248,7 @@ pub async fn handle(
             let canonical = start_dir_watcher(app.clone(), plugin_id, raw_dir, extensions)?;
             Ok(json!({
                 "ok": true,
-                "dir": canonical.to_string_lossy().to_string(),
+                "dir": strip_windows_verbatim_prefix(&canonical),
             }))
         }
         "fs.unwatchDir" => {
@@ -193,12 +274,14 @@ pub async fn handle(
             verify_plugin_permission(paths, plugin_id, "fs.write")?;
             let raw_path = require_str(&payload, "filePath")
                 .or_else(|_| require_str(&payload, "path"))?;
-            let new_name = require_str(&payload, "newName")?;
+            let new_name = require_str(&payload, "newName")?.to_string();
             let canonical = verify_path_authorized(plugin_id, raw_path)?;
-            let dest = rename_file(&canonical, new_name)?;
+            let dest = tauri::async_runtime::spawn_blocking(move || rename_file(&canonical, &new_name))
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("重命名任务异常：{e}")))??;
             Ok(json!({
                 "ok": true,
-                "path": dest.to_string_lossy().to_string(),
+                "path": strip_windows_verbatim_prefix(&dest),
                 "name": dest.file_name().and_then(|n| n.to_str()).unwrap_or(""),
             }))
         }
@@ -213,18 +296,11 @@ pub async fn handle(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let src = verify_path_authorized(plugin_id, src_raw)?;
-            let dest_path = Path::new(dest_raw);
-            if !dest_path.is_absolute() {
-                return Err(LukitError::InvalidPluginAction(
-                    "目标路径必须为绝对路径".into(),
-                ));
-            }
-            let parent = dest_path.parent().ok_or_else(|| {
-                LukitError::InvalidPluginAction("目标路径缺少有效的父目录".into())
-            })?;
-            let _ = verify_path_authorized(plugin_id, &parent.to_string_lossy())?;
-            let out = copy_file(&src, dest_path, overwrite)?;
-            Ok(json!({ "ok": true, "path": out.to_string_lossy().to_string() }))
+            let dest_path = resolve_authorized_dest_path(plugin_id, dest_raw)?;
+            let out = tauri::async_runtime::spawn_blocking(move || copy_file(&src, &dest_path, overwrite))
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("复制文件任务异常：{e}")))??;
+            Ok(json!({ "ok": true, "path": strip_windows_verbatim_prefix(&out) }))
         }
         "fs.moveFile" => {
             verify_plugin_permission(paths, plugin_id, "fs.write")?;
@@ -237,18 +313,11 @@ pub async fn handle(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let src = verify_path_authorized(plugin_id, src_raw)?;
-            let dest_path = Path::new(dest_raw);
-            if !dest_path.is_absolute() {
-                return Err(LukitError::InvalidPluginAction(
-                    "目标路径必须为绝对路径".into(),
-                ));
-            }
-            let parent = dest_path.parent().ok_or_else(|| {
-                LukitError::InvalidPluginAction("目标路径缺少有效的父目录".into())
-            })?;
-            let _ = verify_path_authorized(plugin_id, &parent.to_string_lossy())?;
-            let out = move_file(&src, dest_path, overwrite)?;
-            Ok(json!({ "ok": true, "path": out.to_string_lossy().to_string() }))
+            let dest_path = resolve_authorized_dest_path(plugin_id, dest_raw)?;
+            let out = tauri::async_runtime::spawn_blocking(move || move_file(&src, &dest_path, overwrite))
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("移动文件任务异常：{e}")))??;
+            Ok(json!({ "ok": true, "path": strip_windows_verbatim_prefix(&out) }))
         }
         "image.getMetadata" => {
             require_any_permission(
@@ -284,16 +353,7 @@ pub async fn handle(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(src_raw);
             let src = verify_path_authorized(plugin_id, src_raw)?;
-            let dest = Path::new(dest_raw).to_path_buf();
-            if !dest.is_absolute() {
-                return Err(LukitError::InvalidPluginAction(
-                    "目标路径必须为绝对路径".into(),
-                ));
-            }
-            let parent = dest.parent().ok_or_else(|| {
-                LukitError::InvalidPluginAction("目标路径缺少有效的父目录".into())
-            })?;
-            let _ = verify_path_authorized(plugin_id, &parent.to_string_lossy())?;
+            let dest = resolve_authorized_dest_path(plugin_id, dest_raw)?;
             let format = payload
                 .get("format")
                 .and_then(|v| v.as_str())
@@ -332,7 +392,7 @@ pub async fn handle(
                 super::super::system_io::write_bytes_atomic(&dest, &encoded)?;
                 Ok(json!({
                     "ok": true,
-                    "path": dest.to_string_lossy().to_string(),
+                    "path": strip_windows_verbatim_prefix(&dest),
                     "width": tw,
                     "height": th,
                     "size": encoded.len(),
@@ -348,7 +408,9 @@ pub async fn handle(
             let raw_path = require_str(&payload, "filePath")
                 .or_else(|_| require_str(&payload, "path"))?;
             let canonical = verify_path_authorized(plugin_id, raw_path)?;
-            show_file_properties(&canonical)?;
+            tauri::async_runtime::spawn_blocking(move || show_file_properties(&canonical))
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("打开文件属性异常：{e}")))??;
             Ok(json!({ "ok": true }))
         }
         "shell.openWith" => {
@@ -356,7 +418,9 @@ pub async fn handle(
             let raw_path = require_str(&payload, "filePath")
                 .or_else(|_| require_str(&payload, "path"))?;
             let canonical = verify_path_authorized(plugin_id, raw_path)?;
-            open_with_dialog(&canonical)?;
+            tauri::async_runtime::spawn_blocking(move || open_with_dialog(&canonical))
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("打开方式对话框异常：{e}")))??;
             Ok(json!({ "ok": true }))
         }
         "system.setWallpaper" => {
@@ -370,9 +434,12 @@ pub async fn handle(
             let fit_mode = payload
                 .get("fitMode")
                 .and_then(|v| v.as_str())
-                .unwrap_or("fill");
+                .unwrap_or("fill")
+                .to_string();
             let canonical = verify_path_authorized(plugin_id, raw_path)?;
-            set_wallpaper(&canonical, fit_mode)?;
+            tauri::async_runtime::spawn_blocking(move || set_wallpaper(&canonical, &fit_mode))
+                .await
+                .map_err(|e| LukitError::InvalidPluginAction(format!("设置壁纸异常：{e}")))??;
             Ok(json!({ "ok": true }))
         }
         "fileAssociations.getStatus" => {
@@ -437,10 +504,10 @@ pub async fn handle(
                     .to_ascii_lowercase();
                 let dir = canonical
                     .parent()
-                    .map(|d| d.to_string_lossy().to_string())
+                    .map(strip_windows_verbatim_prefix)
                     .unwrap_or_default();
                 files.push(json!({
-                    "path": canonical.to_string_lossy().to_string(),
+                    "path": strip_windows_verbatim_prefix(&canonical),
                     "name": name,
                     "ext": ext,
                     "dir": dir,
@@ -493,5 +560,73 @@ pub async fn handle(
         _ => Err(LukitError::InvalidPluginAction(format!(
             "未知的媒体/文件动作：{action}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_authorized_dest_path, verify_trusted_path_origin};
+    use crate::paths::LukitPaths;
+    use crate::plugin::gateway::attachment::{
+        clear_plugin_attachment_scope, set_plugin_attachment_scope,
+    };
+    use crate::plugin::gateway::media_scope::{clear_plugin_media_scope, grant_dir};
+
+    #[test]
+    fn test_resolve_authorized_dest_path_blocks_parent_dir_traversal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lukit_dest_guard_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let auth_dir = tmp.join("allowed");
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        let pid = "test-dest-guard";
+        clear_plugin_media_scope(pid);
+        grant_dir(pid, &auth_dir).unwrap();
+
+        let ok_dest = auth_dir.join("out.png");
+        assert!(resolve_authorized_dest_path(pid, &ok_dest.to_string_lossy()).is_ok());
+
+        let dotdot_end = format!("{}\\..", auth_dir.to_string_lossy());
+        assert!(resolve_authorized_dest_path(pid, &dotdot_end).is_err());
+
+        let dotdot_mid = format!("{}\\sub\\..\\..\\evil.png", auth_dir.to_string_lossy());
+        assert!(resolve_authorized_dest_path(pid, &dotdot_mid).is_err());
+
+        let outside = tmp.join("outside.png");
+        assert!(resolve_authorized_dest_path(pid, &outside.to_string_lossy()).is_err());
+
+        clear_plugin_media_scope(pid);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_verify_trusted_path_origin_blocks_ungranted_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lukit_trusted_origin_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let secret_file = tmp.join("secret.txt");
+        let attached_file = tmp.join("attached.png");
+        std::fs::write(&secret_file, b"top-secret").unwrap();
+        std::fs::write(&attached_file, b"png").unwrap();
+
+        let paths = LukitPaths::from_root(tmp.join("lukit-root"));
+        let pid = "test-origin-guard";
+        clear_plugin_attachment_scope(pid);
+
+        // 未经任何用户授权的路径必须被拒绝
+        assert!(verify_trusted_path_origin(&paths, pid, &secret_file.to_string_lossy()).is_err());
+
+        // 仅允许通过会话附件白名单授予的路径通过
+        set_plugin_attachment_scope(pid, &[attached_file.to_string_lossy().to_string()]);
+        assert!(verify_trusted_path_origin(&paths, pid, &attached_file.to_string_lossy()).is_ok());
+        assert!(verify_trusted_path_origin(&paths, pid, &secret_file.to_string_lossy()).is_err());
+
+        clear_plugin_attachment_scope(pid);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

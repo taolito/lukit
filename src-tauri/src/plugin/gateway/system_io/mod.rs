@@ -17,9 +17,10 @@ pub use image_codec::{
 };
 #[allow(unused_imports)]
 pub use watchers::{
-    get_fullscreen_state, get_taskbar_appearance, get_taskbar_rect, start_fullscreen_watcher,
-    start_system_event_watchers, FullscreenStateInfo, RectBox, TaskbarAppearanceInfo,
-    TaskbarRectInfo, EVENT_DISPLAY_CHANGED, EVENT_FULLSCREEN_CHANGED, EVENT_POWER_EVENT,
+    get_fullscreen_state, get_taskbar_appearance, get_taskbar_rect, notify_fullscreen_watcher,
+    start_fullscreen_watcher, start_system_event_watchers, FullscreenStateInfo, RectBox,
+    TaskbarAppearanceInfo, TaskbarRectInfo, EVENT_DISPLAY_CHANGED, EVENT_FULLSCREEN_CHANGED,
+    EVENT_POWER_EVENT,
 };
 
 pub(crate) use file_dialog::{open_external_url, pick_open_file, pick_open_files, FileDialogFilter};
@@ -28,6 +29,8 @@ pub(in crate::plugin::gateway) use authorized_fs::{
     list_authorized_dirs, register_authorized_dir, register_save_target, revoke_authorized_dir,
     take_save_target, write_file_in_authorized_dir,
 };
+pub use authorized_fs::clear_plugin_save_targets;
+pub use dxgi_capture::release_dxgi_state;
 pub(in crate::plugin::gateway) use capture::{
     capture_screen_png_bytes, capture_screen_raw_rgba_bytes, parse_capture_format,
     parse_capture_region, CaptureFormat, CaptureRegion,
@@ -40,6 +43,7 @@ pub(in crate::plugin::gateway) use file_ops::{
     copy_file, move_file, open_with_dialog, rename_file, set_wallpaper, show_file_properties,
     trash_file,
 };
+pub(crate) use file_ops::strip_windows_verbatim_prefix;
 pub(in crate::plugin::gateway) use image_codec::{
     decode_image_file_to_rgba, encode_rgba_to_format, transform_rgba,
     attach_encoded_image, parse_frame_crop_region, parse_image_encoding, parse_png_compression,

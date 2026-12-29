@@ -78,6 +78,16 @@ pub fn clear_plugin_attachment_scope(plugin_id: &str) {
     }
 }
 
+/// 校验某个文件路径是否在指定插件当前的会话附件白名单内
+pub fn verify_path_in_attachment_scope(plugin_id: &str, raw_path: &str) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(Path::new(raw_path.trim())).ok()?;
+    let map = grants_map().lock().ok()?;
+    let list = map.get(plugin_id.trim())?;
+    list.iter()
+        .find(|entry| entry.canonical_path == canonical)
+        .map(|entry| entry.canonical_path.clone())
+}
+
 /// 根据文件扩展名推断通用 MIME 类型
 pub fn infer_mime_from_ext(ext: &str) -> &'static str {
     match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {

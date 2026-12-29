@@ -10,10 +10,14 @@ use crate::paths::LukitPaths;
 use crate::sync::{self, SyncReport};
 use crate::window;
 
-use super::{hot_reload_plugins, reregister_all_shortcuts, AppState};
+use super::{hot_reload_plugins, require_main_window, reregister_all_shortcuts, AppState};
 
 #[tauri::command]
-pub fn get_config(state: State<'_, AppState>) -> LukitResult<LukitConfig> {
+pub fn get_config(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> LukitResult<LukitConfig> {
+    require_main_window(&window, "get_config")?;
     let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
     Ok(cfg.clone())
 }
@@ -21,13 +25,19 @@ pub fn get_config(state: State<'_, AppState>) -> LukitResult<LukitConfig> {
 #[tauri::command]
 pub fn update_config(
     mut config: LukitConfig,
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
+    require_main_window(&window, "update_config")?;
     let (custom_apps_changed, regex_rules_changed, appearance_changed, auto_update_enabled_now) = {
         let mut guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
-        // 保留后端权威的 recent_ids，防止前端设置页保存配置时用旧状态覆盖最近访问记录
+        // 保留后端各独立命令维护的权威字段，防止前端设置页保存配置时用旧状态静默覆盖
         config.recent_ids = guard.recent_ids.clone();
+        config.plugin_window_overrides = guard.plugin_window_overrides.clone();
+        config.plugin_autostart = guard.plugin_autostart.clone();
+        config.plugin_shortcuts = guard.plugin_shortcuts.clone();
+        config.file_association_defaults = guard.file_association_defaults.clone();
         let apps_changed = guard.custom_apps != config.custom_apps;
         let rules_changed = guard.custom_regex_rules != config.custom_regex_rules;
         let appear_changed = guard.theme != config.theme || guard.material != config.material;
@@ -36,6 +46,7 @@ pub fn update_config(
         (apps_changed, rules_changed, appear_changed, auto_update_now)
     };
     save_config(&state.paths, &config)?;
+    notify_auto_sync_config_changed();
     if appearance_changed {
         window::broadcast_theme_changed(&app, &config.theme, &config.material);
     }
@@ -71,7 +82,10 @@ pub struct PickedLocalApp {
 
 /// 打开系统原生文件选择器，挑选本地快捷方式或可执行应用
 #[tauri::command]
-pub async fn pick_local_app_file() -> LukitResult<Option<PickedLocalApp>> {
+pub async fn pick_local_app_file(
+    window: tauri::WebviewWindow,
+) -> LukitResult<Option<PickedLocalApp>> {
+    require_main_window(&window, "pick_local_app_file")?;
     let picked = tauri::async_runtime::spawn_blocking(|| {
         #[cfg(target_os = "windows")]
         let filters = vec![
@@ -119,12 +133,20 @@ pub async fn pick_local_app_file() -> LukitResult<Option<PickedLocalApp>> {
 }
 
 #[tauri::command]
-pub async fn test_webdav_connection(webdav: WebDavConfig) -> LukitResult<String> {
+pub async fn test_webdav_connection(
+    webdav: WebDavConfig,
+    window: tauri::WebviewWindow,
+) -> LukitResult<String> {
+    require_main_window(&window, "test_webdav_connection")?;
     sync::test_webdav_connection(&webdav).await
 }
 
 #[tauri::command]
-pub async fn webdav_sync_push(state: State<'_, AppState>) -> LukitResult<SyncReport> {
+pub async fn webdav_sync_push(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> LukitResult<SyncReport> {
+    require_main_window(&window, "webdav_sync_push")?;
     let (paths, cfg) = {
         let guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
         (state.paths.clone(), guard.clone())
@@ -151,14 +173,24 @@ pub struct PullSyncResponse {
     pub report: SyncReport,
 }
 
-/// 同步落盘后统一刷新插件索引，并在全局快捷键或插件快捷键变更时重新注册
+/// 同步落盘后统一回收云端已停用插件运行态、刷新插件索引，并在外观或快捷键变更时实时生效
 fn apply_synced_runtime_changes(
     app: &AppHandle,
     state: &AppState,
     prev_cfg: &LukitConfig,
     next_cfg: &LukitConfig,
+    prev_enabled_plugins: &[String],
 ) {
+    let next_enabled = crate::config::load_enabled_plugins(&state.paths).unwrap_or_default();
+    for old_id in prev_enabled_plugins {
+        if !next_enabled.iter().any(|id| id == old_id) {
+            window::invalidate_plugin_runtime(app, old_id);
+        }
+    }
     let _ = hot_reload_plugins(app, state);
+    if next_cfg.theme != prev_cfg.theme || next_cfg.material != prev_cfg.material {
+        window::broadcast_theme_changed(app, &next_cfg.theme, &next_cfg.material);
+    }
     if let Ok(mut engine) = state.search_engine.lock() {
         engine.merge_custom_apps(&next_cfg.custom_apps);
         engine.set_custom_regex_rules(&next_cfg.custom_regex_rules);
@@ -177,21 +209,28 @@ fn apply_synced_runtime_changes(
     {
         if next_cfg.shortcut != prev_cfg.shortcut
             || next_cfg.plugin_shortcuts != prev_cfg.plugin_shortcuts
+            || next_enabled != prev_enabled_plugins
         {
             let _ = reregister_all_shortcuts(app, next_cfg);
+        }
+        if next_cfg.shortcut != prev_cfg.shortcut {
+            let _ = crate::plugin::plugin_tray::rebuild_lukit_tray_menu(app);
         }
     }
 }
 
 #[tauri::command]
 pub async fn webdav_sync_merge(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<PullSyncResponse> {
+    require_main_window(&window, "webdav_sync_merge")?;
     let (paths, current_cfg) = {
         let guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
         (state.paths.clone(), guard.clone())
     };
+    let prev_enabled = crate::config::load_enabled_plugins(&paths).unwrap_or_default();
 
     let (merged, report) = sync::smart_sync_bundle(&paths, &current_cfg).await?;
 
@@ -201,7 +240,7 @@ pub async fn webdav_sync_merge(
     }
 
     if report.local_updated || !report.auto_installed_plugins.is_empty() {
-        apply_synced_runtime_changes(&app, &state, &current_cfg, &merged);
+        apply_synced_runtime_changes(&app, &state, &current_cfg, &merged, &prev_enabled);
     }
 
     Ok(PullSyncResponse {
@@ -212,13 +251,16 @@ pub async fn webdav_sync_merge(
 
 #[tauri::command]
 pub async fn webdav_sync_pull(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> LukitResult<PullSyncResponse> {
+    require_main_window(&window, "webdav_sync_pull")?;
     let (paths, current_cfg) = {
         let guard = state.config.lock().map_err(|_| LukitError::StateLock)?;
         (state.paths.clone(), guard.clone())
     };
+    let prev_enabled = crate::config::load_enabled_plugins(&paths).unwrap_or_default();
 
     let (merged, report) = sync::pull_sync_bundle(&paths, &current_cfg).await?;
 
@@ -227,7 +269,7 @@ pub async fn webdav_sync_pull(
         *guard = merged.clone();
     }
 
-    apply_synced_runtime_changes(&app, &state, &current_cfg, &merged);
+    apply_synced_runtime_changes(&app, &state, &current_cfg, &merged, &prev_enabled);
 
     Ok(PullSyncResponse {
         config: merged,
@@ -244,7 +286,11 @@ pub struct SyncEncryptionStatus {
 }
 
 #[tauri::command]
-pub fn get_sync_encryption_status(state: State<'_, AppState>) -> LukitResult<SyncEncryptionStatus> {
+pub fn get_sync_encryption_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> LukitResult<SyncEncryptionStatus> {
+    require_main_window(&window, "get_sync_encryption_status")?;
     let max_kb = state
         .config
         .lock()
@@ -260,8 +306,10 @@ pub fn get_sync_encryption_status(state: State<'_, AppState>) -> LukitResult<Syn
 #[tauri::command]
 pub fn set_sync_encryption_key(
     passphrase: String,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<bool> {
+    require_main_window(&window, "set_sync_encryption_key")?;
     set_master_passphrase(&state.paths, &passphrase)?;
     Ok(has_master_passphrase(&state.paths))
 }
@@ -269,29 +317,36 @@ pub fn set_sync_encryption_key(
 #[tauri::command]
 pub fn encrypt_sync_secret(
     plaintext: String,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<String> {
+    require_main_window(&window, "encrypt_sync_secret")?;
     encrypt_secret(&state.paths, &plaintext)
 }
 
 #[tauri::command]
 pub fn decrypt_sync_secret(
     ciphertext: String,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<String> {
+    require_main_window(&window, "decrypt_sync_secret")?;
     decrypt_secret(&state.paths, &ciphertext)
 }
 
 #[tauri::command]
-pub fn get_autostart_status() -> bool {
-    crate::autostart::is_autostart_enabled()
+pub fn get_autostart_status(window: tauri::WebviewWindow) -> LukitResult<bool> {
+    require_main_window(&window, "get_autostart_status")?;
+    Ok(crate::autostart::is_autostart_enabled())
 }
 
 #[tauri::command]
 pub fn set_autostart(
     enabled: bool,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> LukitResult<LukitConfig> {
+    require_main_window(&window, "set_autostart")?;
     let actual = crate::autostart::set_autostart_enabled(enabled)?;
     let mut cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
     cfg.launch_at_login = actual;
@@ -368,8 +423,12 @@ pub(super) fn is_newer_semver(current: &str, candidate: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
-    AppInfo {
+pub fn get_app_info(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> LukitResult<AppInfo> {
+    require_main_window(&window, "get_app_info")?;
+    Ok(AppInfo {
         name: "Lukit".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
@@ -379,11 +438,12 @@ pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
         issues_url: APP_ISSUES_URL.to_string(),
         license: "MIT".to_string(),
         data_dir: state.paths.root.display().to_string(),
-    }
+    })
 }
 
 #[tauri::command]
-pub async fn check_app_update() -> LukitResult<UpdateCheckResult> {
+pub async fn check_app_update(window: tauri::WebviewWindow) -> LukitResult<UpdateCheckResult> {
+    require_main_window(&window, "check_app_update")?;
     let current = env!("CARGO_PKG_VERSION").to_string();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
@@ -451,13 +511,18 @@ pub async fn check_app_update() -> LukitResult<UpdateCheckResult> {
 }
 
 #[tauri::command]
-pub fn open_external_url(url: String) -> LukitResult<()> {
+pub fn open_external_url(url: String, window: tauri::WebviewWindow) -> LukitResult<()> {
+    require_main_window(&window, "open_external_url")?;
     let safe_url = crate::plugin::gateway::validate_external_url(&url)?;
     crate::plugin::gateway::open_external_url(&safe_url)
 }
 
 #[tauri::command]
-pub fn open_data_dir(state: State<'_, AppState>) -> LukitResult<()> {
+pub fn open_data_dir(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> LukitResult<()> {
+    require_main_window(&window, "open_data_dir")?;
     let dir = &state.paths.root;
     std::fs::create_dir_all(dir)?;
     #[cfg(target_os = "windows")]
@@ -499,7 +564,7 @@ fn apply_background_smart_sync(
     paths: &LukitPaths,
     current_cfg: &LukitConfig,
 ) -> LukitResult<SyncReport> {
-    use tauri::Emitter;
+    let prev_enabled = crate::config::load_enabled_plugins(paths).unwrap_or_default();
     let (merged, report) =
         tauri::async_runtime::block_on(sync::smart_sync_bundle(paths, current_cfg))?;
 
@@ -509,91 +574,160 @@ fn apply_background_smart_sync(
     }
 
     if report.local_updated || !report.auto_installed_plugins.is_empty() {
-        apply_synced_runtime_changes(app, &state, current_cfg, &merged);
+        apply_synced_runtime_changes(app, &state, current_cfg, &merged, &prev_enabled);
     }
 
     if !report.skipped {
-        let _ = app.emit("lukit:auto-sync-completed", &merged);
+        crate::window::emit_to_main(app, "lukit:auto-sync-completed", &merged);
         if !report.auto_installed_plugins.is_empty() {
             let msg = format!(
                 "已同步云端配置并自动补装插件：{}",
                 report.auto_installed_plugins.join("、")
             );
-            let _ = app.emit("lukit:sync-notice", &msg);
+            crate::window::emit_to_main(app, "lukit:sync-notice", &msg);
         } else if report.local_updated {
-            let _ = app.emit("lukit:sync-notice", "已从云端合并最新配置");
+            crate::window::emit_to_main(app, "lukit:sync-notice", "已从云端合并最新配置");
         }
     }
 
     Ok(report)
 }
 
-/// 后台同步调度器：启动时自动检查拉取/合并，并按设定间隔执行双向智能合并同步（含失败指数退避）
+static AUTO_SYNC_WAKE: std::sync::OnceLock<(std::sync::Mutex<u64>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+fn auto_sync_wake() -> &'static (std::sync::Mutex<u64>, std::sync::Condvar) {
+    AUTO_SYNC_WAKE.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+
+/// 当 WebDAV 同步配置变更时唤醒后台同步线程（未启用同步时该线程保持 Condvar 零唤醒休眠）
+pub fn notify_auto_sync_config_changed() {
+    let (lock, cvar) = auto_sync_wake();
+    if let Ok(mut gen) = lock.lock() {
+        *gen = gen.wrapping_add(1);
+        cvar.notify_all();
+    }
+}
+
+/// 后台同步调度器：启动时自动检查拉取/合并，未启用 WebDAV 时永久 Condvar 休眠（0 CPU 唤醒），启用时精确等待至下次同步周期
 pub fn spawn_background_auto_sync(app: AppHandle) {
-    std::thread::spawn(move || {
-        const BACKOFF_SECS: [u64; 4] = [120, 300, 900, 1800];
-        let mut consecutive_failures: usize = 0;
-        let mut next_retry_at: u64 = 0;
-        let mut last_endpoint = String::new();
+    let _ = std::thread::Builder::new()
+        .name("lukit-auto-sync".into())
+        .spawn(move || {
+            const BACKOFF_SECS: [u64; 4] = [120, 300, 900, 1800];
+            let mut consecutive_failures: usize = 0;
+            let mut next_retry_at: u64 = 0;
+            let mut last_endpoint = String::new();
 
-        // 启动后延迟 2 秒自动检查云端配置并执行字段级合并与缺失插件补装
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        let startup_snapshot = {
-            let state = app.state::<AppState>();
-            state.config.lock().ok().and_then(|guard| {
-                if guard.webdav.enabled
-                    && guard.webdav.protocol == "webdav"
-                    && !guard.webdav.url.trim().is_empty()
-                {
-                    last_endpoint = guard.webdav.url.clone();
-                    Some((state.paths.clone(), guard.clone()))
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some((paths, cfg)) = startup_snapshot {
-            if let Err(err) = apply_background_smart_sync(&app, &paths, &cfg) {
-                eprintln!("[lukit] startup auto-sync check failed: {err}");
-            }
-        }
-
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-
-            let snapshot = {
+            // 启动后延迟 2 秒自动检查云端配置并执行字段级合并与缺失插件补装
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let startup_snapshot = {
                 let state = app.state::<AppState>();
-                let Ok(guard) = state.config.lock() else {
-                    continue;
-                };
-                if guard.webdav.url != last_endpoint {
-                    last_endpoint = guard.webdav.url.clone();
-                    consecutive_failures = 0;
-                    next_retry_at = 0;
-                }
-                if now_secs < next_retry_at || !is_auto_sync_due(&guard.webdav, now_secs) {
-                    continue;
-                }
-                (state.paths.clone(), guard.clone())
+                state.config.lock().ok().and_then(|guard| {
+                    if guard.webdav.enabled
+                        && guard.webdav.protocol == "webdav"
+                        && !guard.webdav.url.trim().is_empty()
+                    {
+                        last_endpoint = guard.webdav.url.clone();
+                        Some((state.paths.clone(), guard.clone()))
+                    } else {
+                        None
+                    }
+                })
             };
-
-            let (paths, cfg) = snapshot;
-            match apply_background_smart_sync(&app, &paths, &cfg) {
-                Ok(_) => {
-                    consecutive_failures = 0;
-                    next_retry_at = 0;
-                }
-                Err(err) => {
-                    let delay = BACKOFF_SECS[consecutive_failures.min(BACKOFF_SECS.len() - 1)];
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    next_retry_at = now_secs.saturating_add(delay);
-                    eprintln!("[lukit] background auto-sync failed (retry in {delay}s): {err}");
+            if let Some((paths, cfg)) = startup_snapshot {
+                if let Err(err) = apply_background_smart_sync(&app, &paths, &cfg) {
+                    eprintln!("[lukit] startup auto-sync check failed: {err}");
                 }
             }
-        }
-    });
+
+            let (wake_lock, wake_cvar) = auto_sync_wake();
+            let mut seen_gen = wake_lock.lock().map(|g| *g).unwrap_or(0);
+
+            loop {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+
+                enum NextAction {
+                    SleepForever,
+                    WaitSecs(u64),
+                    SyncNow(LukitPaths, LukitConfig),
+                }
+
+                let action = {
+                    let state = app.state::<AppState>();
+                    let Ok(guard) = state.config.lock() else {
+                        std::thread::sleep(std::time::Duration::from_secs(30));
+                        continue;
+                    };
+                    if guard.webdav.url != last_endpoint {
+                        last_endpoint = guard.webdav.url.clone();
+                        consecutive_failures = 0;
+                        next_retry_at = 0;
+                    }
+                    let wd = &guard.webdav;
+                    if !wd.enabled
+                        || !wd.auto_sync_enabled
+                        || wd.protocol != "webdav"
+                        || wd.url.trim().is_empty()
+                    {
+                        NextAction::SleepForever
+                    } else if now_secs < next_retry_at {
+                        NextAction::WaitSecs((next_retry_at - now_secs).clamp(1, 3600))
+                    } else if is_auto_sync_due(wd, now_secs) {
+                        NextAction::SyncNow(state.paths.clone(), guard.clone())
+                    } else {
+                        let interval_secs = u64::from(wd.auto_sync_interval_minutes.clamp(5, 1440)) * 60;
+                        let elapsed = wd
+                            .last_sync_at
+                            .map(|last| now_secs.saturating_sub(last))
+                            .unwrap_or(interval_secs);
+                        let remaining = interval_secs.saturating_sub(elapsed).max(5);
+                        NextAction::WaitSecs(remaining)
+                    }
+                };
+
+                match action {
+                    NextAction::SleepForever => {
+                        if let Ok(mut g) = wake_lock.lock() {
+                            while *g == seen_gen {
+                                g = match wake_cvar.wait(g) {
+                                    Ok(ng) => ng,
+                                    Err(p) => p.into_inner(),
+                                };
+                            }
+                            seen_gen = *g;
+                        }
+                    }
+                    NextAction::WaitSecs(secs) => {
+                        if let Ok(mut g) = wake_lock.lock() {
+                            if *g == seen_gen {
+                                let res = wake_cvar.wait_timeout(g, std::time::Duration::from_secs(secs));
+                                g = match res {
+                                    Ok((ng, _)) => ng,
+                                    Err(p) => p.into_inner().0,
+                                };
+                            }
+                            seen_gen = *g;
+                        }
+                    }
+                    NextAction::SyncNow(paths, cfg) => {
+                        match apply_background_smart_sync(&app, &paths, &cfg) {
+                            Ok(_) => {
+                                consecutive_failures = 0;
+                                next_retry_at = 0;
+                            }
+                            Err(err) => {
+                                let delay = BACKOFF_SECS[consecutive_failures.min(BACKOFF_SECS.len() - 1)];
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                next_retry_at = now_secs.saturating_add(delay);
+                                eprintln!("[lukit] background auto-sync failed (retry in {delay}s): {err}");
+                            }
+                        }
+                    }
+                }
+            }
+        });
 }

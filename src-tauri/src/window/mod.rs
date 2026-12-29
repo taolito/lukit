@@ -19,15 +19,23 @@ pub use layout::*;
 pub use plugin_windows::*;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
+
+/// 仅向主启动器窗口投递宿主内部事件，杜绝全局 app.emit 泄露给独立插件窗口
+pub fn emit_to_main<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+    use tauri::{Emitter, Manager};
+    if let Some(main_win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = main_win.emit_to(main_win.label(), event, payload);
+    }
+}
 pub const EVENT_WINDOW_SHOWN: &str = "lukit://window-shown";
 pub const EVENT_WINDOW_HIDDEN: &str = "lukit://window-hidden";
 pub const EVENT_INDEX_UPDATED: &str = "lukit://index-updated";
 pub const EVENT_OPEN_VIEW: &str = "lukit://open-view";
 pub const EVENT_OPEN_PLUGIN: &str = "lukit://open-plugin";
 pub const EVENT_EXIT_PLUGIN: &str = "lukit://exit-plugin";
+pub const EVENT_HANDOFF_ATTACHMENT: &str = "lukit://handoff-attachment";
 pub const EVENT_CLIPBOARD_CHANGED: &str = "lukit://clipboard-changed";
 pub const EVENT_PLUGIN_INVALIDATED: &str = "lukit://plugin-invalidated";
-pub const EVENT_THEME_CHANGED: &str = "lukit://theme-changed";
 pub const EVENT_MAIN_PINNED_CHANGED: &str = "lukit://main-pinned-changed";
 pub const EVENT_WINDOW_METRICS: &str = "lukit://window-metrics";
 

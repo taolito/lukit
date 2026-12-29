@@ -7,7 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::json;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Manager};
 
 use crate::error::{LukitError, LukitResult};
 
@@ -17,10 +17,66 @@ use super::protocol::{build_media_file_url, build_media_thumb_url};
 
 pub const EVENT_FS_DIR_CHANGED: &str = "lukit://fs-dir-changed";
 const MAX_LIST_DIR_ENTRIES: usize = 10_000;
+const MAX_WATCHERS_PER_PLUGIN: usize = 8;
 
-static ACTIVE_DIR_WATCHERS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+#[cfg(target_os = "windows")]
+struct WinEventHandle(isize);
 
-fn dir_watchers() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+#[cfg(target_os = "windows")]
+impl WinEventHandle {
+    fn new_manual_reset() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if h.is_null() {
+            None
+        } else {
+            Some(Self(h as isize))
+        }
+    }
+
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0 as windows_sys::Win32::Foundation::HANDLE
+    }
+
+    fn signal(&self) {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        unsafe {
+            let _ = SetEvent(self.raw());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinEventHandle {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(self.raw());
+            }
+        }
+    }
+}
+
+struct DirWatcherHandle {
+    stop_flag: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    stop_event: Option<Arc<WinEventHandle>>,
+}
+
+impl DirWatcherHandle {
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        #[cfg(target_os = "windows")]
+        if let Some(ref ev) = self.stop_event {
+            ev.signal();
+        }
+    }
+}
+
+static ACTIVE_DIR_WATCHERS: OnceLock<Mutex<HashMap<String, DirWatcherHandle>>> = OnceLock::new();
+
+fn dir_watchers() -> &'static Mutex<HashMap<String, DirWatcherHandle>> {
     ACTIVE_DIR_WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -171,7 +227,7 @@ pub fn list_dir_entries(
 
         items.push(DirEntryItem {
             name,
-            path: path.to_string_lossy().to_string(),
+            path: crate::plugin::gateway::strip_windows_verbatim_prefix(&path),
             mime: if is_dir {
                 "inode/directory".to_string()
             } else {
@@ -244,9 +300,26 @@ pub fn start_dir_watcher(
     }
     let key = format!("{plugin_id}:{}", canonical.to_string_lossy());
     let stop_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = dir_watchers().lock() {
-        if let Some(prev) = map.insert(key.clone(), Arc::clone(&stop_flag)) {
-            prev.store(true, Ordering::Release);
+    #[cfg(target_os = "windows")]
+    let stop_event = WinEventHandle::new_manual_reset().map(Arc::new);
+    {
+        let mut map = dir_watchers().lock().map_err(|_| LukitError::StateLock)?;
+        if !map.contains_key(&key) {
+            let plugin_prefix = format!("{plugin_id}:");
+            let current_count = map.keys().filter(|k| k.starts_with(&plugin_prefix)).count();
+            if current_count >= MAX_WATCHERS_PER_PLUGIN {
+                return Err(LukitError::InvalidPluginAction(format!(
+                    "插件 {plugin_id} 同时监听的目录数已达上限（最多 {MAX_WATCHERS_PER_PLUGIN} 个）"
+                )));
+            }
+        }
+        let handle = DirWatcherHandle {
+            stop_flag: Arc::clone(&stop_flag),
+            #[cfg(target_os = "windows")]
+            stop_event: stop_event.clone(),
+        };
+        if let Some(prev) = map.insert(key.clone(), handle) {
+            prev.stop();
         }
     }
 
@@ -278,13 +351,21 @@ pub fn start_dir_watcher(
                     }
                 }
                 let payload = json!({
+                    "protocolVersion": 2,
+                    "type": EVENT_FS_DIR_CHANGED,
                     "pluginId": pid_owned,
-                    "dir": dir_owned.to_string_lossy().to_string(),
+                    "dir": crate::plugin::gateway::strip_windows_verbatim_prefix(&dir_owned),
                     "added": added,
                     "removed": removed,
                     "modified": modified,
                 });
-                let _ = app.emit(EVENT_FS_DIR_CHANGED, payload);
+                let prefix = crate::window::plugin_window_prefix(&pid_owned);
+                for (label, win) in app.webview_windows() {
+                    if label.starts_with(&prefix) {
+                        crate::window::dispatch_plugin_window_message(&win, &payload);
+                    }
+                }
+                crate::window::emit_to_main(&app, EVENT_FS_DIR_CHANGED, payload);
                 *prev = next;
             }
         };
@@ -301,7 +382,9 @@ pub fn start_dir_watcher(
                 FindNextChangeNotification, FILE_NOTIFY_CHANGE_FILE_NAME,
                 FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
             };
-            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            use windows_sys::Win32::System::Threading::{
+                WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+            };
 
             let dir_w: Vec<u16> = OsStr::new(dir_owned.as_os_str())
                 .encode_wide()
@@ -313,13 +396,30 @@ pub fn start_dir_watcher(
             let handle = unsafe { FindFirstChangeNotificationW(dir_w.as_ptr(), 0, filter) };
             if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
                 while !stop_flag.load(Ordering::Acquire) {
-                    let wait = unsafe { WaitForSingleObject(handle, 300) };
+                    let triggered = if let Some(ref ev) = stop_event {
+                        let wait_handles = [handle, ev.raw()];
+                        let wait = unsafe {
+                            WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE)
+                        };
+                        if wait == WAIT_OBJECT_0 + 1 {
+                            break;
+                        }
+                        wait == WAIT_OBJECT_0
+                    } else {
+                        unsafe { WaitForSingleObject(handle, 300) == WAIT_OBJECT_0 }
+                    };
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    if wait == WAIT_OBJECT_0 {
-                        // 200ms 防抖合并连续文件写入/重命名事件
-                        std::thread::sleep(Duration::from_millis(200));
+                    if triggered {
+                        // 200ms 防抖合并连续文件写入/重命名事件，停止事件可 0ms 立即唤醒退出
+                        if let Some(ref ev) = stop_event {
+                            if unsafe { WaitForSingleObject(ev.raw(), 200) } == WAIT_OBJECT_0 {
+                                break;
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
                         if stop_flag.load(Ordering::Acquire) {
                             break;
                         }
@@ -375,12 +475,21 @@ pub fn stop_dir_watcher(plugin_id: &str, dir_path: Option<&str>) -> usize {
         .cloned()
         .collect();
     for k in keys {
-        if let Some(flag) = map.remove(&k) {
-            flag.store(true, Ordering::Release);
+        if let Some(handle) = map.remove(&k) {
+            handle.stop();
             stopped += 1;
         }
     }
     stopped
+}
+
+/// 宿主退出时停止全部目录监听线程
+pub fn stop_all_dir_watchers() {
+    if let Ok(mut map) = dir_watchers().lock() {
+        for (_, handle) in map.drain() {
+            handle.stop();
+        }
+    }
 }
 
 

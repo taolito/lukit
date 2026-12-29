@@ -73,6 +73,14 @@ pub(super) fn build_standalone_init_script(
       accent: accent
     }};
   }}
+  function resolveSelfOrigin() {{
+    try {{
+      var origin = window.location && window.location.origin;
+      return origin && origin !== "null" ? origin : "*";
+    }} catch (_) {{
+      return "*";
+    }}
+  }}
   function publishTheme() {{
     var msg = buildThemeMsg();
     window.__LUKIT_THEME__ = msg;
@@ -80,11 +88,11 @@ pub(super) fn build_standalone_init_script(
       document.documentElement.setAttribute("data-resolved-theme", msg.resolvedTheme);
       document.documentElement.setAttribute("data-material", msg.material);
     }}
-    try {{ window.postMessage(msg, "*"); }} catch (_) {{}}
+    try {{ window.postMessage(msg, resolveSelfOrigin()); }} catch (_) {{}}
   }}
   window.__lukitDispatchHostMessage = function(msg) {{
     if (!msg || typeof msg !== "object") return;
-    try {{ window.postMessage(msg, "*"); }} catch (_) {{}}
+    try {{ window.postMessage(msg, resolveSelfOrigin()); }} catch (_) {{}}
   }};
   window.__lukitApplyTheme = function(next) {{
     if (next && typeof next === "object") {{
@@ -131,7 +139,7 @@ pub(super) fn build_standalone_init_script(
         visible: true,
         pinned: false,
         standalone: true
-      }}, "*");
+      }}, resolveSelfOrigin());
     }} catch (_) {{}}
   }}
   window.__lukitApplyFeature = function(nextFeatureCode, nextParams) {{

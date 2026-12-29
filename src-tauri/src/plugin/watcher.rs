@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 use crate::paths::LukitPaths;
 use crate::plugin::manifest::validate_plugin_id;
@@ -33,6 +33,7 @@ struct FileMetaStamp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalPluginsSnapshot {
     community_stamp: FileMetaStamp,
+    enabled_ids: HashSet<String>,
     plugins: HashMap<String, u64>,
 }
 
@@ -62,22 +63,21 @@ fn file_meta_stamp(path: &Path) -> FileMetaStamp {
 /// 忽略运行期数据目录、临时文件与常见系统/缓存产物，避免插件写入状态或日志时误触发热重载销毁运行时
 fn should_skip_dir_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "blobs"
-            | "data"
-            | "logs"
-            | "log"
-            | "cache"
-            | "tmp"
-            | "temp"
-            | "state"
-            | "runtime"
-            | "node_modules"
-            | ".git"
-    ) || lower.starts_with(".staging-")
-        || lower.starts_with(".backup-")
-        || lower.starts_with(".tmp-")
+    // 任意以 `.` 开头的目录（如 .clipboard-tmp / .staging-* / .backup-* / .tmp-* / .git）均不可经 plugin:// 提供，忽略以免运行期临时文件误触发热重载
+    lower.starts_with('.')
+        || matches!(
+            lower.as_str(),
+            "blobs"
+                | "data"
+                | "logs"
+                | "log"
+                | "cache"
+                | "tmp"
+                | "temp"
+                | "state"
+                | "runtime"
+                | "node_modules"
+        )
 }
 
 fn should_skip_file_name(name: &str) -> bool {
@@ -227,6 +227,10 @@ fn hash_plugin_dir(plugin_dir: &Path) -> u64 {
 
 fn take_snapshot(paths: &LukitPaths) -> LocalPluginsSnapshot {
     let community_stamp = file_meta_stamp(&paths.community_plugins_path());
+    let enabled_ids: HashSet<String> = crate::config::load_enabled_plugins(paths)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut plugins = HashMap::new();
 
     if let Ok(entries) = fs::read_dir(&paths.plugins_dir) {
@@ -250,66 +254,172 @@ fn take_snapshot(paths: &LukitPaths) -> LocalPluginsSnapshot {
 
     LocalPluginsSnapshot {
         community_stamp,
+        enabled_ids,
         plugins,
     }
 }
 
-/// 后台监听 `~/.lukit/plugins/` 与 `~/.lukit/community-plugins.json`，
-/// 支持 `lukit-plugin dev` 本地开发时自动注册到 Lukit 并热重载插件。
-pub fn spawn_local_plugins_watcher(app: AppHandle, paths: LukitPaths) {
-    std::thread::spawn(move || {
-        let mut last = take_snapshot(&paths);
-        loop {
-            std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
-            let current = take_snapshot(&paths);
-            if current == last {
+fn apply_plugins_snapshot_diff(
+    app: &AppHandle,
+    paths: &LukitPaths,
+    last: &mut LocalPluginsSnapshot,
+) {
+    let current = take_snapshot(paths);
+    if current == *last {
+        return;
+    }
+
+    // 短暂防抖，等待开发工具完成多文件同步写入后再触发热重载
+    std::thread::sleep(Duration::from_millis(DEBOUNCE_SETTLE_MS));
+    let settled = take_snapshot(paths);
+
+    let mut changed_ids = Vec::new();
+    let mut removed_ids = Vec::new();
+    let mut invalidate_set: HashSet<String> = HashSet::new();
+
+    for (id, fp) in &settled.plugins {
+        match last.plugins.get(id) {
+            Some(prev_fp) if prev_fp == fp => {}
+            _ => {
+                changed_ids.push(id.clone());
+                invalidate_set.insert(id.clone());
+            }
+        }
+    }
+    for id in last.plugins.keys() {
+        if !settled.plugins.contains_key(id) {
+            removed_ids.push(id.clone());
+            invalidate_set.insert(id.clone());
+        }
+    }
+    let enabled_changed = settled.enabled_ids != last.enabled_ids;
+    if enabled_changed {
+        for disabled_id in last.enabled_ids.difference(&settled.enabled_ids) {
+            invalidate_set.insert(disabled_id.clone());
+        }
+    }
+
+    changed_ids.sort();
+    removed_ids.sort();
+    *last = settled;
+
+    for id in &invalidate_set {
+        crate::window::invalidate_plugin_runtime(app, id);
+    }
+    if let Err(err) = crate::commands::hot_reload_plugins_for_app(app) {
+        eprintln!("[lukit] local plugins watcher hot-reload failed: {err}");
+    }
+    #[cfg(desktop)]
+    if enabled_changed {
+        use tauri::Manager;
+        if let Some(state) = app.try_state::<crate::commands::AppState>() {
+            let cfg_opt = state.config.lock().ok().map(|c| c.clone());
+            if let Some(cfg) = cfg_opt {
+                let _ = crate::commands::reregister_all_shortcuts(app, &cfg);
+            }
+        }
+    }
+
+    crate::window::emit_to_main(
+        app,
+        EVENT_LOCAL_PLUGINS_CHANGED,
+        LocalPluginsChangedEvent {
+            changed_ids,
+            removed_ids,
+        },
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_native_plugins_watcher(app: &AppHandle, paths: &LukitPaths) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE,
+    };
+    use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+
+    let _ = fs::create_dir_all(&paths.plugins_dir);
+    let targets: [(&Path, bool); 2] = [(&paths.plugins_dir, true), (&paths.root, false)];
+    let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_LAST_WRITE
+        | FILE_NOTIFY_CHANGE_SIZE;
+
+    let mut handles: Vec<(HANDLE, bool)> = Vec::with_capacity(2);
+    unsafe {
+        for (dir, recursive) in targets {
+            if !dir.is_dir() {
                 continue;
             }
-
-            // 短暂防抖，等待开发工具完成多文件同步写入后再触发热重载
-            std::thread::sleep(Duration::from_millis(DEBOUNCE_SETTLE_MS));
-            let settled = take_snapshot(&paths);
-
-            let mut changed_ids = Vec::new();
-            let mut removed_ids = Vec::new();
-            let mut invalidate_set: HashSet<String> = HashSet::new();
-
-            for (id, fp) in &settled.plugins {
-                match last.plugins.get(id) {
-                    Some(prev_fp) if prev_fp == fp => {}
-                    _ => {
-                        changed_ids.push(id.clone());
-                        invalidate_set.insert(id.clone());
-                    }
-                }
+            let wide: Vec<u16> = OsStr::new(dir)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let h = FindFirstChangeNotificationW(wide.as_ptr(), if recursive { 1 } else { 0 }, filter);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                handles.push((h, recursive));
             }
-            for id in last.plugins.keys() {
-                if !settled.plugins.contains_key(id) {
-                    removed_ids.push(id.clone());
-                    invalidate_set.insert(id.clone());
-                }
-            }
-
-            changed_ids.sort();
-            removed_ids.sort();
-            last = settled;
-
-            if let Err(err) = crate::commands::hot_reload_plugins_for_app(&app) {
-                eprintln!("[lukit] local plugins watcher hot-reload failed: {err}");
-            }
-            for id in &invalidate_set {
-                crate::window::invalidate_plugin_runtime(&app, id);
-            }
-
-            let _ = app.emit(
-                EVENT_LOCAL_PLUGINS_CHANGED,
-                LocalPluginsChangedEvent {
-                    changed_ids,
-                    removed_ids,
-                },
-            );
         }
-    });
+    }
+    if handles.is_empty() {
+        return false;
+    }
+
+    let raw_handles: Vec<HANDLE> = handles.iter().map(|(h, _)| *h).collect();
+    let mut last = take_snapshot(paths);
+    loop {
+        let wait_res = unsafe {
+            WaitForMultipleObjects(raw_handles.len() as u32, raw_handles.as_ptr(), 0, INFINITE)
+        };
+        let idx = wait_res.wrapping_sub(WAIT_OBJECT_0) as usize;
+        if idx >= handles.len() {
+            break;
+        }
+        unsafe {
+            let _ = FindNextChangeNotification(handles[idx].0);
+        }
+        // `~/.lukit` 根目录同时包含 config.json / clipboard-history.json / app-index.bin；
+        // 根目录事件先 O(1) 比对 community-plugins.json，未变化则立刻跳过，杜绝复制/启动引发全量插件目录遍历
+        let is_plugins_dir = handles[idx].1;
+        if !is_plugins_dir
+            && file_meta_stamp(&paths.community_plugins_path()) == last.community_stamp
+        {
+            continue;
+        }
+        apply_plugins_snapshot_diff(app, paths, &mut last);
+    }
+
+    unsafe {
+        for (h, _) in handles {
+            let _ = FindCloseChangeNotification(h);
+        }
+    }
+    true
+}
+
+/// 后台监听 `~/.lukit/plugins/` 与 `~/.lukit/community-plugins.json`，
+/// Windows 下采用零轮询原生目录变更通知（空闲 0% CPU / 0 磁盘 stat），非 Windows 回退轻量轮询。
+pub fn spawn_local_plugins_watcher(app: AppHandle, paths: LukitPaths) {
+    let _ = std::thread::Builder::new()
+        .name("lukit-plugins-watcher".into())
+        .spawn(move || {
+            #[cfg(target_os = "windows")]
+            {
+                if run_windows_native_plugins_watcher(&app, &paths) {
+                    return;
+                }
+            }
+
+            let mut last = take_snapshot(&paths);
+            loop {
+                std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+                apply_plugins_snapshot_diff(&app, &paths, &mut last);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -340,6 +450,8 @@ mod tests {
         fs::write(base.join("authorized-dirs.json"), b"[]").unwrap();
         fs::create_dir_all(base.join("cache")).unwrap();
         fs::write(base.join("cache/metrics.db"), b"sqlite").unwrap();
+        fs::create_dir_all(base.join(".clipboard-tmp")).unwrap();
+        fs::write(base.join(".clipboard-tmp/shot.png"), b"png").unwrap();
 
         let h1 = hash_plugin_dir(&base);
         assert_eq!(h0, h1, "运行期状态/日志/临时文件不应改变插件代码指纹");

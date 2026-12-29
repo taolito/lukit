@@ -170,7 +170,10 @@ pub fn collect_task_manager_snapshot(
     let frame_stats = crate::plugin::capture_frames::snapshot_plugin_frame_stats();
 
     let mut sidecars_by_plugin: HashMap<String, Vec<TaskManagerSidecarEntry>> = HashMap::new();
+    let mut live_pids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    live_pids.insert(host_pid);
     for (plugin_id, info) in all_sidecars {
+        live_pids.insert(info.pid);
         let (mem, cpu) = sample_process_metrics(info.pid);
         sidecars_by_plugin
             .entry(plugin_id)
@@ -184,6 +187,9 @@ pub fn collect_task_manager_snapshot(
                 restart_policy: info.restart_policy,
                 restart_count: info.restart_count,
             });
+    }
+    if let Ok(mut samples) = cpu_samples().lock() {
+        samples.retain(|pid, _| live_pids.contains(pid));
     }
 
     let mut total_sidecars = 0usize;
@@ -313,19 +319,34 @@ pub fn schedule_autostart_plugins(app: AppHandle) {
         }
         let manifests = scan_installed_manifests(&paths);
         let enabled_ids = load_enabled_plugins(&paths).unwrap_or_default();
-        for manifest in manifests {
-            let is_enabled = enabled_ids.iter().any(|id| id == &manifest.id);
-            if !is_enabled || !autostart_ids.iter().any(|id| id == &manifest.id) {
-                continue;
-            }
+        let mut pending: Vec<(u64, crate::plugin::manifest::PluginManifest)> = manifests
+            .into_iter()
+            .filter(|m| {
+                enabled_ids.iter().any(|id| id == &m.id)
+                    && autostart_ids.iter().any(|id| id == &m.id)
+                    && m.autostart.as_ref().map(|a| a.allow).unwrap_or(false)
+            })
+            .map(|m| {
+                let delay = m
+                    .autostart
+                    .as_ref()
+                    .and_then(|a| a.delay_ms)
+                    .unwrap_or(0)
+                    .min(15_000);
+                (delay, m)
+            })
+            .collect();
+        // 按 delayMs 升序并按相对启动时刻等待差值，避免单个高延迟插件阻塞其他自启动插件
+        pending.sort_by_key(|(delay, _)| *delay);
+        let schedule_start = Instant::now();
+        for (target_delay_ms, manifest) in pending {
             let Some(auto_spec) = manifest.autostart.as_ref() else {
                 continue;
             };
-            if !auto_spec.allow {
-                continue;
-            }
-            if let Some(delay) = auto_spec.delay_ms.filter(|d| *d > 0) {
-                std::thread::sleep(std::time::Duration::from_millis(delay.min(15_000)));
+            let target_delay = std::time::Duration::from_millis(target_delay_ms);
+            let elapsed = schedule_start.elapsed();
+            if target_delay > elapsed {
+                std::thread::sleep(target_delay - elapsed);
             }
             if auto_spec.mode.eq_ignore_ascii_case("sidecar") {
                 if let Some(sc_spec) = manifest.sidecar.as_ref() {
@@ -368,11 +389,20 @@ pub fn schedule_autostart_plugins(app: AppHandle) {
             if let Some(ov) = overrides.get(&fc_key).or_else(|| overrides.get(&manifest.id)) {
                 spec = window::merge_plugin_window_spec(&spec, ov);
             }
+            if !crate::commands::manifest_allows_standalone_window(&manifest, &spec.mode) {
+                continue;
+            }
             let entry = target_page
                 .and_then(|p| p.entry.clone())
                 .or_else(|| spec.entry.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| manifest.entry.clone());
+                .filter(|s| crate::plugin::manifest::is_safe_relative_entry(s))
+                .unwrap_or_else(|| {
+                    if crate::plugin::manifest::is_safe_relative_entry(&manifest.entry) {
+                        manifest.entry.clone()
+                    } else {
+                        "index.html".to_string()
+                    }
+                });
             let has_overlay_perm = manifest.permissions.iter().any(|p| p == "window.overlay");
             let opts = PluginWindowOptions {
                 mode: spec.mode.clone(),

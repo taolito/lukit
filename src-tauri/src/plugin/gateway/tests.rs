@@ -28,11 +28,15 @@ fn test_permission_gateway_allows_and_denies() {
     seed_test_plugin(&paths);
 
     assert!(verify_plugin_permission(&paths, TEST_PLUGIN_ID, "clipboard.read").is_ok());
+    assert!(matches!(
+        verify_plugin_permission(&paths, TEST_PLUGIN_ID, "shell.exec"),
+        Err(LukitError::PermissionDenied { .. })
+    ));
     let denied = dispatch_plugin_action(
         &paths,
         TEST_PLUGIN_ID,
-        "shell.exec",
-        json!({"command": "echo", "args": ["hi"]}),
+        "shell.openExternal",
+        json!({"url": "https://example.com"}),
     );
     assert!(matches!(denied, Err(LukitError::PermissionDenied { .. })));
 
@@ -196,4 +200,20 @@ fn test_write_plugin_blob_bytes_persists_and_tracks_total() {
 
     assert!(write_plugin_blob_bytes(&paths, TEST_PLUGIN_ID, "../escape.png", b"x").is_err());
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_shell_exec_scoped_permission_blocks_path_and_batch_hijack() {
+    let scoped = vec!["shell.exec:git".to_string()];
+    assert!(is_shell_command_allowed(&scoped, "git"));
+    assert!(is_shell_command_allowed(&scoped, "git.exe"));
+    assert!(!is_shell_command_allowed(&scoped, "git.bat"));
+    assert!(!is_shell_command_allowed(&scoped, "git.cmd"));
+    assert!(!is_shell_command_allowed(&scoped, r"C:\evil\blobs\git.bat"));
+    assert!(!is_shell_command_allowed(&scoped, r"C:\evil\blobs\git.exe"));
+    assert!(!is_shell_command_allowed(&scoped, "./git"));
+    assert!(!is_shell_command_allowed(&scoped, "../git"));
+
+    let legacy = vec!["shell.exec".to_string()];
+    assert!(is_shell_command_allowed(&legacy, "git"));
 }

@@ -19,7 +19,7 @@ use crate::window::layout::{
     compute_plugin_window_rect_with_layout, find_cursor_position_from_app, plugin_window_prefix,
     validate_window_mode, PluginWindowInfo, PluginWindowOptions, WindowLayoutSpec,
 };
-use crate::window::{EVENT_PLUGIN_INVALIDATED, EVENT_WINDOW_SHOWN, MAX_WINDOWS_PER_PLUGIN};
+use crate::window::{EVENT_PLUGIN_INVALIDATED, MAX_WINDOWS_PER_PLUGIN};
 
 use super::appearance::{
     apply_window_exclude_from_capture, apply_window_opacity, resolve_owned_plugin_window,
@@ -154,7 +154,6 @@ pub fn open_plugin_window(
                 "window.__lukitApplyFeature && window.__lukitApplyFeature({fc_json}, {params_json});"
             ));
         }
-        let _ = existing.emit_to(&label, EVENT_WINDOW_SHOWN, 0u64);
         emit_plugin_window_lifecycle(&existing, &label, "shown", "open");
         return Ok(snapshot_window_info(&existing, mode));
     }
@@ -264,6 +263,7 @@ pub fn open_plugin_window(
     let logical_w = (width as f64 / safe_scale).max(1.0);
     let logical_h = (height as f64 / safe_scale).max(1.0);
 
+    let nav_plugin_id = plugin_id.to_string();
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
         .title(&title)
         .inner_size(logical_w, logical_h)
@@ -274,6 +274,10 @@ pub fn open_plugin_window(
         .resizable(resizable)
         .shadow(shadow)
         .visible(false)
+        .on_navigation(move |url| {
+            let s = url.as_str();
+            s == "about:blank" || crate::plugin::protocol::is_plugin_origin_url(s, &nav_plugin_id)
+        })
         .initialization_script(&init_script);
     #[cfg(target_os = "windows")]
     {
@@ -317,13 +321,15 @@ pub fn open_plugin_window(
                         p,
                     ) {
                         let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                        let clean_path =
+                            crate::plugin::gateway::strip_windows_verbatim_prefix(&canonical);
                         let is_dir = canonical.is_dir();
                         let dir = if is_dir {
-                            canonical.to_string_lossy().to_string()
+                            clean_path.clone()
                         } else {
                             canonical
                                 .parent()
-                                .map(|parent| parent.to_string_lossy().to_string())
+                                .map(crate::plugin::gateway::strip_windows_verbatim_prefix)
                                 .unwrap_or_default()
                         };
                         let file_url = if is_dir {
@@ -346,7 +352,7 @@ pub fn open_plugin_window(
                             ))
                         };
                         items.push(serde_json::json!({
-                            "path": canonical.to_string_lossy().to_string(),
+                            "path": clean_path,
                             "name": canonical.file_name().and_then(|n| n.to_str()).unwrap_or(""),
                             "isDir": is_dir,
                             "dir": dir,
@@ -356,16 +362,17 @@ pub fn open_plugin_window(
                     }
                 }
                 if !items.is_empty() {
-                    let _ = win_clone.emit(
-                        "lukit://file-drop",
-                        serde_json::json!({
-                            "pluginId": plugin_id_for_drop,
-                            "label": label_for_event,
-                            "x": position.x,
-                            "y": position.y,
-                            "files": items,
-                        }),
-                    );
+                    let drop_payload = serde_json::json!({
+                        "protocolVersion": 2,
+                        "type": "lukit://file-drop",
+                        "pluginId": plugin_id_for_drop,
+                        "label": label_for_event,
+                        "position": { "x": position.x, "y": position.y },
+                        "x": position.x,
+                        "y": position.y,
+                        "files": items,
+                    });
+                    crate::window::dispatch_plugin_window_message(&win_clone, &drop_payload);
                 }
             }
             WindowEvent::Focused(false) => {
@@ -432,6 +439,10 @@ pub fn open_plugin_window(
             }
             WindowEvent::Destroyed => {
                 clear_plugin_window_tracking(&label_for_event);
+                let _ = crate::plugin::gateway::stream::cancel_plugin_window_streams(
+                    &plugin_id_for_drop,
+                    &label_for_event,
+                );
                 let remaining = list_plugin_windows(win_clone.app_handle(), &plugin_id_for_drop)
                     .map(|list| list.len())
                     .unwrap_or(0);
@@ -439,7 +450,14 @@ pub fn open_plugin_window(
                     crate::plugin::gateway::media_scope::clear_plugin_media_scope(
                         &plugin_id_for_drop,
                     );
+                    let _ = crate::plugin::capture_frames::release_capture_frame(
+                        &plugin_id_for_drop,
+                        None,
+                    );
                 }
+                crate::memory::schedule_idle_convergence_after_plugin_destroy(
+                    win_clone.app_handle(),
+                );
             }
             _ => {}
         });
@@ -462,7 +480,6 @@ pub fn open_plugin_window(
         } else {
             show_window_no_activate(&win);
         }
-        let _ = win.emit_to(&label, EVENT_WINDOW_SHOWN, 0u64);
     }
 
     Ok(PluginWindowInfo {
@@ -519,11 +536,18 @@ pub fn close_plugin_windows(
     Ok(closed)
 }
 
-/// 插件安装、覆盖升级、停用或卸载时，销毁该插件已复用的独立窗口并通知主窗口清理 LRU 保活池
+/// 插件安装、覆盖升级、停用、卸载或强制结束时，统一回收该插件全部运行态资源：
+/// 销毁独立窗口、释放零拷贝帧、强杀 Sidecar、清空附件/媒体/目录监听/UI 快照、清理托盘菜单并通知主窗移除 LRU 池
 pub fn invalidate_plugin_runtime(app: &AppHandle, plugin_id: &str) {
     let _ = close_plugin_windows(app, plugin_id, None);
     let _ = crate::plugin::capture_frames::release_capture_frame(plugin_id, None);
     let _ = crate::plugin::sidecar_sessions::kill_sidecar_sessions(plugin_id, None);
+    let _ = crate::plugin::gateway::stream::cancel_plugin_streams(plugin_id);
+    crate::search::inline_index::evict_plugin_inline_index(plugin_id);
+    crate::search::inline_index::shutdown_inline_sidecar_for_plugin(plugin_id);
+    crate::plugin::gateway::clear_plugin_attachment_scope(plugin_id);
+    crate::plugin::gateway::clear_plugin_save_targets(plugin_id);
+    crate::plugin::gateway::media_scope::clear_plugin_media_scope(plugin_id);
     crate::plugin::plugin_tray::clear_plugin_tray_menu(app, plugin_id);
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.emit_to(main.label(), EVENT_PLUGIN_INVALIDATED, plugin_id);
@@ -633,9 +657,35 @@ pub fn toggle_plugin_window_for_manifest(
     feature_code: Option<&str>,
     spec: &PluginWindowSpec,
 ) -> LukitResult<bool> {
+    toggle_plugin_window_for_manifest_with_params(app, manifest, feature_code, spec, None)
+}
+
+/// 由统一直达入口或行内预览触发：支持在切换/复用独立窗口时透传上下文 `params`
+pub fn toggle_plugin_window_for_manifest_with_params(
+    app: &AppHandle,
+    manifest: &PluginManifest,
+    feature_code: Option<&str>,
+    spec: &PluginWindowSpec,
+    params: Option<serde_json::Value>,
+) -> LukitResult<bool> {
     let clean_feature = feature_code.map(str::trim).filter(|s| !s.is_empty());
     let target_label = build_plugin_window_label(&manifest.id, clean_feature);
     let mode = validate_window_mode(&spec.mode)?;
+    if !crate::commands::manifest_allows_standalone_window(manifest, mode) {
+        return Err(LukitError::PermissionDenied {
+            plugin_id: manifest.id.clone(),
+            permission: if mode == "fullscreen-overlay" {
+                "window.overlay".to_string()
+            } else {
+                "window.create".to_string()
+            },
+        });
+    }
+    let has_overlay_perm = manifest.permissions.iter().any(|p| p == "window.overlay");
+    let perf_profile = crate::memory::WindowPerformanceProfile::resolve(
+        spec.performance_profile.as_deref(),
+        mode,
+    );
     let reusable = spec
         .reusable
         .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
@@ -655,6 +705,7 @@ pub fn toggle_plugin_window_for_manifest(
                 let _ = set_plugin_window_pinned(app, &manifest.id, Some(&target_label), false);
                 emit_plugin_window_lifecycle(&existing, &target_label, "hidden", "toggle");
                 let _ = existing.hide();
+                crate::memory::on_plugin_window_hidden(app, &target_label);
             } else {
                 let _ = existing.close();
             }
@@ -686,22 +737,36 @@ pub fn toggle_plugin_window_for_manifest(
             );
             apply_window_physical_bounds(&existing, x, y, width, height);
         }
-        if let Some(exclude) = spec.exclude_from_capture {
-            let _ = apply_window_exclude_from_capture(&existing, exclude);
-        }
-        if let Some(ignore) = spec.ignore_cursor_events {
-            let _ = existing.set_ignore_cursor_events(ignore);
+        if has_overlay_perm {
+            if let Some(exclude) = spec.exclude_from_capture {
+                let _ = apply_window_exclude_from_capture(&existing, exclude);
+            }
+            if let Some(ignore) = spec.ignore_cursor_events {
+                let _ = existing.set_ignore_cursor_events(ignore);
+            }
         }
         if let Some(opacity) = spec.opacity {
             let _ = apply_window_opacity(&existing, opacity);
         }
+        crate::memory::on_plugin_window_shown(&existing, &target_label, Some(perf_profile));
         mark_plugin_window_shown(&target_label, PLUGIN_WARM_BLUR_GRACE_MS);
         if spec.focus.unwrap_or(true) {
             force_activate_window(&existing);
         } else {
             show_window_no_activate(&existing);
         }
-        let _ = existing.emit_to(&target_label, EVENT_WINDOW_SHOWN, 0u64);
+        if clean_feature.is_some() || params.is_some() {
+            let fc_json = clean_feature
+                .and_then(|fc| serde_json::to_string(fc).ok())
+                .unwrap_or_else(|| "null".to_string());
+            let params_json = params
+                .as_ref()
+                .and_then(|p| serde_json::to_string(p).ok())
+                .unwrap_or_else(|| "null".to_string());
+            let _ = existing.eval(&format!(
+                "window.__lukitApplyFeature && window.__lukitApplyFeature({fc_json}, {params_json});"
+            ));
+        }
         emit_plugin_window_lifecycle(&existing, &target_label, "shown", "toggle");
         return Ok(true);
     }
@@ -709,9 +774,11 @@ pub fn toggle_plugin_window_for_manifest(
     let entry = spec
         .entry
         .clone()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| crate::plugin::manifest::is_safe_relative_entry(s))
         .unwrap_or_else(|| {
-            if manifest.entry.ends_with(".html") {
+            if manifest.entry.ends_with(".html")
+                && crate::plugin::manifest::is_safe_relative_entry(&manifest.entry)
+            {
                 manifest.entry.clone()
             } else {
                 "index.html".to_string()
@@ -747,16 +814,24 @@ pub fn toggle_plugin_window_for_manifest(
         reusable: spec.reusable,
         shadow: spec.shadow,
         focus: spec.focus,
-        exclude_from_capture: spec.exclude_from_capture,
-        ignore_cursor_events: spec.ignore_cursor_events,
+        exclude_from_capture: if has_overlay_perm {
+            spec.exclude_from_capture
+        } else {
+            None
+        },
+        ignore_cursor_events: if has_overlay_perm {
+            spec.ignore_cursor_events
+        } else {
+            None
+        },
         opacity: spec.opacity,
-        max_windows: Some(if manifest.permissions.iter().any(|p| p == "window.overlay") {
+        max_windows: Some(if has_overlay_perm {
             crate::window::MAX_OVERLAY_WINDOWS_PER_PLUGIN
         } else {
             MAX_WINDOWS_PER_PLUGIN
         }),
         performance_profile: spec.performance_profile.clone(),
-        params: None,
+        params,
         silent_prewarm: false,
     };
 

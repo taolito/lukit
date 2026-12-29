@@ -169,6 +169,15 @@ fn thumb_cache() -> &'static Mutex<ThumbLruCache> {
 
 
 
+/// 宿主深度空闲时清空全部缩略图内存缓存（最高 24 MiB）以归还物理内存
+pub fn clear_all_thumb_cache() {
+    if let Ok(mut cache) = thumb_cache().lock() {
+        cache.map.clear();
+        cache.order.clear();
+        cache.total_bytes = 0;
+    }
+}
+
 pub(super) fn clear_thumb_cache_for_plugin(plugin_id: &str) {
     let prefix = format!("{plugin_id}|");
     if let Ok(mut cache) = thumb_cache().lock() {
@@ -246,7 +255,7 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
 }
 
 pub fn build_media_file_url(plugin_id: &str, token: &str, path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let raw = crate::plugin::gateway::strip_windows_verbatim_prefix(path);
     let enc_plugin = percent_encode_component(plugin_id);
     let enc_tok = percent_encode_component(token);
     let enc_path = percent_encode_component(&raw);
@@ -258,7 +267,7 @@ pub fn build_media_file_url(plugin_id: &str, token: &str, path: &Path) -> String
 }
 
 pub fn build_media_thumb_url(plugin_id: &str, token: &str, path: &Path, max_width: u32) -> String {
-    let raw = path.to_string_lossy();
+    let raw = crate::plugin::gateway::strip_windows_verbatim_prefix(path);
     let enc_plugin = percent_encode_component(plugin_id);
     let enc_tok = percent_encode_component(token);
     let enc_path = percent_encode_component(&raw);
@@ -452,8 +461,11 @@ fn build_lukit_media_response(uri: &str, range_header: Option<&str>) -> Response
             }
         }
 
-        // 兜底直接返回原文件
-        return serve_file_bytes(&canonical, &ext, file_size, None);
+        // 仅对体积可控的 WebView 原生图片兜底透传，防止超大或非图片文件被打爆内存
+        if is_webview_native && file_size <= 2 * 1024 * 1024 {
+            return serve_file_bytes(&canonical, &ext, file_size, None);
+        }
+        return error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "thumbnail unavailable");
     }
 
     // `/file`: 对于 WebView2 不原生支持的格式（如 HEIC/TIFF/RAW/DNG 等），尝试在宿主侧解码为 PNG 透明直出
@@ -462,6 +474,7 @@ fn build_lukit_media_response(uri: &str, range_header: Option<&str>) -> Response
         "heic" | "heif" | "tif" | "tiff" | "dng" | "cr2" | "nef" | "arw" | "raf" | "orf" | "rw2" | "jxr" | "wdp" | "dds"
     );
     if needs_host_transcode {
+        let _decode_permit = decode_semaphore().acquire();
         if let Ok((w, h, rgba)) = crate::plugin::gateway::system_io::decode_image_file_to_rgba(&canonical) {
             if let Ok(png_bytes) = crate::plugin::gateway::system_io::rgba_to_png_bytes_with_compression(
                 w,
@@ -498,27 +511,39 @@ fn serve_file_bytes(
     };
 
     if let Some(range) = range_header {
-        if let Some((start, end)) = parse_byte_range(range, file_size) {
-            let len = end - start + 1;
-            if len <= MAX_MEDIA_RANGE_BYTES && file.seek(SeekFrom::Start(start)).is_ok() {
-                let mut buf = vec![0u8; len as usize];
-                if file.read_exact(&mut buf).is_ok() {
-                    return Response::builder()
-                        .status(StatusCode::PARTIAL_CONTENT)
-                        .header(header::CONTENT_TYPE, mime)
-                        .header(header::ACCEPT_RANGES, "bytes")
-                        .header(header::CONTENT_LENGTH, len.to_string())
-                        .header(
-                            header::CONTENT_RANGE,
-                            format!("bytes {start}-{end}/{file_size}"),
-                        )
-                        .header(header::CACHE_CONTROL, "private, max-age=60")
-                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                        .body(buf)
-                        .unwrap_or_else(|_| Response::new(Vec::new()));
-                }
-            }
+        let Some((start, end)) = parse_byte_range(range, file_size) else {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(b"range not satisfiable".to_vec())
+                .unwrap_or_else(|_| Response::new(Vec::new()));
+        };
+        let len = end - start + 1;
+        if len > MAX_MEDIA_RANGE_BYTES {
+            return error_response(StatusCode::PAYLOAD_TOO_LARGE, "range too large");
         }
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "seek failed");
+        }
+        let mut buf = vec![0u8; len as usize];
+        if file.read_exact(&mut buf).is_err() {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "read failed");
+        }
+        return Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{file_size}"),
+            )
+            .header(header::CACHE_CONTROL, "private, max-age=60")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(buf)
+            .unwrap_or_else(|_| Response::new(Vec::new()));
     }
 
     let mut buf = Vec::with_capacity(file_size.min(8 * 1024 * 1024) as usize);

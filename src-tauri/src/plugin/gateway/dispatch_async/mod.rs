@@ -1,11 +1,14 @@
 mod clipboard;
 mod fs;
 mod media_fs;
+mod runtime;
 mod screen_ocr;
 mod selection;
 mod shortcuts_tray;
 mod sidecar;
 mod window;
+
+pub(crate) use sidecar::invoke_oneshot_sidecar_rpc;
 
 use serde_json::Value;
 use tauri::AppHandle;
@@ -15,8 +18,10 @@ use crate::error::LukitResult;
 use crate::paths::LukitPaths;
 
 use super::dispatch_sync::dispatch_plugin_action;
-use super::http::handle_http_fetch;
+use super::http::{handle_http_fetch, handle_http_fetch_stream};
 use super::notification::handle_notification_send;
+use super::stream;
+use super::load_enabled_manifest;
 
 /// 异步统一入口：按能力域路由至各子处理器，未命中则回退同步网关
 pub async fn dispatch_plugin_action_async(
@@ -24,11 +29,30 @@ pub async fn dispatch_plugin_action_async(
     paths: &LukitPaths,
     history: &ClipboardHistoryStore,
     plugin_id: &str,
+    source_window_label: &str,
     action: &str,
     payload: Value,
 ) -> LukitResult<Value> {
     match action {
         "http.fetch" => handle_http_fetch(paths, plugin_id, payload).await,
+        "http.fetchStream" => {
+            handle_http_fetch_stream(app, paths, plugin_id, source_window_label, payload).await
+        }
+        "stream.cancel" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let stream_id = payload
+                .get("streamId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    crate::error::LukitError::InvalidPluginAction(
+                        "stream.cancel 缺少非空字符串参数 streamId".into(),
+                    )
+                })?;
+            let cancelled = stream::cancel_stream(plugin_id, stream_id);
+            Ok(serde_json::json!({ "ok": true, "cancelled": cancelled }))
+        }
         "notification.send" => handle_notification_send(paths, plugin_id, payload, true).await,
         "ui.notify" => handle_notification_send(paths, plugin_id, payload, false).await,
         "window.open"
@@ -58,8 +82,11 @@ pub async fn dispatch_plugin_action_async(
         | "window.isMaximized"
         | "window.minimize"
         | "window.setTitle"
+        | "host.handoff"
         | "theme.get" => window::handle(app, paths, plugin_id, action, payload).await,
-        "shortcuts.list"
+        "host.getCapabilities"
+        | "secrets.requestInput"
+        | "shortcuts.list"
         | "shortcuts.bind"
         | "shortcuts.unbind"
         | "screen.listDisplays"
@@ -101,6 +128,12 @@ pub async fn dispatch_plugin_action_async(
         | "ocr.getCapabilities"
         | "ocr.recognize"
         | "input.sendWheel" => screen_ocr::handle(app, paths, plugin_id, action, payload).await,
+        "runtime.listCapabilities"
+        | "runtime.getStatus"
+        | "runtime.invoke"
+        | "runtime.invokeStream" => {
+            runtime::handle(app, paths, plugin_id, source_window_label, action, payload).await
+        }
         "dialog.pickSavePath"
         | "dialog.writeSaveTarget"
         | "dialog.saveFile"
@@ -129,9 +162,13 @@ pub async fn dispatch_plugin_action_async(
         | "fileAssociations.openDefaultApps" => {
             media_fs::handle(app, paths, plugin_id, action, payload).await
         }
-        "sidecar.spawn" | "sidecar.ensure" | "sidecar.send" | "sidecar.kill" | "sidecar.list" => {
-            sidecar::handle(app, paths, plugin_id, action, payload).await
-        }
+        "sidecar.spawn"
+        | "sidecar.ensure"
+        | "sidecar.send"
+        | "sidecar.kill"
+        | "sidecar.list"
+        | "sidecar.invoke"
+        | "shell.exec" => sidecar::handle(app, paths, plugin_id, action, payload).await,
         _ => dispatch_plugin_action(paths, plugin_id, action, payload),
     }
 }

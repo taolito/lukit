@@ -4,8 +4,8 @@ use crate::error::{LukitError, LukitResult};
 
 use super::loader::{resolve_plugin_asset_url, validate_plugin_id};
 use super::schema::{
-    InstalledPluginFeatureSummary, InstalledPluginPageSummary, InstalledPluginSummary,
-    PluginManifest, PluginPageDeclaration, PluginPageShortcutSpec,
+    normalize_plugin_lifecycle, InstalledPluginFeatureSummary, InstalledPluginPageSummary,
+    InstalledPluginSummary, PluginManifest, PluginPageDeclaration, PluginPageShortcutSpec,
 };
 
 pub fn normalize_shortcut_open_mode(raw: Option<&str>) -> Option<&'static str> {
@@ -64,7 +64,7 @@ pub fn parse_shortcut_target(target: &str) -> (&str, Option<&str>) {
     (pid, fc)
 }
 
-fn is_safe_relative_entry(raw: &str) -> bool {
+pub fn is_safe_relative_entry(raw: &str) -> bool {
     let trimmed = raw.trim();
     !trimmed.is_empty()
         && !trimmed.contains("..")
@@ -338,6 +338,18 @@ pub fn build_installed_summary(
                 file_cmds: f.file_cmds.clone(),
                 image_cmd: f.image_cmd,
                 window_mode: f.window_mode.clone(),
+                entry_mode: f
+                    .entry_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase()),
+                window_page_id: f
+                    .window_page_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 suggested_shortcut: f.suggested_shortcut.clone(),
                 bound_shortcut: plugin_shortcuts
                     .get(&key_win)
@@ -387,6 +399,11 @@ pub fn build_installed_summary(
         bound_shortcut,
         features,
         pages,
+        lifecycle: Some(normalize_plugin_lifecycle(m.lifecycle.as_deref()).to_string()),
+        min_host_version: m
+            .min_host_version
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
     }
 }
 

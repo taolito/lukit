@@ -12,11 +12,5 @@
       "https://plugin.localhost/*"
     ]
   },
-  "permissions": [
-    "core:default",
-    "core:window:allow-close",
-    "core:window:allow-hide",
-    "core:window:allow-set-focus",
-    "core:window:allow-start-dragging"
-  ]
+  "permissions": []
 }

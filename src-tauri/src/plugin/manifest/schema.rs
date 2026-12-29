@@ -98,6 +98,44 @@ pub struct PluginFileMatchRule {
     pub max_length: Option<usize>,
 }
 
+/// 无头功能直执行声明（entryMode="headless" 时跳过 WebView/iframe，直接执行一次性 Sidecar RPC 并可选复制结果）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHeadlessActionSpec {
+    /// 目标 Sidecar JSON-RPC 方法名
+    pub sidecar_method: String,
+    /// 透传给 Sidecar 的静态参数对象
+    #[serde(default)]
+    pub params: serde_json::Value,
+    /// 可选：从返回结果中提取指定字段（传 "." 表示根字符串）写入系统剪贴板
+    #[serde(default)]
+    pub copy_field: Option<String>,
+}
+
+/// 0-WebView 插件自定义搜索行内预览声明（Kind A 本地索引 / Kind B 无头 Sidecar 实时求值）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInlineProviderSpec {
+    /// "index" | "sidecar"
+    pub kind: String,
+    /// kind="sidecar" 时的 JSON-RPC 方法名
+    #[serde(default)]
+    pub sidecar_method: Option<String>,
+    /// 触发门控："regex" | "prefix" | "over"（缺省时有 regexCmds 用 regex，否则用 prefix）
+    #[serde(default)]
+    pub trigger: Option<String>,
+    #[serde(default)]
+    pub min_query_len: Option<usize>,
+    #[serde(default)]
+    pub debounce_ms: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_items: Option<usize>,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginFeature {
@@ -124,6 +162,18 @@ pub struct PluginFeature {
     /// 功能级独立窗口配置（若设置，则优先于插件级 windowMode）
     #[serde(default)]
     pub window_mode: Option<PluginWindowSpec>,
+    /// 入口承载模式："inline"（默认内嵌）| "window"（直开独立窗口）| "headless"（0-WebView 无头直执行）
+    #[serde(default)]
+    pub entry_mode: Option<String>,
+    /// 关联的声明式独立窗口页面 ID（对应 manifest.pages 中 kind="window" 的条目）
+    #[serde(default)]
+    pub window_page_id: Option<String>,
+    /// 无头动作声明（配合 entryMode="headless" 使用）
+    #[serde(default)]
+    pub headless_action: Option<PluginHeadlessActionSpec>,
+    /// 0-WebView 搜索行内预览提供器声明
+    #[serde(default)]
+    pub inline_provider: Option<PluginInlineProviderSpec>,
     /// 功能级推荐全局快捷键（如 "Ctrl+Shift+V"）
     #[serde(default)]
     pub suggested_shortcut: Option<String>,
@@ -448,6 +498,10 @@ pub struct PluginManifest {
     #[serde(default)]
     pub window_mode: Option<PluginWindowSpec>,
     #[serde(default)]
+    pub entry_mode: Option<String>,
+    #[serde(default)]
+    pub window_page_id: Option<String>,
+    #[serde(default)]
     pub suggested_shortcut: Option<String>,
     /// 插件自定义设置页面入口 HTML（如 "settings.html"，可在插件详情中点击打开）
     #[serde(default, alias = "settingsPage", alias = "settingsMain")]
@@ -473,9 +527,23 @@ pub struct PluginManifest {
     /// 携带剪贴板附件进入插件时是否自动预填顶部搜索框："none"（默认）| "text" | "all"
     #[serde(default)]
     pub seed_input_from_attachment: Option<String>,
+    /// 插件内嵌生命周期策略："warm"（默认，短时 LRU 保活且隐藏闲置超时后自动卸载）| "ephemeral"（用完即走，退出即卸载 iframe）
+    #[serde(default)]
+    pub lifecycle: Option<String>,
+    /// 插件声明要求的最低 Lukit 宿主版本号（如 "0.2.56"，供商店兼容性提示与安装校验）
+    #[serde(default)]
+    pub min_host_version: Option<String>,
     /// 可选：声明插件可接管的系统文件关联（支持外部双击/“打开方式”直达独立窗口）
     #[serde(default)]
     pub file_associations: Vec<PluginFileAssociation>,
+}
+
+/// 规范化插件内嵌生命周期策略（默认 "warm"）
+pub fn normalize_plugin_lifecycle(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("ephemeral") | Some("oneshot") | Some("disposable") => "ephemeral",
+        _ => "warm",
+    }
 }
 
 /// 插件声明的系统文件关联条目（可用于 Windows HKCU 默认打开方式注册）
@@ -535,6 +603,10 @@ pub struct InstalledPluginFeatureSummary {
     #[serde(default)]
     pub window_mode: Option<PluginWindowSpec>,
     #[serde(default)]
+    pub entry_mode: Option<String>,
+    #[serde(default)]
+    pub window_page_id: Option<String>,
+    #[serde(default)]
     pub suggested_shortcut: Option<String>,
     #[serde(default)]
     pub bound_shortcut: Option<String>,
@@ -568,4 +640,8 @@ pub struct InstalledPluginSummary {
     pub bound_shortcut: Option<String>,
     pub features: Vec<InstalledPluginFeatureSummary>,
     pub pages: Vec<InstalledPluginPageSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_host_version: Option<String>,
 }

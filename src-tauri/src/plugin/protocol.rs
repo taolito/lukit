@@ -8,6 +8,7 @@ use tauri::http::{header, Response, StatusCode};
 
 const MAX_CACHED_ASSET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHED_ASSET_ENTRIES: usize = 256;
+const MAX_ASSET_CACHE_TOTAL_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Clone)]
 struct CachedAsset {
@@ -17,17 +18,31 @@ struct CachedAsset {
     mtime: Option<SystemTime>,
 }
 
-static ASSET_CACHE: OnceLock<RwLock<HashMap<(PathBuf, String, String), CachedAsset>>> =
-    OnceLock::new();
+#[derive(Default)]
+struct AssetCacheState {
+    entries: HashMap<(PathBuf, String, String), CachedAsset>,
+    total_bytes: usize,
+}
 
-fn asset_cache() -> &'static RwLock<HashMap<(PathBuf, String, String), CachedAsset>> {
-    ASSET_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+static ASSET_CACHE: OnceLock<RwLock<AssetCacheState>> = OnceLock::new();
+
+fn asset_cache() -> &'static RwLock<AssetCacheState> {
+    ASSET_CACHE.get_or_init(|| RwLock::new(AssetCacheState::default()))
 }
 
 /// 当插件安装、升级、卸载或启停时清理对应数据目录的静态资源内存缓存
 pub fn invalidate_asset_cache(paths: &LukitPaths) {
     if let Ok(mut guard) = asset_cache().write() {
-        guard.retain(|(root, _, _), _| root != &paths.root);
+        guard.entries.retain(|(root, _, _), _| root != &paths.root);
+        guard.total_bytes = guard.entries.values().map(|v| v.bytes.len()).sum();
+    }
+}
+
+/// 宿主深度空闲时主动清空全部静态资源内存缓存以归还物理内存
+pub fn clear_asset_cache() {
+    if let Ok(mut guard) = asset_cache().write() {
+        guard.entries.clear();
+        guard.total_bytes = 0;
     }
 }
 
@@ -49,7 +64,17 @@ pub fn build_plugin_entry_url(plugin_id: &str, entry_file: &str) -> String {
 }
 
 /// 解析 plugin://<plugin-id>/<path> 请求并返回带 CSP 隔离头的响应
+#[cfg(test)]
 pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>> {
+    handle_plugin_request_with_referer(paths, uri, None)
+}
+
+/// 解析 plugin://<plugin-id>/<path> 请求，并基于 Referer 阻断 Windows 同源下的跨插件静态资源与截屏帧嗅探
+pub fn handle_plugin_request_with_referer(
+    paths: &LukitPaths,
+    uri: &str,
+    referer: Option<&str>,
+) -> Response<Vec<u8>> {
     let Some((plugin_id, rel_path)) = parse_plugin_uri(uri) else {
         return text_response(StatusCode::BAD_REQUEST, "Invalid plugin URI");
     };
@@ -58,11 +83,23 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
         return text_response(StatusCode::BAD_REQUEST, "Invalid plugin id");
     }
 
+    // 跨插件来源隔离：若 Referer 指向插件协议且归属不同 pluginId，严禁访问另一插件的截屏帧或任意包内资源
+    if let Some(ref_uri) = referer.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((ref_plugin_id, _)) = parse_plugin_uri(ref_uri) {
+            if ref_plugin_id != plugin_id {
+                return text_response(
+                    StatusCode::FORBIDDEN,
+                    "Cross-plugin resource access denied",
+                );
+            }
+        }
+    }
+
     if !is_plugin_enabled_cached(paths, &plugin_id) {
         return text_response(StatusCode::FORBIDDEN, "Plugin is not enabled");
     }
 
-    // 内存级零拷贝截屏帧通道：plugin://<id>/_capture/<frameId>（严格按 plugin_id 隔离）
+    // 内存级零拷贝截屏帧通道：plugin://<id>/_capture/<frameId>（严格按 plugin_id 隔离 + 128-bit 随机 ID）
     if let Some(frame_id) = rel_path.strip_prefix("_capture/") {
         if frame_id.is_empty() || frame_id.contains('/') || frame_id.contains("..") {
             return text_response(StatusCode::BAD_REQUEST, "Invalid capture frame id");
@@ -72,7 +109,6 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, frame.mime)
                 .header(header::CACHE_CONTROL, "no-store")
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                 .header(
                     "Access-Control-Expose-Headers",
                     "X-Lukit-Width, X-Lukit-Height, X-Lukit-Format",
@@ -89,7 +125,7 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
 
     let cache_key = (paths.root.clone(), plugin_id.clone(), rel_path.clone());
     if let Ok(guard) = asset_cache().read() {
-        if let Some(cached) = guard.get(&cache_key) {
+        if let Some(cached) = guard.entries.get(&cache_key) {
             let current_mtime = fs::metadata(&cached.path).and_then(|m| m.modified()).ok();
             if current_mtime.is_some() && current_mtime == cached.mtime {
                 return build_asset_response(cached.mime, cached.bytes.clone());
@@ -107,10 +143,14 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
             if bytes.len() <= MAX_CACHED_ASSET_BYTES {
                 let mtime = fs::metadata(&target_file).and_then(|m| m.modified()).ok();
                 if let Ok(mut guard) = asset_cache().write() {
-                    if guard.len() >= MAX_CACHED_ASSET_ENTRIES {
-                        guard.clear();
+                    if guard.entries.len() >= MAX_CACHED_ASSET_ENTRIES
+                        || guard.total_bytes.saturating_add(bytes.len()) > MAX_ASSET_CACHE_TOTAL_BYTES
+                    {
+                        guard.entries.clear();
+                        guard.total_bytes = 0;
                     }
-                    guard.insert(
+                    let incoming = bytes.len();
+                    if let Some(prev) = guard.entries.insert(
                         cache_key,
                         CachedAsset {
                             path: target_file,
@@ -118,7 +158,10 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
                             mime,
                             mtime,
                         },
-                    );
+                    ) {
+                        guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes.len());
+                    }
+                    guard.total_bytes = guard.total_bytes.saturating_add(incoming);
                 }
             }
             build_asset_response(mime, bytes)
@@ -130,8 +173,9 @@ pub fn handle_plugin_request(paths: &LukitPaths, uri: &str) -> Response<Vec<u8>>
 const IFRAME_ESCAPE_FORWARDER_SCRIPT: &str = r#"<script>(function(){if(window.__lukitEscBridge)return;window.__lukitEscBridge=1;if(window.parent&&window.parent!==window){window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing){window.parent.postMessage({protocolVersion:2,type:'lukit:escape'},'*');}},false);}})();</script>"#;
 
 fn inject_iframe_escape_forwarder(bytes: Vec<u8>) -> Vec<u8> {
-    let Ok(html) = String::from_utf8(bytes) else {
-        return Vec::new();
+    let html = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => return err.into_bytes(),
     };
     if html.contains("__lukitEscBridge") {
         return html.into_bytes();
@@ -175,10 +219,22 @@ fn build_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response<Vec<u8>>
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::CONTENT_SECURITY_POLICY, PLUGIN_CONTENT_SECURITY_POLICY)
         .body(body)
         .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+/// 校验给定 URL 是否属于指定插件的 `plugin://` / `http://plugin.localhost/<plugin_id>/` 源，
+/// 供独立插件窗口 `on_navigation` 与 IPC 网关纵深校验，防止外站页面继承插件权限。
+pub fn is_plugin_origin_url(uri: &str, expected_plugin_id: &str) -> bool {
+    parse_plugin_uri(uri)
+        .map(|(pid, _)| pid == expected_plugin_id)
+        .unwrap_or(false)
+}
+
+/// 判断给定 URL 是否来自任意插件协议源（供 storemedia 等宿主专用协议拒绝插件跨源访问）
+pub fn is_any_plugin_origin_url(uri: &str) -> bool {
+    parse_plugin_uri(uri).is_some()
 }
 
 fn parse_plugin_uri(uri: &str) -> Option<(String, String)> {
@@ -202,18 +258,75 @@ fn parse_plugin_uri(uri: &str) -> Option<(String, String)> {
     Some((plugin_id, rel.to_string()))
 }
 
+/// 严禁经由 `plugin://` 静态资产协议直接读取插件私有持久化数据、授权目录表或原生二进制目录，
+/// 防止 Windows 同源下配合 `referrerPolicy: "no-referrer"` 绕过权限网关窃取其他插件数据。
+fn is_forbidden_plugin_asset_path(rel: &Path) -> bool {
+    let mut parts = rel.components().filter_map(|c| match c {
+        Component::Normal(s) => s.to_str(),
+        _ => None,
+    });
+    let Some(first) = parts.next() else {
+        return true;
+    };
+    let first_lower = first.to_ascii_lowercase();
+    if first_lower.starts_with('.') {
+        return true;
+    }
+    if matches!(
+        first_lower.as_str(),
+        "data.json"
+            | "sync-data.json"
+            | "authorized-dirs.json"
+            | "secrets.vault.json"
+            | "inline-index.json"
+            | "blobs"
+            | "bin"
+            | "data"
+            | "logs"
+            | "log"
+            | "cache"
+            | "tmp"
+            | "temp"
+            | "state"
+            | "runtime"
+    ) {
+        return true;
+    }
+    for seg in parts {
+        if seg.starts_with('.') {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_safe_asset_path(plugin_root: &Path, rel_path: &str) -> Option<PathBuf> {
     let rel = Path::new(rel_path);
     for comp in rel.components() {
         match comp {
-            Component::Normal(_) => {}
+            Component::Normal(seg) => {
+                #[cfg(target_os = "windows")]
+                if seg.to_string_lossy().contains(':') {
+                    return None;
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = seg;
+            }
             _ => return None,
         }
+    }
+    if is_forbidden_plugin_asset_path(rel) {
+        return None;
     }
 
     let canonical_root = fs::canonicalize(plugin_root).ok()?;
     let candidate = fs::canonicalize(canonical_root.join(rel)).ok()?;
     if !candidate.starts_with(&canonical_root) || !candidate.is_file() {
+        return None;
+    }
+    // 规范化后再复核一次禁用路径：彻底拦截 Windows 尾部点/空格（如 data.json.）、8.3 短名及符号链接绕过
+    let canonical_rel = candidate.strip_prefix(&canonical_root).ok()?;
+    if is_forbidden_plugin_asset_path(canonical_rel) {
         return None;
     }
     Some(candidate)
@@ -286,6 +399,67 @@ mod tests {
             &format!("plugin://{plugin_id}/../config.json"),
         );
         assert_eq!(escape_resp.status(), StatusCode::FORBIDDEN);
+
+        // 跨插件 Referer 必须被阻断（防止 Windows 同源下插件 A 窃取插件 B 的静态资源或截屏帧）
+        let cross_resp = handle_plugin_request_with_referer(
+            &paths,
+            &format!("http://plugin.localhost/{plugin_id}/index.html"),
+            Some("http://plugin.localhost/other-plugin/index.html"),
+        );
+        assert_eq!(cross_resp.status(), StatusCode::FORBIDDEN);
+
+        let same_resp = handle_plugin_request_with_referer(
+            &paths,
+            &format!("http://plugin.localhost/{plugin_id}/index.html"),
+            Some(&format!("http://plugin.localhost/{plugin_id}/sub.html")),
+        );
+        assert_eq!(same_resp.status(), StatusCode::OK);
+
+        // 即使不带 Referer（no-referrer），也不得通过 plugin:// 读取私有持久化文件或 blobs/bin 目录
+        fs::write(plugin_dir.join("data.json"), r#"{"secret":"private"}"#).unwrap();
+        fs::write(plugin_dir.join("sync-data.json"), r#"{"token":"x"}"#).unwrap();
+        fs::create_dir_all(plugin_dir.join("blobs")).unwrap();
+        fs::write(plugin_dir.join("blobs/a.bin"), b"raw").unwrap();
+        for forbidden in ["data.json", "sync-data.json", "blobs/a.bin"] {
+            let r = handle_plugin_request(
+                &paths,
+                &format!("http://plugin.localhost/{plugin_id}/{forbidden}"),
+            );
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "must block {forbidden}");
+        }
+        #[cfg(target_os = "windows")]
+        for win_bypass in [
+            "data.json.",
+            "data.json ",
+            "sync-data.json.",
+            "blobs./a.bin",
+            "index.html:stream",
+        ] {
+            let r = handle_plugin_request(
+                &paths,
+                &format!("http://plugin.localhost/{plugin_id}/{win_bypass}"),
+            );
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "must block Windows canonicalization alias {win_bypass}"
+            );
+        }
+
+        // 独立窗口导航/URL 归属校验：仅放行同插件源，阻断跨插件和外部 URL
+        assert!(is_plugin_origin_url(
+            &format!("http://plugin.localhost/{plugin_id}/index.html"),
+            plugin_id
+        ));
+        assert!(is_plugin_origin_url(
+            &format!("plugin://localhost/{plugin_id}/sub.html?a=1"),
+            plugin_id
+        ));
+        assert!(!is_plugin_origin_url(
+            "http://plugin.localhost/other-plugin/index.html",
+            plugin_id
+        ));
+        assert!(!is_plugin_origin_url("https://evil.example.com/", plugin_id));
 
         let _ = fs::remove_dir_all(&tmp);
     }

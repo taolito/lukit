@@ -177,7 +177,8 @@ pub(super) async fn handle(
                     }
                     let target_path = tmp_dir.join(&safe_name);
                     write_bytes_atomic(&target_path, &bytes)?;
-                    let path_str = target_path.to_string_lossy().to_string();
+                    let path_str =
+                        super::super::system_io::strip_windows_verbatim_prefix(&target_path);
                     crate::clipboard_history::write_clipboard_files_native(&[path_str.clone()])?;
                     Ok((path_str, safe_name, bytes.len()))
                 },
@@ -293,43 +294,44 @@ pub(super) async fn handle(
         "clipboardHistory.paste" => {
             verify_plugin_permission(paths, plugin_id, "clipboardHistory.read")?;
             verify_plugin_permission(paths, plugin_id, "window.hideAndPaste")?;
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?
+                .to_string();
             let keep_open = payload
                 .get("keepOpen")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let id = payload
-                .get("id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| LukitError::InvalidPluginAction("缺少剪贴板记录 id".into()))?;
-            let _item = history.restore_item_to_clipboard(id)?;
             let paste_while_open = payload
                 .get("pasteWhileOpen")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let mut pasted = false;
-            if !keep_open {
-                hide_windows_on_main_thread_sync(app, Some(plugin_id));
-                let timeout_ms = payload
-                    .get("delayMs")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(400)
-                    .clamp(40, 1500);
-                let _ = window::wait_for_external_foreground(timeout_ms);
-                simulate_paste()?;
-                pasted = true;
-            } else if paste_while_open {
-                if restore_external_foreground_on_main_thread_sync(app) {
-                    let timeout_ms = payload
-                        .get("delayMs")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(300)
-                        .clamp(40, 1500);
+            let delay_ms_opt = payload.get("delayMs").and_then(|v| v.as_u64());
+            let app_owned = app.clone();
+            let history_owned = history.clone();
+            let pid_owned = plugin_id.to_string();
+            tauri::async_runtime::spawn_blocking(move || -> LukitResult<Value> {
+                let _item = history_owned.restore_item_to_clipboard(&id)?;
+                let mut pasted = false;
+                if !keep_open {
+                    hide_windows_on_main_thread_sync(&app_owned, Some(&pid_owned));
+                    let timeout_ms = delay_ms_opt.unwrap_or(400).clamp(40, 1500);
                     let _ = window::wait_for_external_foreground(timeout_ms);
                     simulate_paste()?;
                     pasted = true;
+                } else if paste_while_open {
+                    if restore_external_foreground_on_main_thread_sync(&app_owned) {
+                        let timeout_ms = delay_ms_opt.unwrap_or(300).clamp(40, 1500);
+                        let _ = window::wait_for_external_foreground(timeout_ms);
+                        simulate_paste()?;
+                        pasted = true;
+                    }
                 }
-            }
-            Ok(json!({ "ok": true, "keepOpen": keep_open, "pasted": pasted }))
+                Ok(json!({ "ok": true, "keepOpen": keep_open, "pasted": pasted }))
+            })
+            .await
+            .map_err(|e| LukitError::InvalidPluginAction(format!("剪贴板历史粘贴任务异常：{e}")))?
         }
         _ => Err(LukitError::InvalidPluginAction(format!("未知的插件动作：{action}"))),
     }

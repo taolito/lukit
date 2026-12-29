@@ -53,7 +53,26 @@ pub fn get_fullscreen_state() -> FullscreenStateInfo {
 
 pub const EVENT_FULLSCREEN_CHANGED: &str = "lukit://fullscreen-changed";
 
-/// 启动 1Hz 后台全屏状态监听器，状态变化时广播给主窗口和全部插件独立窗口
+static FULLSCREEN_WATCHER_WAKE: std::sync::OnceLock<(std::sync::Mutex<u64>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+fn fullscreen_watcher_wake() -> &'static (std::sync::Mutex<u64>, std::sync::Condvar) {
+    FULLSCREEN_WATCHER_WAKE
+        .get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+
+/// 当有窗口显示或 Sidecar 启动时唤醒处于零唤醒休眠态的全屏监听器
+pub fn notify_fullscreen_watcher() {
+    if let Some((lock, cvar)) = FULLSCREEN_WATCHER_WAKE.get() {
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_one();
+        }
+    }
+}
+
+/// 启动 1Hz 后台全屏状态监听器，状态变化时广播给主窗口和全部插件独立窗口；
+/// 无可见窗口且无活跃 Sidecar 时通过 Condvar 彻底零唤醒休眠，由窗口显示/Sidecar 启动事件按需唤醒。
 pub fn start_fullscreen_watcher(app: tauri::AppHandle) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri::{Emitter, Manager};
@@ -67,7 +86,29 @@ pub fn start_fullscreen_watcher(app: tauri::AppHandle) {
         .name("lukit-fullscreen-watcher".into())
         .spawn(move || {
             let mut last = get_fullscreen_state();
+            let (lock, cvar) = fullscreen_watcher_wake();
             loop {
+                let has_consumer = app
+                    .webview_windows()
+                    .iter()
+                    .any(|(_, w)| w.is_visible().unwrap_or(false))
+                    || !crate::plugin::sidecar_sessions::list_all_sidecar_sessions().is_empty();
+                if !has_consumer {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let seen = *guard;
+                    // 二次确认避免窗口在检查与加锁间隙刚显示导致漏唤醒
+                    let still_idle = !app
+                        .webview_windows()
+                        .iter()
+                        .any(|(_, w)| w.is_visible().unwrap_or(false))
+                        && crate::plugin::sidecar_sessions::list_all_sidecar_sessions().is_empty();
+                    if still_idle {
+                        while *guard == seen {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                    continue;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1000));
                 let cur = get_fullscreen_state();
                 if cur.fullscreen != last.fullscreen || cur.state != last.state {

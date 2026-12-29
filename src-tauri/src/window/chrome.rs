@@ -13,8 +13,8 @@ use super::layout::find_cursor_monitor;
 use super::{
     compute_adaptive_window_metrics, current_main_show_gen, current_main_window_metrics,
     elapsed_since_hidden_ms, mark_window_hidden, now_ms, update_main_window_metrics,
-    EVENT_EXIT_PLUGIN, EVENT_INDEX_UPDATED, EVENT_OPEN_PLUGIN, EVENT_OPEN_VIEW,
-    EVENT_WINDOW_HIDDEN,
+    EVENT_EXIT_PLUGIN, EVENT_HANDOFF_ATTACHMENT, EVENT_INDEX_UPDATED, EVENT_OPEN_PLUGIN,
+    EVENT_OPEN_VIEW, EVENT_WINDOW_HIDDEN,
     EVENT_WINDOW_METRICS, EVENT_WINDOW_SHOWN, LAST_MAIN_LOGICAL_HEIGHT_BITS, LAST_TOGGLE_MS,
     MAIN_APP_HANDLE, MAIN_WINDOW_LABEL, TOGGLE_DEBOUNCE_MS,
 };
@@ -491,9 +491,23 @@ pub fn emit_open_plugin_with_route(
     Ok(())
 }
 
-/// 唤起主窗口并直接进入指定插件的停靠视图（供未声明独立窗口的插件快捷键直达使用）
-pub fn emit_open_plugin(app: &AppHandle, plugin_id: &str, feature_code: &str) -> LukitResult<()> {
-    emit_open_plugin_with_route(app, plugin_id, feature_code, None, None)
+/// 唤起主窗口并将跨插件动作接力负载（文本/图片/文件）投递给主窗口（可直达目标插件或在搜索框展示全部可承接插件）
+pub fn emit_handoff_to_launcher(app: &AppHandle, payload: serde_json::Value) -> LukitResult<()> {
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or(LukitError::WindowNotFound)?;
+
+    capture_external_foreground_window();
+    dismiss_windows_start_menu_if_open();
+    mark_window_shown();
+    let expected_gen = current_main_show_gen();
+    crate::memory::on_main_window_shown(&window);
+    let _ = window.emit_to(window.label(), EVENT_HANDOFF_ATTACHMENT, payload);
+    position_on_cursor_monitor(&window);
+    force_activate_window(&window);
+    reapply_main_window_region(&window);
+    spawn_main_foreground_watchdog(app, &window, expected_gen);
+    Ok(())
 }
 
 pub fn toggle_launcher(app: &AppHandle) -> LukitResult<()> {
