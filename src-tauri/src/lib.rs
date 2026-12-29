@@ -617,6 +617,7 @@ pub fn run() {
 
 /// 宿主退出统一回收入口（托盘退出与进程退出共用，避免遗漏任何子进程或活跃流）
 fn shutdown_all_host_subsystems(reason: &str) {
+    window::stop_no_activate_blur_watcher();
     plugin::gateway::stream::cancel_all_streams();
     plugin::gateway::clear_pinned_http_clients();
     plugin::gateway::media_scope::stop_all_dir_watchers();

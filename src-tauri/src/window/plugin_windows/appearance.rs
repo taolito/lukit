@@ -8,8 +8,8 @@ use crate::window::layout::{build_plugin_window_label, plugin_window_prefix};
 use crate::window::PLUGIN_WIN_PREFIX;
 
 use super::state::{
-    above_taskbar_set, dispatch_plugin_window_message, plugin_blur_map, plugin_transparent_set,
-    set_plugin_window_above_taskbar,
+    above_taskbar_set, dispatch_plugin_window_message, plugin_blur_map, plugin_no_activate_set,
+    plugin_transparent_set, set_plugin_window_above_taskbar,
 };
 
 pub fn get_plugin_window_pinned(plugin_id: &str, label_opt: Option<&str>) -> bool {
@@ -59,7 +59,7 @@ pub fn set_plugin_window_pinned(
     }
     if let Some(win) = app.get_webview_window(&target_label) {
         if pinned {
-            let _ = win.set_always_on_top(true);
+            apply_always_on_top_without_hide(&win, true);
         }
         dispatch_plugin_window_message(
             &win,
@@ -71,8 +71,23 @@ pub fn set_plugin_window_pinned(
         );
     }
     if pinned {
+        super::outside_click::unregister_no_activate_blur_watch(&target_label);
         capture_external_foreground_window();
         ensure_pinned_foreground_tracker();
+    } else {
+        let is_no_activate = plugin_no_activate_set()
+            .lock()
+            .ok()
+            .map(|s| s.contains(&target_label))
+            .unwrap_or(false);
+        if is_no_activate
+            && app
+                .get_webview_window(&target_label)
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false)
+        {
+            super::outside_click::register_no_activate_blur_watch(app, &target_label);
+        }
     }
     Ok(pinned)
 }
@@ -126,18 +141,117 @@ pub(crate) fn resolve_owned_plugin_window(
         .ok_or_else(|| LukitError::InvalidPluginAction(format!("未找到插件窗口：{target_label}")))
 }
 
-pub(super) fn show_window_no_activate(win: &WebviewWindow) {
+#[cfg(target_os = "windows")]
+fn run_on_window_ui_thread_sync<F>(win: &WebviewWindow, op: F) -> bool
+where
+    F: FnOnce(windows_sys::Win32::Foundation::HWND) + Send + 'static,
+{
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let Ok(raw_hwnd) = win.hwnd() else {
+        return false;
+    };
+    let hwnd_raw = raw_hwnd.0 as usize;
+    let hwnd = hwnd_raw as HWND;
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+    let current_tid = unsafe { GetCurrentThreadId() };
+    if owner_tid != 0 && owner_tid == current_tid {
+        op(hwnd);
+        return true;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let app = win.app_handle().clone();
+    if app
+        .run_on_main_thread(move || {
+            op(hwnd_raw as HWND);
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
+        return true;
+    }
+    false
+}
+
+/// 避免在 Windows 上通过 tao::WindowFlags::apply_diff 修改置顶态时，因缓存的 VISIBLE=false 误触发 ShowWindow(SW_HIDE)
+fn apply_always_on_top_without_hide(win: &WebviewWindow, always_on_top: bool) {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
-        if let Ok(hwnd) = win.hwnd() {
-            unsafe {
-                ShowWindow(hwnd.0 as _, SW_SHOWNOACTIVATE);
-            }
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE,
+        };
+        if run_on_window_ui_thread_sync(win, move |hwnd| unsafe {
+            let z = if always_on_top {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                z,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }) {
             return;
         }
     }
+    let _ = win.set_always_on_top(always_on_top);
+}
+
+pub(super) fn show_window_no_activate(win: &WebviewWindow, always_on_top: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+        };
+        if run_on_window_ui_thread_sync(win, move |hwnd| unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let z = if always_on_top { HWND_TOPMOST } else { HWND_TOP };
+            let _ = SetWindowPos(
+                hwnd,
+                z,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }) {
+            crate::memory::ensure_webview_visible_no_focus(win);
+            return;
+        }
+    }
+    let _ = always_on_top;
     let _ = win.show();
+}
+
+/// 可靠隐藏插件独立窗口：
+/// 1. 先调用 Tauri `win.hide()` 保持 tao 内部 WindowFlags 同步；
+/// 2. Windows 下针对以 `.visible(false)` 创建并经 `SW_SHOWNOACTIVATE` 显示的窗口，
+///    tao 缓存的 `WindowFlags::VISIBLE` 仍为 false，导致 `win.hide()` 在 `apply_diff` 处直接空返回，
+///    因此强制在 UI 线程兜底调用 `ShowWindow(hwnd, SW_HIDE)` 确保 100% 隐藏。
+pub(super) fn hide_window_reliable(win: &WebviewWindow) {
+    let _ = win.hide();
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, ShowWindow, SW_HIDE,
+        };
+        let _ = run_on_window_ui_thread_sync(win, |hwnd| unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        });
+    }
 }
 
 pub(super) fn apply_window_exclude_from_capture(win: &WebviewWindow, exclude: bool) -> bool {
@@ -248,7 +362,16 @@ pub fn set_plugin_window_always_on_top(
 ) -> LukitResult<bool> {
     let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
     let label = win.label().to_string();
-    win.set_always_on_top(always_on_top)?;
+    let is_no_activate = plugin_no_activate_set()
+        .lock()
+        .ok()
+        .map(|s| s.contains(&label))
+        .unwrap_or(false);
+    if is_no_activate {
+        apply_always_on_top_without_hide(&win, always_on_top);
+    } else {
+        win.set_always_on_top(always_on_top)?;
+    }
     if !always_on_top {
         if let Ok(mut s) = above_taskbar_set().lock() {
             s.remove(&label);

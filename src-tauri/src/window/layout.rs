@@ -4,7 +4,10 @@ use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, Positio
 use crate::error::{LukitError, LukitResult};
 use crate::plugin::manifest::{validate_plugin_id, PluginWindowSpec};
 use super::MAIN_WINDOW_LABEL;
-use super::plugin_windows::{plugin_blur_map, snapshot_window_info};
+use super::plugin_windows::{
+    plugin_blur_map, register_no_activate_blur_watch, snapshot_window_info,
+    unregister_no_activate_blur_watch,
+};
 use super::PLUGIN_WIN_PREFIX;
 
 pub fn merge_plugin_window_spec(
@@ -201,6 +204,11 @@ pub fn apply_plugin_window_layout(
                 .or_else(|| map.get(&target_label).map(|(_, r)| *r))
                 .unwrap_or(true);
             map.insert(target_label.clone(), (hide_on_blur, reusable));
+        }
+        if !hide_on_blur {
+            unregister_no_activate_blur_watch(&target_label);
+        } else if spec.focus == Some(false) && win.is_visible().unwrap_or(false) {
+            register_no_activate_blur_watch(app, &target_label);
         }
     }
     Ok(Some(snapshot_window_info(&win, mode)))

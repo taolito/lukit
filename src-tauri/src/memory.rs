@@ -582,6 +582,17 @@ pub fn focus_webview_controller(window: &WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 pub fn focus_webview_controller(_window: &WebviewWindow) {}
 
+/// 仅恢复 WebView2 控制器可见性而不触发 MoveFocus（专供 focus: false / SW_SHOWNOACTIVATE 窗口）
+#[cfg(target_os = "windows")]
+pub fn ensure_webview_visible_no_focus(window: &WebviewWindow) {
+    let _ = window.with_webview(|wv| unsafe {
+        let _ = wv.controller().SetIsVisible(true);
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_webview_visible_no_focus(_window: &WebviewWindow) {}
+
 #[cfg(target_os = "windows")]
 fn resume_webview(window: &WebviewWindow, level: WebviewMemoryLevel) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{

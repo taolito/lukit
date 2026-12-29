@@ -22,15 +22,16 @@ use crate::window::layout::{
 use crate::window::{EVENT_PLUGIN_INVALIDATED, MAX_WINDOWS_PER_PLUGIN};
 
 use super::appearance::{
-    apply_window_exclude_from_capture, apply_window_opacity, resolve_owned_plugin_window,
-    set_plugin_window_pinned, show_window_no_activate,
+    apply_window_exclude_from_capture, apply_window_opacity, hide_window_reliable,
+    resolve_owned_plugin_window, set_plugin_window_pinned, show_window_no_activate,
 };
 use super::init_script::build_standalone_init_script;
+use super::outside_click::{register_no_activate_blur_watch, unregister_no_activate_blur_watch};
 use super::state::{
     clear_plugin_window_tracking, emit_plugin_window_bounds, emit_plugin_window_lifecycle,
-    is_plugin_window_within_grace, mark_plugin_window_shown, plugin_blur_map, plugin_owner_map,
-    plugin_shown_map, plugin_transparent_set, should_debounce_plugin_toggle,
-    PLUGIN_COLD_BLUR_GRACE_MS, PLUGIN_WARM_BLUR_GRACE_MS,
+    is_plugin_window_within_grace, mark_plugin_window_shown, plugin_blur_map,
+    plugin_no_activate_set, plugin_owner_map, plugin_shown_map, plugin_transparent_set,
+    should_debounce_plugin_toggle, PLUGIN_COLD_BLUR_GRACE_MS, PLUGIN_WARM_BLUR_GRACE_MS,
 };
 
 pub(in crate::window) fn snapshot_window_info(win: &WebviewWindow, mode_hint: &str) -> PluginWindowInfo {
@@ -84,7 +85,7 @@ pub fn open_plugin_window(
         if opts.silent_prewarm {
             return Ok(snapshot_window_info(&existing, mode));
         }
-        if opts.hide_main_window {
+        if opts.hide_main_window && crate::window::MAIN_VISIBLE.load(std::sync::atomic::Ordering::Acquire) {
             let _ = hide_launcher_and_exit_plugin(app);
         }
         if !decorations {
@@ -136,9 +137,27 @@ pub fn open_plugin_window(
         crate::memory::on_plugin_window_shown(&existing, &label, Some(perf_profile));
         mark_plugin_window_shown(&label, PLUGIN_WARM_BLUR_GRACE_MS);
         if opts.focus.unwrap_or(true) {
+            if let Ok(mut set) = plugin_no_activate_set().lock() {
+                set.remove(&label);
+            }
+            unregister_no_activate_blur_watch(&label);
             force_activate_window(&existing);
         } else {
-            show_window_no_activate(&existing);
+            if let Ok(mut set) = plugin_no_activate_set().lock() {
+                set.insert(label.clone());
+            }
+            let existing_topmost = opts
+                .always_on_top
+                .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
+            show_window_no_activate(&existing, existing_topmost);
+            let should_hide_on_blur = plugin_blur_map()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&label).map(|(h, _)| *h))
+                .unwrap_or(opts.hide_on_blur.unwrap_or(false));
+            if should_hide_on_blur {
+                register_no_activate_blur_watch(app, &label);
+            }
         }
         let fc_opt = opts.feature_code.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if fc_opt.is_some() || opts.params.is_some() {
@@ -172,7 +191,10 @@ pub fn open_plugin_window(
         )));
     }
 
-    if !opts.silent_prewarm && opts.hide_main_window {
+    if !opts.silent_prewarm
+        && opts.hide_main_window
+        && crate::window::MAIN_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
+    {
         let _ = hide_launcher_and_exit_plugin(app);
     }
 
@@ -263,6 +285,7 @@ pub fn open_plugin_window(
     let logical_w = (width as f64 / safe_scale).max(1.0);
     let logical_h = (height as f64 / safe_scale).max(1.0);
 
+    let allow_focus = opts.focus.unwrap_or(true);
     let nav_plugin_id = plugin_id.to_string();
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
         .title(&title)
@@ -273,6 +296,7 @@ pub fn open_plugin_window(
         .skip_taskbar(skip_taskbar)
         .resizable(resizable)
         .shadow(shadow)
+        .focused(allow_focus)
         .visible(false)
         .on_navigation(move |url| {
             let s = url.as_str();
@@ -421,9 +445,10 @@ pub fn open_plugin_window(
                         {
                             return;
                         }
+                        unregister_no_activate_blur_watch(&lbl_check);
                         if should_reuse {
                             emit_plugin_window_lifecycle(&win_check, &lbl_check, "hidden", "blur");
-                            let _ = win_check.hide();
+                            hide_window_reliable(&win_check);
                             crate::memory::on_plugin_window_hidden(win_check.app_handle(), &lbl_check);
                         } else {
                             let _ = win_check.close();
@@ -475,10 +500,23 @@ pub fn open_plugin_window(
 
     if !opts.silent_prewarm {
         mark_plugin_window_shown(&label, PLUGIN_COLD_BLUR_GRACE_MS);
-        if opts.focus.unwrap_or(true) {
+        if allow_focus {
+            if let Ok(mut set) = plugin_no_activate_set().lock() {
+                set.remove(&label);
+            }
             force_activate_window(&win);
         } else {
-            show_window_no_activate(&win);
+            if let Ok(mut set) = plugin_no_activate_set().lock() {
+                set.insert(label.clone());
+            }
+            show_window_no_activate(&win, always_on_top);
+            if hide_on_blur {
+                register_no_activate_blur_watch(app, &label);
+            }
+        }
+    } else if !allow_focus {
+        if let Ok(mut set) = plugin_no_activate_set().lock() {
+            set.insert(label.clone());
         }
     }
 
@@ -562,9 +600,10 @@ pub fn hide_plugin_window(
 ) -> LukitResult<bool> {
     let win = resolve_owned_plugin_window(app, plugin_id, label_opt)?;
     let label = win.label().to_string();
+    hide_window_reliable(&win);
     let _ = set_plugin_window_pinned(app, plugin_id, Some(&label), false);
+    unregister_no_activate_blur_watch(&label);
     emit_plugin_window_lifecycle(&win, &label, "hidden", "api");
-    win.hide()?;
     crate::memory::on_plugin_window_hidden(app, &label);
     Ok(true)
 }
@@ -699,21 +738,26 @@ pub fn toggle_plugin_window_for_manifest_with_params(
         let visible = existing.is_visible().unwrap_or(false);
         let focused = is_window_foreground_or_owned(&existing);
         let minimized = existing.is_minimized().unwrap_or(false);
-        // 仅当独立窗口确实可见、未最小化且处于前台聚焦态时才按热键隐藏；若被其他窗口遮挡或失焦，则直接拉起置前
-        if visible && !minimized && focused {
+        let allow_focus = spec.focus.unwrap_or(true);
+        // 仅当独立窗口确实可见、未最小化且处于前台聚焦态（或本身为 focus=false 不抢焦点悬浮窗）时按热键隐藏；否则拉起置前
+        if visible && !minimized && (focused || !allow_focus) {
             if reusable {
+                hide_window_reliable(&existing);
                 let _ = set_plugin_window_pinned(app, &manifest.id, Some(&target_label), false);
+                unregister_no_activate_blur_watch(&target_label);
                 emit_plugin_window_lifecycle(&existing, &target_label, "hidden", "toggle");
-                let _ = existing.hide();
                 crate::memory::on_plugin_window_hidden(app, &target_label);
             } else {
+                unregister_no_activate_blur_watch(&target_label);
                 let _ = existing.close();
             }
             return Ok(false);
         }
         capture_external_foreground_window();
         // 已预热/隐藏的高频独立窗口：直接重定位到当前光标所在屏幕并瞬时显示（免冷启 WebView2）
-        if spec.hide_main_window.unwrap_or(true) {
+        if spec.hide_main_window.unwrap_or(true)
+            && crate::window::MAIN_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
+        {
             let _ = hide_launcher_and_exit_plugin(app);
         }
         let cursor_pos = find_cursor_position_from_app(app);
@@ -750,10 +794,28 @@ pub fn toggle_plugin_window_for_manifest_with_params(
         }
         crate::memory::on_plugin_window_shown(&existing, &target_label, Some(perf_profile));
         mark_plugin_window_shown(&target_label, PLUGIN_WARM_BLUR_GRACE_MS);
-        if spec.focus.unwrap_or(true) {
+        if allow_focus {
+            if let Ok(mut set) = plugin_no_activate_set().lock() {
+                set.remove(&target_label);
+            }
+            unregister_no_activate_blur_watch(&target_label);
             force_activate_window(&existing);
         } else {
-            show_window_no_activate(&existing);
+            if let Ok(mut set) = plugin_no_activate_set().lock() {
+                set.insert(target_label.clone());
+            }
+            let existing_topmost = spec
+                .always_on_top
+                .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
+            show_window_no_activate(&existing, existing_topmost);
+            let should_hide_on_blur = plugin_blur_map()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&target_label).map(|(h, _)| *h))
+                .unwrap_or(spec.hide_on_blur.unwrap_or(false));
+            if should_hide_on_blur {
+                register_no_activate_blur_watch(app, &target_label);
+            }
         }
         if clean_feature.is_some() || params.is_some() {
             let fc_json = clean_feature

@@ -1,7 +1,13 @@
 mod appearance;
 mod init_script;
 mod lifecycle;
+mod outside_click;
 pub(in crate::window) mod state;
+
+pub use outside_click::stop_no_activate_blur_watcher;
+pub(in crate::window) use outside_click::{
+    register_no_activate_blur_watch, unregister_no_activate_blur_watch,
+};
 
 pub use appearance::{
     broadcast_theme_changed, get_plugin_window_pinned, post_message_to_plugin_window,
