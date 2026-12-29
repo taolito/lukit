@@ -51,7 +51,7 @@ impl InspectElementOptions {
         self.max_depth.unwrap_or(24).clamp(4, 64)
     }
     pub(crate) fn resolved_time_budget_ms(&self) -> u64 {
-        self.time_budget_ms.unwrap_or(35).clamp(5, 150)
+        self.time_budget_ms.unwrap_or(35).clamp(5, 250)
     }
 }
 
@@ -391,24 +391,380 @@ fn win_find_external_window_at(
 }
 
 #[cfg(target_os = "windows")]
+fn win_is_empty_compositor_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Intermediate D3D Window" | "DirectCompositionChildWindow" | "D3DProxyWindow"
+    )
+}
+
+/// 在已命中的外部顶层窗口下，收集所有包含 `(x, y)` 的可见子 HWND（排除无 UIA 子树的合成/D3D 壳层），
+/// 按面积升序排列，便于直接从 `Chrome_RenderWidgetHostHWND` 等真实内容子窗口切入 UIA 树。
+#[cfg(target_os = "windows")]
+fn win_find_candidate_child_hwnds_at(
+    root_hwnd: windows_sys::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+) -> Vec<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetWindowRect, IsWindowVisible,
+    };
+
+    struct ChildFindCtx {
+        x: i32,
+        y: i32,
+        items: Vec<(HWND, i64)>,
+    }
+
+    unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut ChildFindCtx);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let cw = rect.right.saturating_sub(rect.left);
+        let ch = rect.bottom.saturating_sub(rect.top);
+        if cw < 8 || ch < 8 {
+            return 1;
+        }
+        if ctx.x < rect.left || ctx.x >= rect.right || ctx.y < rect.top || ctx.y >= rect.bottom {
+            return 1;
+        }
+        let cls = win_read_class_name(hwnd);
+        if win_is_empty_compositor_class(&cls) {
+            return 1;
+        }
+        let area = (cw as i64).saturating_mul(ch as i64);
+        ctx.items.push((hwnd, area));
+        1
+    }
+
+    let mut ctx = ChildFindCtx {
+        x,
+        y,
+        items: Vec::with_capacity(8),
+    };
+    unsafe {
+        EnumChildWindows(
+            root_hwnd,
+            Some(enum_child_proc),
+            &mut ctx as *mut ChildFindCtx as LPARAM,
+        );
+    }
+    ctx.items.sort_by_key(|(_, area)| *area);
+    ctx.items.into_iter().map(|(h, _)| h).take(4).collect()
+}
+
+#[cfg(target_os = "windows")]
+pub(super) struct WarmUiaContext {
+    pub(super) uia: windows::Win32::UI::Accessibility::IUIAutomation,
+    pub(super) children_cache_req:
+        Option<windows::Win32::UI::Accessibility::IUIAutomationCacheRequest>,
+    pub(super) elem_cache_req:
+        Option<windows::Win32::UI::Accessibility::IUIAutomationCacheRequest>,
+}
+
+#[cfg(target_os = "windows")]
+impl WarmUiaContext {
+    /// 假定调用线程已完成 `CoInitializeEx`，一次性创建复用的 `IUIAutomation` 与 `CacheRequest`。
+    pub(super) fn new() -> Option<Self> {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, TreeScope,
+            TreeScope_Children, TreeScope_Element, UIA_BoundingRectanglePropertyId,
+            UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId, UIA_ProcessIdPropertyId,
+        };
+
+        unsafe {
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+
+            let children_cache_req: Option<IUIAutomationCacheRequest> = (|| {
+                let req = uia.CreateCacheRequest().ok()?;
+                req.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+                req.AddProperty(UIA_ControlTypePropertyId).ok()?;
+                req.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
+                req.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
+                    .ok()?;
+                if let Ok(cond) = uia.ControlViewCondition() {
+                    let _ = req.SetTreeFilter(&cond);
+                }
+                Some(req)
+            })();
+
+            let elem_cache_req: Option<IUIAutomationCacheRequest> = (|| {
+                let req = uia.CreateCacheRequest().ok()?;
+                req.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+                req.AddProperty(UIA_ControlTypePropertyId).ok()?;
+                req.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
+                req.AddProperty(UIA_ProcessIdPropertyId).ok()?;
+                req.SetTreeScope(TreeScope_Element).ok()?;
+                Some(req)
+            })();
+
+            Some(Self {
+                uia,
+                children_cache_req,
+                elem_cache_req,
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_drillable_container_role(role: &str) -> bool {
+    matches!(
+        role,
+        "window"
+            | "document"
+            | "pane"
+            | "group"
+            | "custom"
+            | "list"
+            | "listItem"
+            | "tree"
+            | "treeItem"
+            | "dataGrid"
+            | "table"
+            | "tab"
+            | "toolbar"
+            | "menu"
+            | "unknown"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn is_same_bounds_layout_wrapper(role: &str) -> bool {
+    matches!(role, "pane" | "group" | "custom" | "unknown")
+}
+
+#[cfg(target_os = "windows")]
+struct DrillCandidate {
+    elem: windows::Win32::UI::Accessibility::IUIAutomationElement,
+    rect: windows::Win32::Foundation::RECT,
+    area: i64,
+    role: &'static str,
+    child_idx: usize,
+}
+
+#[cfg(target_os = "windows")]
+fn rect_area(r: windows::Win32::Foundation::RECT) -> i64 {
+    let cw = r.right.saturating_sub(r.left).max(0) as i64;
+    let ch = r.bottom.saturating_sub(r.top).max(0) as i64;
+    cw.saturating_mul(ch)
+}
+
+#[cfg(target_os = "windows")]
+fn rects_equal(a: windows::Win32::Foundation::RECT, b: windows::Win32::Foundation::RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn collect_containing_children(
+    parent: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    creq: &windows::Win32::UI::Accessibility::IUIAutomationCacheRequest,
+    x: i32,
+    y: i32,
+) -> Vec<DrillCandidate> {
+    let Ok(cached_parent) = parent.BuildUpdatedCache(creq) else {
+        return Vec::new();
+    };
+    let Ok(children) = cached_parent.GetCachedChildren() else {
+        return Vec::new();
+    };
+    let count = children.Length().unwrap_or(0).max(0) as usize;
+    let mut out: Vec<DrillCandidate> = Vec::new();
+
+    for i in 0..count.min(512) {
+        let Ok(child) = children.GetElement(i as i32) else {
+            continue;
+        };
+        if child
+            .CachedIsOffscreen()
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(r) = child.CachedBoundingRectangle() else {
+            continue;
+        };
+        let cw = r.right.saturating_sub(r.left);
+        let ch = r.bottom.saturating_sub(r.top);
+        if cw < 4 || ch < 4 {
+            continue;
+        }
+        if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+            let area = (cw as i64).saturating_mul(ch as i64);
+            let ct_id = child.CachedControlType().map(|ct| ct.0).unwrap_or(0);
+            let role = super::uia_snapshot::map_uia_control_type_to_role(ct_id);
+            out.push(DrillCandidate {
+                elem: child,
+                rect: r,
+                area,
+                role,
+                child_idx: i,
+            });
+        }
+    }
+
+    // 面积升序优先；同面积保持自然树顺序，并配合外层有限回溯避免落入末尾空覆盖层死胡同
+    out.sort_by_key(|c| (c.area, c.child_idx));
+    out
+}
+
+#[cfg(target_os = "windows")]
+struct DrillSearchState<'a> {
+    ctx: &'a WarmUiaContext,
+    creq: &'a windows::Win32::UI::Accessibility::IUIAutomationCacheRequest,
+    x: i32,
+    y: i32,
+    max_depth: usize,
+    max_visits: usize,
+    deadline: std::time::Instant,
+    visits: usize,
+    best_elem: windows::Win32::UI::Accessibility::IUIAutomationElement,
+    best_area: i64,
+    best_depth: usize,
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn drill_down_dfs(
+    state: &mut DrillSearchState<'_>,
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    cur_rect: Option<windows::Win32::Foundation::RECT>,
+    cur_area: i64,
+    cur_role: &str,
+    effective_depth: usize,
+    same_bounds_streak: usize,
+) {
+    use std::time::Instant;
+
+    const MAX_BRANCHES_PER_LEVEL: usize = 4;
+
+    if cur_area > 0
+        && (cur_area < state.best_area
+            || (cur_area == state.best_area
+                && effective_depth > state.best_depth
+                && !is_same_bounds_layout_wrapper(cur_role)))
+    {
+        state.best_elem = elem.clone();
+        state.best_area = cur_area;
+        state.best_depth = effective_depth;
+    }
+
+    if effective_depth >= state.max_depth
+        || state.visits >= state.max_visits
+        || Instant::now() >= state.deadline
+    {
+        return;
+    }
+
+    state.visits += 1;
+    let candidates = collect_containing_children(elem, state.creq, state.x, state.y);
+    if candidates.is_empty() {
+        return;
+    }
+
+    for cand in candidates.into_iter().take(MAX_BRANCHES_PER_LEVEL) {
+        if state.visits >= state.max_visits || Instant::now() >= state.deadline {
+            break;
+        }
+        // 防止异常 UIA 提供程序返回自身造成死循环
+        if state
+            .ctx
+            .uia
+            .CompareElements(elem, &cand.elem)
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+
+        let same_bounds = cur_rect.map(|cr| rects_equal(cand.rect, cr)).unwrap_or(false);
+        let (next_depth, next_streak) =
+            if same_bounds && is_same_bounds_layout_wrapper(cand.role) {
+                if same_bounds_streak >= 16 {
+                    continue;
+                }
+                (effective_depth, same_bounds_streak + 1)
+            } else {
+                (effective_depth + 1, 0)
+            };
+
+        drill_down_dfs(
+            state,
+            &cand.elem,
+            Some(cand.rect),
+            cand.area,
+            cand.role,
+            next_depth,
+            next_streak,
+        );
+
+        // 若本分支已成功穿透当前容器并命中更小控件，则无需再尝试同层更大/同尺寸的兄弟分支；
+        // 若本分支只是同尺寸空壳死胡同（best_area 未缩小），则自动回溯继续尝试下一个兄弟。
+        if cur_area > 0 && state.best_area < cur_area {
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn drill_down_to_point(
+    elem: windows::Win32::UI::Accessibility::IUIAutomationElement,
+    ctx: &WarmUiaContext,
+    x: i32,
+    y: i32,
+    max_depth: usize,
+    deadline: std::time::Instant,
+) -> (windows::Win32::UI::Accessibility::IUIAutomationElement, i64) {
+    let cur_rect = elem.CurrentBoundingRectangle().ok();
+    let cur_area = cur_rect.map(rect_area).unwrap_or(i64::MAX);
+    let Some(creq) = ctx.children_cache_req.as_ref() else {
+        return (elem, cur_area);
+    };
+
+    let init_role = elem
+        .CurrentControlType()
+        .map(|ct| super::uia_snapshot::map_uia_control_type_to_role(ct.0))
+        .unwrap_or("unknown");
+
+    let mut state = DrillSearchState {
+        ctx,
+        creq,
+        x,
+        y,
+        max_depth,
+        max_visits: max_depth.saturating_mul(2).clamp(32, 64),
+        deadline,
+        visits: 0,
+        best_elem: elem.clone(),
+        best_area: cur_area,
+        best_depth: 0,
+    };
+
+    drill_down_dfs(&mut state, &elem, cur_rect, cur_area, init_role, 0, 0);
+    (state.best_elem, state.best_area)
+}
+
+#[cfg(target_os = "windows")]
 fn win_inspect_element_uia(
     x: i32,
     y: i32,
     self_pid: u32,
     fallback_root_hwnd: windows_sys::Win32::Foundation::HWND,
     opts: &InspectElementOptions,
+    warm: Option<&WarmUiaContext>,
 ) -> Option<ElementRectInfo> {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND as WinHwnd, POINT as WinPoint};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED,
-    };
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, TreeScope,
-        TreeScope_Children, TreeScope_Element, UIA_BoundingRectanglePropertyId,
-        UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId, UIA_ProcessIdPropertyId,
-    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Accessibility::IUIAutomationElement;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
 
     struct ComGuard(bool);
@@ -420,41 +776,28 @@ fn win_inspect_element_uia(
         }
     }
 
-    let deadline = Instant::now() + Duration::from_millis(opts.resolved_time_budget_ms());
     let max_depth = opts.resolved_max_depth();
     let max_ancestors = opts.resolved_max_ancestors();
     let max_siblings = opts.resolved_max_siblings();
+    // 拆分下钻预算与祖先/兄弟扩展采集预算：下钻至少 80ms，确保 Chromium 15+ 层深 DOM 不被腰斩
+    let drill_budget_ms = opts.resolved_time_budget_ms().max(80);
+    let extra_budget_ms = opts.resolved_time_budget_ms();
 
     unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _guard = ComGuard(hr.is_ok());
+        let mut _com_guard = ComGuard(false);
+        let owned_ctx: Option<WarmUiaContext>;
+        let ctx: &WarmUiaContext = if let Some(w) = warm {
+            w
+        } else {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            _com_guard.0 = hr.is_ok();
+            owned_ctx = WarmUiaContext::new();
+            owned_ctx.as_ref()?
+        };
 
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-
-        // 批量缓存请求（Element + Direct Children），将每层子节点遍历压缩为单次跨进程 COM 往返
-        let children_cache_req: Option<IUIAutomationCacheRequest> = (|| {
-            let req = uia.CreateCacheRequest().ok()?;
-            req.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
-            req.AddProperty(UIA_ControlTypePropertyId).ok()?;
-            req.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
-            req.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
-                .ok()?;
-            if let Ok(cond) = uia.ControlViewCondition() {
-                let _ = req.SetTreeFilter(&cond);
-            }
-            Some(req)
-        })();
-
-        let elem_cache_req: Option<IUIAutomationCacheRequest> = (|| {
-            let req = uia.CreateCacheRequest().ok()?;
-            req.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
-            req.AddProperty(UIA_ControlTypePropertyId).ok()?;
-            req.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
-            req.AddProperty(UIA_ProcessIdPropertyId).ok()?;
-            req.SetTreeScope(TreeScope_Element).ok()?;
-            Some(req)
-        })();
+        let uia = &ctx.uia;
+        let children_cache_req = &ctx.children_cache_req;
+        let elem_cache_req = &ctx.elem_cache_req;
 
         let mut elem: IUIAutomationElement = uia.ElementFromPoint(WinPoint { x, y }).ok()?;
         let mut pid = elem
@@ -464,62 +807,85 @@ fn win_inspect_element_uia(
             .map(|p| p as u32)
             .unwrap_or(0);
 
+        let drill_deadline = Instant::now() + Duration::from_millis(drill_budget_ms);
+
         // 若全屏截图遮罩处于前台导致 ElementFromPoint 命中 Lukit 自身进程，
-        // 则按 Z-Order 穿透找到下方第一个外部窗口，并沿 UIA 批量 CacheRequest 向下定位最深层包含 (x, y) 的控件
+        // 则按 Z-Order 穿透找到下方第一个外部窗口，优先从最深层非合成子 HWND（如 Chrome_RenderWidgetHostHWND）切入，
+        // 沿 ControlView 执行带有限回溯的 DFS 下钻；若子 HWND 无更深命中则回退从顶层窗口下钻。
         let mut resolved_root = fallback_root_hwnd;
         if pid == self_pid {
             let (ext_hwnd, ext_pid) = win_find_external_window_at(x, y, self_pid)?;
             resolved_root = ext_hwnd;
             pid = ext_pid;
-            elem = uia.ElementFromHandle(WinHwnd(ext_hwnd as _)).ok()?;
 
-            if let Some(ref creq) = children_cache_req {
-                for _ in 0..max_depth {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    let Ok(cached_parent) = elem.BuildUpdatedCache(creq) else {
-                        break;
-                    };
-                    let Ok(children) = cached_parent.GetCachedChildren() else {
-                        break;
-                    };
-                    let count = children.Length().unwrap_or(0).max(0) as usize;
-                    let mut best_child: Option<(IUIAutomationElement, i64)> = None;
-                    for i in 0..count.min(192) {
-                        let Ok(child) = children.GetElement(i as i32) else {
-                            continue;
-                        };
-                        if child
-                            .CachedIsOffscreen()
-                            .map(|b| b.as_bool())
-                            .unwrap_or(false)
-                        {
-                            continue;
-                        }
-                        if let Ok(r) = child.CachedBoundingRectangle() {
-                            let cw = r.right.saturating_sub(r.left);
-                            let ch = r.bottom.saturating_sub(r.top);
-                            if cw > 0
-                                && ch > 0
-                                && x >= r.left
-                                && x < r.right
-                                && y >= r.top
-                                && y < r.bottom
-                            {
-                                let area = (cw as i64) * (ch as i64);
-                                if best_child.as_ref().map(|(_, a)| area < *a).unwrap_or(true) {
-                                    best_child = Some((child, area));
-                                }
-                            }
-                        }
-                    }
-                    if let Some((next_elem, _)) = best_child {
-                        elem = next_elem;
-                    } else {
-                        break;
+            let mut best_penetrated: Option<(IUIAutomationElement, i64)> = None;
+            let child_hwnds = win_find_candidate_child_hwnds_at(ext_hwnd, x, y);
+            for child_hwnd in child_hwnds {
+                if Instant::now() >= drill_deadline {
+                    break;
+                }
+                let Ok(child_root) = uia.ElementFromHandle(WinHwnd(child_hwnd as _)) else {
+                    continue;
+                };
+                let child_root_area = child_root
+                    .CurrentBoundingRectangle()
+                    .ok()
+                    .map(rect_area)
+                    .unwrap_or(i64::MAX);
+                let (drilled, drilled_area) =
+                    drill_down_to_point(child_root, ctx, x, y, max_depth, drill_deadline);
+                if drilled_area < child_root_area {
+                    best_penetrated = Some((drilled, drilled_area));
+                    break;
+                }
+                if best_penetrated
+                    .as_ref()
+                    .map(|(_, a)| drilled_area < *a)
+                    .unwrap_or(true)
+                {
+                    best_penetrated = Some((drilled, drilled_area));
+                }
+            }
+
+            // 若子 HWND 未能钻出比自身更小的控件，则再从顶层 HWND 兜底下钻并择优
+            let root_elem = uia.ElementFromHandle(WinHwnd(ext_hwnd as _)).ok();
+            let needs_root_fallback = match (&best_penetrated, &root_elem) {
+                (None, _) => true,
+                (Some((_, area)), Some(re)) => {
+                    let re_area = re
+                        .CurrentBoundingRectangle()
+                        .ok()
+                        .map(rect_area)
+                        .unwrap_or(i64::MAX);
+                    *area >= re_area / 2 && Instant::now() < drill_deadline
+                }
+                _ => false,
+            };
+
+            if needs_root_fallback {
+                if let Some(re) = root_elem {
+                    let (drilled, drilled_area) =
+                        drill_down_to_point(re, ctx, x, y, max_depth, drill_deadline);
+                    if best_penetrated
+                        .as_ref()
+                        .map(|(_, a)| drilled_area < *a)
+                        .unwrap_or(true)
+                    {
+                        best_penetrated = Some((drilled, drilled_area));
                     }
                 }
+            }
+
+            elem = best_penetrated?.0;
+        } else {
+            // 非穿透模式若 ElementFromPoint 落在容器（如 list/group/document/pane），
+            // 允许通过 ControlView 带回溯下钻到更具体的子控件（如网页列表项 <a> / Hyperlink）
+            let hit_role = elem
+                .CurrentControlType()
+                .map(|ct| super::uia_snapshot::map_uia_control_type_to_role(ct.0))
+                .unwrap_or("unknown");
+            if is_drillable_container_role(hit_role) {
+                elem = drill_down_to_point(elem, ctx, x, y, max_depth, drill_deadline).0;
             }
         }
 
@@ -554,12 +920,13 @@ fn win_inspect_element_uia(
             bounds
         };
 
-        // 按需采集祖先链与同父级（或最近多子项容器）可见兄弟矩形，受 time_budget_ms 严格保护
+        // 独立时间预算采集祖先链与同父级可见兄弟矩形，不受下钻阶段已消耗时间挤压
+        let extra_deadline = Instant::now() + Duration::from_millis(extra_budget_ms);
         let mut ancestors_out: Option<Vec<ElementCandidateRect>> = None;
         let mut siblings_out: Option<Vec<ElementCandidateRect>> = None;
 
-        if (opts.include_ancestors || opts.include_siblings) && Instant::now() < deadline {
-            if let (Ok(walker), Some(ref ereq)) = (uia.ControlViewWalker(), &elem_cache_req) {
+        if (opts.include_ancestors || opts.include_siblings) && Instant::now() < extra_deadline {
+            if let (Ok(walker), Some(ref ereq)) = (uia.ControlViewWalker(), elem_cache_req) {
                 let mut raw_ancestors: Vec<ElementCandidateRect> = Vec::new();
                 let mut parent_handles: Vec<(IUIAutomationElement, i32)> = Vec::new();
                 let mut cur = elem.clone();
@@ -570,7 +937,7 @@ fn win_inspect_element_uia(
                 };
 
                 for step in 1..=walk_limit {
-                    if Instant::now() >= deadline {
+                    if Instant::now() >= extra_deadline {
                         break;
                     }
                     let Ok(parent) = walker.GetParentElementBuildCache(&cur, ereq) else {
@@ -641,7 +1008,7 @@ fn win_inspect_element_uia(
                     let mut best_siblings: Vec<ElementCandidateRect> = Vec::new();
                     if let Some(ref creq) = children_cache_req {
                         for (parent_elem, depth_offset) in parent_handles {
-                            if Instant::now() >= deadline {
+                            if Instant::now() >= extra_deadline {
                                 break;
                             }
                             let Ok(cached_parent) = parent_elem.BuildUpdatedCache(creq) else {
@@ -656,7 +1023,7 @@ fn win_inspect_element_uia(
                             let scan_cap = (max_siblings * 4).min(256);
 
                             for i in 0..count.min(scan_cap) {
-                                if level_items.len() >= max_siblings || Instant::now() >= deadline {
+                                if level_items.len() >= max_siblings || Instant::now() >= extra_deadline {
                                     break;
                                 }
                                 let Ok(child) = children.GetElement(i as i32) else {
@@ -751,6 +1118,23 @@ pub(in crate::plugin::gateway) fn inspect_element_at(
 ) -> Option<ElementRectInfo> {
     #[cfg(target_os = "windows")]
     {
+        return inspect_element_at_with_uia(x, y, opts, None);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y, opts);
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn inspect_element_at_with_uia(
+    x: i32,
+    y: i32,
+    opts: &InspectElementOptions,
+    warm: Option<&WarmUiaContext>,
+) -> Option<ElementRectInfo> {
+    {
         use windows_sys::Win32::Foundation::{POINT, RECT};
         use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -784,7 +1168,7 @@ pub(in crate::plugin::gateway) fn inspect_element_at(
             }
 
             // 优先尝试 Windows UI Automation（支持 Chrome/Edge/Electron/VS Code/WebView2/WPF/UWP 元素级吸附，并自动穿透自身遮罩）
-            if let Some(uia_info) = win_inspect_element_uia(x, y, self_pid, root_hwnd, opts) {
+            if let Some(uia_info) = win_inspect_element_uia(x, y, self_pid, root_hwnd, opts, warm) {
                 return Some(uia_info);
             }
 
@@ -840,12 +1224,6 @@ pub(in crate::plugin::gateway) fn inspect_element_at(
             });
         }
     }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (x, y, opts);
-        None
-    }
 }
 
 #[cfg(test)]
@@ -893,6 +1271,6 @@ mod tests {
         assert_eq!(opts.resolved_max_ancestors(), 64);
         assert_eq!(opts.resolved_max_siblings(), 1);
         assert_eq!(opts.resolved_max_depth(), 4);
-        assert_eq!(opts.resolved_time_budget_ms(), 150);
+        assert_eq!(opts.resolved_time_budget_ms(), 250);
     }
 }
