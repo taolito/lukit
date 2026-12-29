@@ -227,7 +227,9 @@ pub fn open_plugin_window(
         _ => opts.always_on_top.unwrap_or(false),
     };
     let resizable = opts.resizable.unwrap_or(mode == "floating");
-    let skip_taskbar = opts.skip_taskbar.unwrap_or(mode != "floating");
+    // 遵循宿主“用完即走”原则：所有插件独立窗口统一不出现在任务栏（需要驻留对照时由用户钉在前台）
+    let _ = opts.skip_taskbar;
+    let skip_taskbar = true;
     let shadow = opts
         .shadow
         .unwrap_or(!transparent && mode != "fullscreen-overlay");
@@ -305,7 +307,67 @@ pub fn open_plugin_window(
     {
         let win_clone = win.clone();
         let label_for_event = label.clone();
+        let plugin_id_for_drop = plugin_id.to_string();
         win.on_window_event(move |event| match event {
+            WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) => {
+                let mut items = Vec::new();
+                for p in paths {
+                    if let Ok(token) = crate::plugin::gateway::media_scope::grant_file_with_sibling_dir(
+                        &plugin_id_for_drop,
+                        p,
+                    ) {
+                        let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                        let is_dir = canonical.is_dir();
+                        let dir = if is_dir {
+                            canonical.to_string_lossy().to_string()
+                        } else {
+                            canonical
+                                .parent()
+                                .map(|parent| parent.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        };
+                        let file_url = if is_dir {
+                            None
+                        } else {
+                            Some(crate::plugin::gateway::media_scope::build_media_file_url(
+                                &plugin_id_for_drop,
+                                &token,
+                                &canonical,
+                            ))
+                        };
+                        let thumb_url = if is_dir {
+                            None
+                        } else {
+                            Some(crate::plugin::gateway::media_scope::build_media_thumb_url(
+                                &plugin_id_for_drop,
+                                &token,
+                                &canonical,
+                                256,
+                            ))
+                        };
+                        items.push(serde_json::json!({
+                            "path": canonical.to_string_lossy().to_string(),
+                            "name": canonical.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                            "isDir": is_dir,
+                            "dir": dir,
+                            "fileUrl": file_url,
+                            "thumbUrl": thumb_url,
+                        }));
+                    }
+                }
+                if !items.is_empty() {
+                    let _ = win_clone.emit(
+                        "lukit://file-drop",
+                        serde_json::json!({
+                            "pluginId": plugin_id_for_drop,
+                            "label": label_for_event,
+                            "x": position.x,
+                            "y": position.y,
+                            "files": items,
+                        }),
+                    );
+                }
+            }
             WindowEvent::Focused(false) => {
                 capture_external_foreground_window();
                 if is_plugin_window_within_grace(&label_for_event)
@@ -370,6 +432,14 @@ pub fn open_plugin_window(
             }
             WindowEvent::Destroyed => {
                 clear_plugin_window_tracking(&label_for_event);
+                let remaining = list_plugin_windows(win_clone.app_handle(), &plugin_id_for_drop)
+                    .map(|list| list.len())
+                    .unwrap_or(0);
+                if remaining == 0 {
+                    crate::plugin::gateway::media_scope::clear_plugin_media_scope(
+                        &plugin_id_for_drop,
+                    );
+                }
             }
             _ => {}
         });

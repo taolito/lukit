@@ -473,6 +473,33 @@ pub struct PluginManifest {
     /// 携带剪贴板附件进入插件时是否自动预填顶部搜索框："none"（默认）| "text" | "all"
     #[serde(default)]
     pub seed_input_from_attachment: Option<String>,
+    /// 可选：声明插件可接管的系统文件关联（支持外部双击/“打开方式”直达独立窗口）
+    #[serde(default)]
+    pub file_associations: Vec<PluginFileAssociation>,
+}
+
+/// 插件声明的系统文件关联条目（可用于 Windows HKCU 默认打开方式注册）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginFileAssociation {
+    /// 支持的扩展名列表（不带前导点，例如 ["png", "jpg", "webp"]）
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// 面向系统“打开方式”展示的名称
+    #[serde(default)]
+    pub label: Option<String>,
+    /// 可选 MIME 类型列表
+    #[serde(default)]
+    pub mime_types: Vec<String>,
+    /// 打开时路由到的 feature code
+    #[serde(default)]
+    pub feature_code: Option<String>,
+    /// 打开时拉起的声明式独立窗口 ID
+    #[serde(default)]
+    pub window_id: Option<String>,
+    /// 多个插件声明相同扩展名时是否优先作为默认处理器
+    #[serde(default)]
+    pub default_handler: bool,
 }
 
 /// 规范化附件自动预填顶部搜索框策略

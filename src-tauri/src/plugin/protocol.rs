@@ -156,12 +156,12 @@ fn inject_iframe_escape_forwarder(bytes: Vec<u8>) -> Vec<u8> {
 /// - 保持所有脚本、请求与 Worker 仅限本地插件协议源，维持外部网络沙箱隔离。
 const PLUGIN_CONTENT_SECURITY_POLICY: &str = concat!(
     "default-src 'self' plugin: http://plugin.localhost https://plugin.localhost; ",
-    "img-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost; ",
-    "media-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost; ",
+    "img-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost lukitmedia: http://lukitmedia.localhost https://lukitmedia.localhost; ",
+    "media-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost lukitmedia: http://lukitmedia.localhost https://lukitmedia.localhost; ",
     "font-src 'self' data: plugin: http://plugin.localhost https://plugin.localhost; ",
     "style-src 'self' 'unsafe-inline' plugin: http://plugin.localhost https://plugin.localhost; ",
     "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' plugin: http://plugin.localhost https://plugin.localhost; ",
-    "connect-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost; ",
+    "connect-src 'self' data: blob: plugin: http://plugin.localhost https://plugin.localhost lukitmedia: http://lukitmedia.localhost https://lukitmedia.localhost; ",
     "worker-src 'self' blob: plugin: http://plugin.localhost https://plugin.localhost;"
 );
 
