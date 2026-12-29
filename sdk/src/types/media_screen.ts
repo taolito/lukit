@@ -280,6 +280,10 @@ export interface ElementRectInfo {
   windowBounds: DisplayRect;
   /** 探测来源："uia"（Windows UI Automation）或 "win32"（HWND 子控件回退） */
   source?: "uia" | "win32" | string;
+  /** 命中元素自身的跨平台归一化语义角色（如 hyperlink / listItem / button / text / group） */
+  role?: UiElementRole;
+  /** 命中元素自身的平台原生控件类型 ID（Windows 下为 UIA_CONTROLTYPE_ID） */
+  controlTypeId?: number;
   /** 可选：从命中元素向上追溯的可见祖先链矩形（仅 includeAncestors=true 时返回） */
   ancestors?: ElementCandidateRect[];
   /** 可选：同父级（或最近多子项容器）的可见兄弟节点矩形（仅 includeSiblings=true 时返回） */
@@ -481,10 +485,12 @@ export interface UiProbeSnapshotMeta {
 }
 
 export interface UiProbeHitTestOptions extends InspectElementOptions {
-  /** 最大祖先返回数量（默认 6，上限 16） */
+  /** 最大祖先返回数量（默认 12，上限 32） */
   maxAncestors?: number;
-  /** 内存索引未命中时是否回退到常驻 UIA 线程实时探测（默认 false） */
+  /** 内存索引未命中或命中粗粒度容器时是否回退到常驻 UIA 线程实时探测（默认 true） */
   fallbackToUia?: boolean;
+  /** fallbackToUia 的兼容别名 */
+  fallbackToLive?: boolean;
 }
 
 export interface UiProbeHitTestResult {

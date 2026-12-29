@@ -1,6 +1,6 @@
 /**
  * @taolito/lukit-plugin-sdk — Lukit 沙箱插件客户端 SDK（零构建浏览器版 JS，Protocol v2）
- * Auto-generated from sdk/lukit-sdk.ts by scripts/build-browser.mjs. Do not edit manually.
+ * Auto-generated from sdk/lukit-sdk.ts & sdk/src/client/* by scripts/build-browser.mjs. Do not edit manually.
  *
  * 用法（无需打包器，直接在插件 index.html 中引入）：
  *   <script src="lukit-sdk.js"></script>
@@ -11,24 +11,178 @@
  */
 (function (globalScope) {
 "use strict";
-/**
- * @taolito/lukit-plugin-sdk — Lukit 沙箱插件客户端 SDK（TypeScript）
- *
- * 零外部依赖，封装与 Lukit 宿主（PluginHostView + Rust 权限网关）之间的
- * postMessage 通信协议，完整覆盖 P0 / P1 / P2-P3 全部宿主能力。
- */
-const LUKIT_PROTOCOL_VERSION = 2;
-/**
- * 创建强类型的 Lukit 插件客户端实例。
- */
-function createLukitClient(options = {}) {
-    const defaultTimeoutMs = options.defaultTimeoutMs ?? 30000;
-    const bindEscapeKey = options.bindEscapeKey ?? true;
+
+// --- src/client/standalone.js ---
+const __mod_0 = (() => {
+function getStandaloneBridge() {
+    if (typeof window === "undefined")
+        return null;
+    const w = window;
+    return typeof w.__lukitNativeInvoke === "function" ? w : null;
+}
+function createPostToHost(protocolVersion) {
+    return (payload) => {
+        window.parent.postMessage({ protocolVersion, ...payload }, "*");
+    };
+}
+function getStandaloneWindowContext(lastEnterEvent) {
+    const bridge = getStandaloneBridge();
+    if (bridge?.__LUKIT_STANDALONE__) {
+        return {
+            standalone: true,
+            pluginId: bridge.__LUKIT_STANDALONE__.pluginId,
+            featureCode: bridge.__LUKIT_STANDALONE__.featureCode,
+            label: bridge.__LUKIT_STANDALONE__.label,
+            mode: bridge.__LUKIT_STANDALONE__.mode,
+            params: bridge.__LUKIT_STANDALONE__.params !== undefined
+                ? bridge.__LUKIT_STANDALONE__.params
+                : lastEnterEvent?.params ?? null,
+        };
+    }
+    return { standalone: false };
+}
+function sendEscapeToHost(postToHost) {
+    const bridge = getStandaloneBridge();
+    if (bridge?.__lukitNativeInvoke) {
+        const label = bridge.__LUKIT_STANDALONE__?.label;
+        if (bridge.__LUKIT_STANDALONE__?.reusable) {
+            bridge
+                .__lukitNativeInvoke("window.hide", { label, target: "plugin" })
+                .catch(() => { });
+        }
+        else {
+            bridge.__lukitNativeInvoke("window.close", { label }).catch(() => { });
+        }
+        return;
+    }
+    postToHost({ type: "lukit:escape" });
+}
+function createInvokeTransport(options) {
+    const { defaultTimeoutMs, postToHost } = options;
     let seq = 1;
-    let clientOpSeq = 1;
+    const pending = new Map();
+    const invoke = (action, payload, timeoutMs) => {
+        const bridge = getStandaloneBridge();
+        if (bridge?.__lukitNativeInvoke) {
+            return bridge.__lukitNativeInvoke(action, payload ?? {});
+        }
+        return new Promise((resolve, reject) => {
+            const reqId = seq++;
+            // 交互式弹窗/菜单（文件/目录选择、凭证录入、右键菜单、交互截图）默认不强制超时
+            const isInteractive = action === "dialog.openFile" ||
+                action === "dialog.saveFile" ||
+                action === "dialog.pickSavePath" ||
+                action === "fs.pickDirectory" ||
+                action === "window.showContextMenu" ||
+                action === "secrets.requestInput" ||
+                action === "screen.capture";
+            const effectiveTimeout = timeoutMs ?? (isInteractive ? 0 : defaultTimeoutMs);
+            const entry = {
+                resolve: resolve,
+                reject,
+            };
+            if (effectiveTimeout > 0) {
+                entry.timer = setTimeout(() => {
+                    pending.delete(reqId);
+                    reject(new Error(`Lukit invoke timeout (${effectiveTimeout}ms): ${action}`));
+                }, effectiveTimeout);
+            }
+            pending.set(reqId, entry);
+            postToHost({
+                type: "lukit:invoke",
+                reqId,
+                action,
+                payload: payload ?? {},
+            });
+        });
+    };
+    const handleResponse = (msg) => {
+        if (typeof msg.reqId !== "number")
+            return;
+        const entry = pending.get(msg.reqId);
+        if (!entry)
+            return;
+        pending.delete(msg.reqId);
+        if (entry.timer)
+            clearTimeout(entry.timer);
+        if (msg.ok) {
+            entry.resolve(msg.data);
+        }
+        else {
+            entry.reject(new Error(String(msg.error ?? "Lukit host call failed")));
+        }
+    };
+    const rejectAllPending = (reason) => {
+        pending.forEach((entry) => {
+            if (entry.timer)
+                clearTimeout(entry.timer);
+            entry.reject(new Error(reason));
+        });
+        pending.clear();
+    };
+    return {
+        invoke,
+        handleResponse,
+        rejectAllPending,
+    };
+}
+return { getStandaloneBridge, createPostToHost, getStandaloneWindowContext, sendEscapeToHost, createInvokeTransport };
+})();
+
+// --- src/client/events.js ---
+const __mod_1 = (() => {
+function addListener(set, listener) {
+    set.add(listener);
+    return () => {
+        set.delete(listener);
+    };
+}
+function subscribeHostOrTauriEvent(channel, listener) {
+    if (typeof window === "undefined")
+        return () => { };
+    const onMsg = (ev) => {
+        if (window.parent !== window && ev.source !== window.parent) {
+            return;
+        }
+        if (ev.data && typeof ev.data === "object" && ev.data.type === channel) {
+            listener((ev.data.payload ?? ev.data));
+        }
+    };
+    window.addEventListener("message", onMsg);
+    let unlistenTauri = null;
+    let disposed = false;
+    const tauriListen = window.__TAURI__?.event
+        ?.listen;
+    if (typeof tauriListen === "function") {
+        tauriListen(channel, (e) => listener(e.payload))
+            .then((fn) => {
+            if (disposed)
+                fn();
+            else
+                unlistenTauri = fn;
+        })
+            .catch(() => { });
+    }
+    return () => {
+        disposed = true;
+        window.removeEventListener("message", onMsg);
+        if (unlistenTauri)
+            unlistenTauri();
+    };
+}
+function parseModifiers(raw) {
+    const mods = raw && typeof raw === "object" ? raw : {};
+    return {
+        ctrl: Boolean(mods.ctrl),
+        meta: Boolean(mods.meta),
+        shift: Boolean(mods.shift),
+        alt: Boolean(mods.alt),
+    };
+}
+function createClientEvents(options) {
+    const { protocolVersion, onResponse } = options;
     let lastAppliedInputRev = 0;
     let lastEnterEvent = null;
-    const pending = new Map();
     const enterListeners = new Set();
     const inputListeners = new Set();
     const inputSubmitListeners = new Set();
@@ -45,9 +199,8 @@ function createLukitClient(options = {}) {
     const trayMenuClickListeners = new Set();
     const displayChangeListeners = new Set();
     const powerEventListeners = new Set();
-    const postToHost = (payload) => {
-        window.parent.postMessage({ protocolVersion: LUKIT_PROTOCOL_VERSION, ...payload }, "*");
-    };
+    const settingsChangedListeners = new Set();
+    const streamEventListeners = new Set();
     const onMessage = (event) => {
         if (typeof window !== "undefined" &&
             window.parent !== window &&
@@ -58,18 +211,11 @@ function createLukitClient(options = {}) {
         if (!msg || typeof msg !== "object")
             return;
         if (msg.type === "lukit:response" && typeof msg.reqId === "number") {
-            const entry = pending.get(msg.reqId);
-            if (!entry)
-                return;
-            pending.delete(msg.reqId);
-            if (entry.timer)
-                clearTimeout(entry.timer);
-            if (msg.ok) {
-                entry.resolve(msg.data);
-            }
-            else {
-                entry.reject(new Error(String(msg.error ?? "Lukit host call failed")));
-            }
+            onResponse(msg);
+            return;
+        }
+        if (msg.type === "lukit:stream-event" && typeof msg.streamId === "string") {
+            streamEventListeners.forEach((fn) => fn(msg));
             return;
         }
         if (msg.type === "lukit:enter") {
@@ -86,7 +232,7 @@ function createLukitClient(options = {}) {
             const enterEvent = {
                 protocolVersion: typeof msg.protocolVersion === "number"
                     ? msg.protocolVersion
-                    : LUKIT_PROTOCOL_VERSION,
+                    : protocolVersion,
                 enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
                 pluginId: typeof msg.pluginId === "string" ? msg.pluginId : "",
                 featureCode: typeof msg.featureCode === "string" ? msg.featureCode : "",
@@ -119,12 +265,10 @@ function createLukitClient(options = {}) {
         }
         if (msg.type === "lukit:input" && typeof msg.value === "string") {
             const rev = typeof msg.rev === "number" ? msg.rev : 0;
-            if (rev > 0 && rev <= lastAppliedInputRev) {
+            if (rev > 0 && rev <= lastAppliedInputRev)
                 return;
-            }
-            if (rev > lastAppliedInputRev) {
+            if (rev > lastAppliedInputRev)
                 lastAppliedInputRev = rev;
-            }
             const meta = {
                 rev,
                 source: typeof msg.source === "string"
@@ -138,21 +282,12 @@ function createLukitClient(options = {}) {
             return;
         }
         if (msg.type === "lukit:input-submit") {
-            const value = typeof msg.value === "string" ? msg.value : "";
-            const rawMods = msg.modifiers && typeof msg.modifiers === "object"
-                ? msg.modifiers
-                : {};
             const submitEvent = {
-                value,
+                value: typeof msg.value === "string" ? msg.value : "",
                 seq: typeof msg.seq === "number" ? msg.seq : 0,
                 inputRev: typeof msg.inputRev === "number" ? msg.inputRev : 0,
                 enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
-                modifiers: {
-                    ctrl: Boolean(rawMods.ctrl),
-                    meta: Boolean(rawMods.meta),
-                    shift: Boolean(rawMods.shift),
-                    alt: Boolean(rawMods.alt),
-                },
+                modifiers: parseModifiers(msg.modifiers),
                 featureCode: typeof msg.featureCode === "string" ? msg.featureCode : null,
                 pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
                 timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
@@ -242,21 +377,13 @@ function createLukitClient(options = {}) {
             return;
         }
         if (msg.type === "lukit:input-keydown" && typeof msg.key === "string") {
-            const rawMods = msg.modifiers && typeof msg.modifiers === "object"
-                ? msg.modifiers
-                : {};
             const keyEvent = {
                 key: msg.key,
                 code: typeof msg.code === "string" ? msg.code : "",
                 value: typeof msg.value === "string" ? msg.value : "",
                 inputRev: typeof msg.inputRev === "number" ? msg.inputRev : 0,
                 enterSeq: typeof msg.enterSeq === "number" ? msg.enterSeq : 0,
-                modifiers: {
-                    ctrl: Boolean(rawMods.ctrl),
-                    meta: Boolean(rawMods.meta),
-                    shift: Boolean(rawMods.shift),
-                    alt: Boolean(rawMods.alt),
-                },
+                modifiers: parseModifiers(msg.modifiers),
                 repeat: Boolean(msg.repeat),
                 featureCode: typeof msg.featureCode === "string" ? msg.featureCode : null,
                 pluginId: typeof msg.pluginId === "string" ? msg.pluginId : null,
@@ -316,236 +443,258 @@ function createLukitClient(options = {}) {
                 updatedAt: typeof msg.updatedAt === "number" ? msg.updatedAt : Date.now(),
             };
             clipboardChangedListeners.forEach((fn) => fn(evt));
+            return;
         }
-    };
-    const getStandaloneBridge = () => {
-        if (typeof window === "undefined")
-            return null;
-        const w = window;
-        return typeof w.__lukitNativeInvoke === "function" ? w : null;
-    };
-    const onKeyDown = (event) => {
-        if (event.key === "Escape") {
-            const bridge = getStandaloneBridge();
-            if (bridge?.__lukitNativeInvoke) {
-                bridge
-                    .__lukitNativeInvoke("window.close", {
-                    label: bridge.__LUKIT_STANDALONE__?.label,
-                })
-                    .catch(() => { });
-            }
-            else {
-                postToHost({ type: "lukit:escape" });
-            }
-        }
-    };
-    if (typeof window !== "undefined") {
-        window.addEventListener("message", onMessage);
-        if (bindEscapeKey) {
-            window.addEventListener("keydown", onKeyDown);
-        }
-    }
-    function invoke(action, payload, timeoutMs) {
-        const bridge = getStandaloneBridge();
-        if (bridge?.__lukitNativeInvoke) {
-            return bridge.__lukitNativeInvoke(action, payload ?? {});
-        }
-        return new Promise((resolve, reject) => {
-            const reqId = seq++;
-            // 交互式弹窗（文件选择、凭证录入、交互截图）默认不强制超时
-            const isInteractive = action === "dialog.openFile" ||
-                action === "dialog.saveFile" ||
-                action === "dialog.pickSavePath" ||
-                action === "secrets.requestInput" ||
-                action === "screen.capture";
-            const effectiveTimeout = timeoutMs ?? (isInteractive ? 0 : defaultTimeoutMs);
-            const entry = {
-                resolve: resolve,
-                reject,
+        if (msg.type === "lukit:settings-changed") {
+            const evt = {
+                pluginId: typeof msg.pluginId === "string" ? msg.pluginId : "",
+                values: msg.values && typeof msg.values === "object"
+                    ? msg.values
+                    : {},
             };
-            if (effectiveTimeout > 0) {
-                entry.timer = setTimeout(() => {
-                    pending.delete(reqId);
-                    reject(new Error(`Lukit invoke timeout (${effectiveTimeout}ms): ${action}`));
-                }, effectiveTimeout);
-            }
-            pending.set(reqId, entry);
-            postToHost({
-                type: "lukit:invoke",
-                reqId,
-                action,
-                payload: payload ?? {},
-            });
-        });
-    }
-    return {
-        invoke,
-        /** 获取当前运行上下文（停靠 iframe 还是独立窗口） */
-        getWindowContext() {
-            const bridge = getStandaloneBridge();
-            if (bridge?.__LUKIT_STANDALONE__) {
-                return {
-                    standalone: true,
-                    pluginId: bridge.__LUKIT_STANDALONE__.pluginId,
-                    featureCode: bridge.__LUKIT_STANDALONE__.featureCode,
-                    label: bridge.__LUKIT_STANDALONE__.label,
-                    mode: bridge.__LUKIT_STANDALONE__.mode,
-                    params: bridge.__LUKIT_STANDALONE__.params !== undefined
-                        ? bridge.__LUKIT_STANDALONE__.params
-                        : lastEnterEvent?.params ?? null,
-                };
-            }
-            return { standalone: false };
-        },
-        /** 通知宿主退出当前插件并返回主搜索框（在独立窗口内则关闭当前独立窗口） */
-        escape() {
-            const bridge = getStandaloneBridge();
-            if (bridge?.__lukitNativeInvoke) {
-                bridge
-                    .__lukitNativeInvoke("window.close", {
-                    label: bridge.__LUKIT_STANDALONE__?.label,
-                })
-                    .catch(() => { });
-                return;
-            }
-            postToHost({ type: "lukit:escape" });
-        },
+            settingsChangedListeners.forEach((fn) => fn(evt));
+        }
+    };
+    const subscriptions = {
         /** 订阅宿主原子进入/重入事件（lukit:enter），默认回放最近一次已缓存的进入快照 */
         onEnter(listener, opts) {
-            enterListeners.add(listener);
+            const unsub = addListener(enterListeners, listener);
             if (opts?.replayLatest !== false && lastEnterEvent !== null) {
                 listener(lastEnterEvent);
             }
-            return () => enterListeners.delete(listener);
+            return unsub;
         },
         /** 订阅主搜索框透传给插件的实时输入 */
-        onInput(listener) {
-            inputListeners.add(listener);
-            return () => inputListeners.delete(listener);
-        },
+        onInput: (listener) => addListener(inputListeners, listener),
         /** 订阅宿主生命周期可见性变化（lukit:lifecycle） */
-        onLifecycle(listener) {
-            lifecycleListeners.add(listener);
-            return () => lifecycleListeners.delete(listener);
-        },
+        onLifecycle: (listener) => addListener(lifecycleListeners, listener),
         /** 订阅宿主钉住状态变化（lukit:pinned-changed） */
-        onPinnedChange(listener) {
-            pinnedListeners.add(listener);
-            return () => pinnedListeners.delete(listener);
-        },
+        onPinnedChange: (listener) => addListener(pinnedListeners, listener),
         /** 订阅系统剪贴板变更推送（需 clipboardHistory.read 权限） */
-        onClipboardChange(listener) {
-            clipboardChangedListeners.add(listener);
-            return () => clipboardChangedListeners.delete(listener);
-        },
+        onClipboardChange: (listener) => addListener(clipboardChangedListeners, listener),
         /** 订阅宿主主题（dark/light、mica/acrylic、accent）变化 */
-        onThemeChange(listener) {
-            themeListeners.add(listener);
-            return () => themeListeners.delete(listener);
-        },
+        onThemeChange: (listener) => addListener(themeListeners, listener),
         /** 订阅宿主通过快捷键或深链下发的页面路由切换事件（lukit:route） */
-        onRouteChange(listener) {
-            routeListeners.add(listener);
-            return () => routeListeners.delete(listener);
-        },
-        /** 订阅同插件其他独立窗口通过 window.postMessage 发来的点对点消息 */
+        onRouteChange: (listener) => addListener(routeListeners, listener),
         /** 订阅外部双击/“打开方式”传入的已授权文件列表（热复用窗口触发；冷启动通过 onEnter params 传入） */
-        onOpenFiles(listener) {
-            const onMsg = (ev) => {
-                if (ev.data && typeof ev.data === "object" && ev.data.type === "lukit://open-files") {
-                    listener(ev.data.payload ?? ev.data);
-                }
-            };
-            window.addEventListener("message", onMsg);
-            let unlistenTauri = null;
-            const tauriListen = window.__TAURI__?.event?.listen;
-            if (typeof tauriListen === "function") {
-                tauriListen("lukit://open-files", (e) => listener(e.payload)).then((fn) => {
-                    unlistenTauri = fn;
-                }).catch(() => { });
-            }
-            return () => {
-                window.removeEventListener("message", onMsg);
-                if (unlistenTauri)
-                    unlistenTauri();
-            };
-        },
+        onOpenFiles: (listener) => subscribeHostOrTauriEvent("lukit://open-files", listener),
         /** 订阅窗口原生文件拖放事件（宿主自动授予拖入文件同级目录作用域并生成 lukitmedia:// URL） */
-        onFileDrop(listener) {
-            const onMsg = (ev) => {
-                if (ev.data && typeof ev.data === "object" && ev.data.type === "lukit://file-drop") {
-                    listener(ev.data.payload ?? ev.data);
-                }
-            };
-            window.addEventListener("message", onMsg);
-            let unlistenTauri = null;
-            const tauriListen = window.__TAURI__?.event?.listen;
-            if (typeof tauriListen === "function") {
-                tauriListen("lukit://file-drop", (e) => listener(e.payload)).then((fn) => {
-                    unlistenTauri = fn;
-                }).catch(() => { });
-            }
-            return () => {
-                window.removeEventListener("message", onMsg);
-                if (unlistenTauri)
-                    unlistenTauri();
-            };
-        },
+        onFileDrop: (listener) => subscribeHostOrTauriEvent("lukit://file-drop", listener),
         /** 订阅 fs.watchDir 目录变更事件 */
-        onFsDirChanged(listener) {
-            const onMsg = (ev) => {
-                if (ev.data && typeof ev.data === "object" && ev.data.type === "lukit://fs-dir-changed") {
-                    listener(ev.data.payload ?? ev.data);
-                }
-            };
-            window.addEventListener("message", onMsg);
-            let unlistenTauri = null;
-            const tauriListen = window.__TAURI__?.event?.listen;
-            if (typeof tauriListen === "function") {
-                tauriListen("lukit://fs-dir-changed", (e) => listener(e.payload)).then((fn) => {
-                    unlistenTauri = fn;
-                }).catch(() => { });
-            }
-            return () => {
-                window.removeEventListener("message", onMsg);
-                if (unlistenTauri)
-                    unlistenTauri();
-            };
-        },
-        onWindowMessage(listener) {
-            windowMessageListeners.add(listener);
-            return () => windowMessageListeners.delete(listener);
-        },
+        onFsDirChanged: (listener) => subscribeHostOrTauriEvent("lukit://fs-dir-changed", listener),
+        /** 订阅同插件其他独立窗口通过 window.postMessage 发来的点对点消息 */
+        onWindowMessage: (listener) => addListener(windowMessageListeners, listener),
         /** 订阅流式长驻 Sidecar 进程推送的 stdout / stderr / exit 事件 */
-        onSidecarEvent(listener) {
-            sidecarEventListeners.add(listener);
-            return () => sidecarEventListeners.delete(listener);
-        },
+        onSidecarEvent: (listener) => addListener(sidecarEventListeners, listener),
         /** 订阅独立窗口位置或尺寸变化事件（用于悬浮窗拖拽后持久化位置） */
-        onBoundsChange(listener) {
-            windowBoundsListeners.add(listener);
-            return () => windowBoundsListeners.delete(listener);
-        },
+        onBoundsChange: (listener) => addListener(windowBoundsListeners, listener),
         /** 订阅系统全屏应用状态变化事件（全屏游戏/视频/PPT 时自动隐藏悬浮窗） */
-        onFullscreenChange(listener) {
-            fullscreenListeners.add(listener);
-            return () => fullscreenListeners.delete(listener);
-        },
+        onFullscreenChange: (listener) => addListener(fullscreenListeners, listener),
         /** 订阅插件在 Lukit 系统托盘中挂载的快捷子菜单点击事件 */
-        onTrayMenuClick(listener) {
-            trayMenuClickListeners.add(listener);
-            return () => trayMenuClickListeners.delete(listener);
-        },
+        onTrayMenuClick: (listener) => addListener(trayMenuClickListeners, listener),
         /** 订阅显示器拓扑、DPI 或系统主题设置变化事件（用于重算任务栏坐标与深浅色） */
-        onDisplayChange(listener) {
-            displayChangeListeners.add(listener);
-            return () => displayChangeListeners.delete(listener);
-        },
+        onDisplayChange: (listener) => addListener(displayChangeListeners, listener),
         /** 订阅系统休眠/唤醒与电源状态变更事件（唤醒时可重置网速基线避免假峰值） */
-        onPowerEvent(listener) {
-            powerEventListeners.add(listener);
-            return () => powerEventListeners.delete(listener);
+        onPowerEvent: (listener) => addListener(powerEventListeners, listener),
+        /** 订阅宿主设置面板修改插件声明式配置项后推送的实时变更事件（lukit:settings-changed） */
+        onSettingsChanged: (listener) => addListener(settingsChangedListeners, listener),
+        /** 订阅统一流式输出事件（`http.fetchStream` / `runtime.invokeStream`） */
+        onStreamEvent: (listener) => addListener(streamEventListeners, listener),
+    };
+    return {
+        onMessage,
+        subscriptions,
+        getLastEnterEvent: () => lastEnterEvent,
+        getLastAppliedInputRev: () => lastAppliedInputRev,
+        onInputSubmit: (listener) => addListener(inputSubmitListeners, listener),
+        onInputKeyDown: (listener) => addListener(inputKeyDownListeners, listener),
+        clearAll() {
+            lastEnterEvent = null;
+            enterListeners.clear();
+            inputListeners.clear();
+            inputSubmitListeners.clear();
+            inputKeyDownListeners.clear();
+            themeListeners.clear();
+            routeListeners.clear();
+            lifecycleListeners.clear();
+            pinnedListeners.clear();
+            clipboardChangedListeners.clear();
+            windowMessageListeners.clear();
+            sidecarEventListeners.clear();
+            windowBoundsListeners.clear();
+            fullscreenListeners.clear();
+            trayMenuClickListeners.clear();
+            displayChangeListeners.clear();
+            powerEventListeners.clear();
+            settingsChangedListeners.clear();
+            streamEventListeners.clear();
         },
+    };
+}
+return { createClientEvents };
+})();
+
+// --- src/client/streams.js ---
+const __mod_2 = (() => {
+/**
+ * 将宿主 `lukit:stream-event` 推送事件桥接为标准 `AsyncIterable<LukitStreamEvent>`，
+ * 支持 `AbortSignal` 与 `for await` 提前 `break` 时自动发送 `stream.cancel`。
+ */
+function createStreamHandle(openPromise, invoke, onStreamEvent, signal) {
+    let targetStreamId = null;
+    let closed = false;
+    let cancelled = false;
+    let cancelDispatched = false;
+    const bufferedBeforeId = [];
+    const queue = [];
+    const waiters = [];
+    const wakeAllDone = () => {
+        while (waiters.length > 0) {
+            const resolve = waiters.shift();
+            resolve?.({ value: undefined, done: true });
+        }
+    };
+    const pushEvent = (ev) => {
+        if (closed)
+            return;
+        if (ev.kind === "done" || ev.kind === "error") {
+            closed = true;
+        }
+        if (waiters.length > 0) {
+            const resolve = waiters.shift();
+            resolve?.({ value: ev, done: false });
+            if (closed) {
+                cleanup();
+                wakeAllDone();
+            }
+            return;
+        }
+        queue.push(ev);
+        if (closed) {
+            cleanup();
+        }
+    };
+    const unlisten = onStreamEvent((ev) => {
+        if (!ev || typeof ev.streamId !== "string")
+            return;
+        if (targetStreamId === null) {
+            bufferedBeforeId.push(ev);
+            return;
+        }
+        if (ev.streamId === targetStreamId) {
+            pushEvent(ev);
+        }
+    });
+    const dispatchCancelOnce = async (sid) => {
+        if (cancelDispatched)
+            return false;
+        cancelDispatched = true;
+        try {
+            const res = await invoke("stream.cancel", { streamId: sid });
+            return Boolean(res?.cancelled);
+        }
+        catch {
+            return false;
+        }
+    };
+    const cancel = async () => {
+        if (cancelled)
+            return false;
+        cancelled = true;
+        closed = true;
+        cleanup();
+        wakeAllDone();
+        try {
+            const meta = await openPromise;
+            return await dispatchCancelOnce(meta.streamId);
+        }
+        catch {
+            return false;
+        }
+    };
+    const onAbort = () => {
+        void cancel();
+    };
+    const cleanup = () => {
+        unlisten();
+        if (signal) {
+            signal.removeEventListener("abort", onAbort);
+        }
+    };
+    if (signal) {
+        if (signal.aborted) {
+            void cancel();
+        }
+        else {
+            signal.addEventListener("abort", onAbort, { once: true });
+        }
+    }
+    openPromise.then((meta) => {
+        targetStreamId = meta.streamId;
+        for (const ev of bufferedBeforeId.splice(0)) {
+            if (ev.streamId === targetStreamId) {
+                pushEvent(ev);
+            }
+        }
+        if (cancelled) {
+            void dispatchCancelOnce(meta.streamId);
+        }
+    }, (err) => {
+        pushEvent({
+            streamId: "",
+            kind: "error",
+            error: err instanceof Error ? err.message : String(err),
+            code: "OPEN_FAILED",
+        });
+    });
+    const iterator = {
+        next() {
+            if (queue.length > 0) {
+                const next = queue.shift();
+                return Promise.resolve({ value: next, done: false });
+            }
+            if (closed) {
+                return Promise.resolve({
+                    value: undefined,
+                    done: true,
+                });
+            }
+            return new Promise((resolve) => {
+                waiters.push(resolve);
+            });
+        },
+        return() {
+            if (!closed) {
+                void cancel();
+            }
+            return Promise.resolve({
+                value: undefined,
+                done: true,
+            });
+        },
+    };
+    return {
+        meta: openPromise,
+        get streamId() {
+            return openPromise.then((m) => m.streamId);
+        },
+        cancel,
+        [Symbol.asyncIterator]() {
+            return iterator;
+        },
+    };
+}
+return { createStreamHandle };
+})();
+
+// --- src/client/namespacesCore.js ---
+const __mod_3 = (() => {
+const { getStandaloneBridge } = __mod_0;
+const { createStreamHandle } = __mod_2;
+function createCoreNamespaces(deps) {
+    const { invoke, postToHost, getLastAppliedInputRev, onInput, onInputSubmit, onInputKeyDown, onStreamEvent, } = deps;
+    let clientOpSeq = 1;
+    return {
         /** 双向控制 Lukit 宿主顶部输入框（独立窗口模式下自动安全静默跳过） */
         input: {
             /** 设置宿主顶部输入框内容（传 "" 等价于清空） */
@@ -556,7 +705,7 @@ function createLukitClient(options = {}) {
                     type: "lukit:input-control",
                     action: "set",
                     value: String(value ?? ""),
-                    baseRev: lastAppliedInputRev,
+                    baseRev: getLastAppliedInputRev(),
                     clientOpId: clientOpSeq++,
                     focus: Boolean(options?.focus),
                     select: Boolean(options?.select),
@@ -571,7 +720,7 @@ function createLukitClient(options = {}) {
                     type: "lukit:input-control",
                     action: "clear",
                     value: "",
-                    baseRev: lastAppliedInputRev,
+                    baseRev: getLastAppliedInputRev(),
                     clientOpId: clientOpSeq++,
                     focus: Boolean(options?.focus),
                     silent: Boolean(options?.silent),
@@ -627,51 +776,16 @@ function createLukitClient(options = {}) {
             },
             /** 订阅宿主顶部输入框实时输入（onInput 的语义化别名） */
             onChange(listener) {
-                inputListeners.add(listener);
-                return () => inputListeners.delete(listener);
+                return onInput(listener);
             },
             /** 订阅宿主顶部输入框按下 Enter（含修饰键）的提交事件 */
             onSubmit(listener) {
-                inputSubmitListeners.add(listener);
-                return () => inputSubmitListeners.delete(listener);
+                return onInputSubmit(listener);
             },
             /** 订阅宿主顶部输入框按需转发的按键事件（需通过 configure({ forwardKeys }) 声明） */
             onKeyDown(listener) {
-                inputKeyDownListeners.add(listener);
-                return () => inputKeyDownListeners.delete(listener);
+                return onInputKeyDown(listener);
             },
-        },
-        /** 释放监听器（单页插件卸载时调用） */
-        dispose() {
-            if (typeof window !== "undefined") {
-                window.removeEventListener("message", onMessage);
-                if (bindEscapeKey) {
-                    window.removeEventListener("keydown", onKeyDown);
-                }
-            }
-            pending.forEach((entry) => {
-                if (entry.timer)
-                    clearTimeout(entry.timer);
-                entry.reject(new Error("Lukit client disposed"));
-            });
-            pending.clear();
-            lastEnterEvent = null;
-            enterListeners.clear();
-            inputListeners.clear();
-            inputSubmitListeners.clear();
-            inputKeyDownListeners.clear();
-            themeListeners.clear();
-            routeListeners.clear();
-            lifecycleListeners.clear();
-            pinnedListeners.clear();
-            clipboardChangedListeners.clear();
-            windowMessageListeners.clear();
-            sidecarEventListeners.clear();
-            windowBoundsListeners.clear();
-            fullscreenListeners.clear();
-            trayMenuClickListeners.clear();
-            displayChangeListeners.clear();
-            powerEventListeners.clear();
         },
         selection: {
             /** 读取当前前台应用所选中的文本（需声明 `selection.read` 权限） */
@@ -710,10 +824,23 @@ function createLukitClient(options = {}) {
             revealInExplorer: (path) => invoke("shell.revealInExplorer", { path }),
             showFileProperties: (filePath) => invoke("shell.showFileProperties", { filePath }),
             openWith: (filePath) => invoke("shell.openWith", { filePath }),
-            exec: (command, args) => invoke("shell.exec", { command, args }),
+            exec: (command, args, options) => invoke("shell.exec", { command, args, ...options }),
         },
         http: {
             fetch: (opts) => invoke("http.fetch", opts),
+            /** 流式 HTTP 请求（支持 SSE / NDJSON / UTF-8 文本 / Base64 与 AbortSignal，返回 AsyncIterable 句柄） */
+            fetchStream: (opts) => {
+                const { signal, ...rest } = opts;
+                return createStreamHandle(invoke("http.fetchStream", rest), invoke, onStreamEvent, signal);
+            },
+        },
+        stream: {
+            cancel: (streamId) => invoke("stream.cancel", { streamId }),
+        },
+        /** 0-WebView 搜索行内预览本地索引（需声明 `search.inline` 权限） */
+        search: {
+            setInlineItems: (items) => invoke("search.setInlineItems", { items }),
+            clearInlineItems: () => invoke("search.clearInlineItems", {}),
         },
         ui: {
             notify: (message, optsOrDuration) => invoke("ui.notify", typeof optsOrDuration === "number"
@@ -743,7 +870,10 @@ function createLukitClient(options = {}) {
             startDragging: (label) => invoke("window.startDragging", label ? { label } : {}),
             setAlwaysOnTop: (alwaysOnTop, labelOrOpts) => {
                 if (typeof labelOrOpts === "string") {
-                    return invoke("window.setAlwaysOnTop", { alwaysOnTop, label: labelOrOpts });
+                    return invoke("window.setAlwaysOnTop", {
+                        alwaysOnTop,
+                        label: labelOrOpts,
+                    });
                 }
                 return invoke("window.setAlwaysOnTop", {
                     alwaysOnTop,
@@ -762,6 +892,15 @@ function createLukitClient(options = {}) {
             hide: (opts) => invoke("window.hide", typeof opts === "string"
                 ? { label: opts, target: "plugin" }
                 : opts ?? {}),
+            setPinned: (pinned, opts) => invoke("window.setPinned", typeof opts === "string"
+                ? { pinned, label: opts, target: "plugin" }
+                : { pinned, ...(opts ?? {}) }),
+            getPinned: (opts) => invoke("window.getPinned", typeof opts === "string"
+                ? { label: opts, target: "plugin" }
+                : opts ?? {}),
+            setLayout: (layout) => invoke("window.setLayout", layout),
+            getLayout: (featureCode) => invoke("window.getLayout", featureCode ? { featureCode } : {}),
+            openMain: (opts) => invoke("window.openMain", opts ?? {}),
             hideAndPaste: (payload) => invoke("window.hideAndPaste", payload),
             /** 动态调整当前停靠插件的宿主窗口高度（独立窗口模式下自动安全静默跳过） */
             setHeight(height, options) {
@@ -791,7 +930,8 @@ function createLukitClient(options = {}) {
                 const el = target ?? document.body ?? document.documentElement;
                 if (!el)
                     return () => { };
-                const padding = typeof options?.padding === "number" && Number.isFinite(options.padding)
+                const padding = typeof options?.padding === "number" &&
+                    Number.isFinite(options.padding)
                     ? options.padding
                     : 0;
                 let lastSent = null;
@@ -825,6 +965,41 @@ function createLukitClient(options = {}) {
                 return () => ro.disconnect();
             },
         },
+        /** 宿主能力探测与跨插件动作接力（零额外权限） */
+        host: {
+            getCapabilities: () => invoke("host.getCapabilities"),
+            handoff: (opts) => invoke("host.handoff", opts),
+        },
+        /** 通用本地 AI / 二进制运行时状态查询与按需调用（OCR / TTS / STT / LLM / Embedding / ASR） */
+        runtime: {
+            listCapabilities: () => invoke("runtime.listCapabilities"),
+            getStatus: (capability) => invoke("runtime.getStatus", { capability }),
+            invoke: (opts) => invoke("runtime.invoke", opts),
+            /** 流式调用本地共享运行时（支持进度/增量分块与 AbortSignal） */
+            invokeStream: (opts) => {
+                const { signal, ...rest } = opts;
+                return createStreamHandle(invoke("runtime.invokeStream", rest), invoke, onStreamEvent, signal);
+            },
+        },
+        sidecar: {
+            invoke: (method, params) => invoke("sidecar.invoke", { method, params }),
+            spawn: (opts) => invoke("sidecar.spawn", opts ?? {}),
+            ensure: (opts) => invoke("sidecar.ensure", opts ?? {}),
+            send: (sessionId, payload) => invoke("sidecar.send", typeof payload === "string"
+                ? { sessionId, data: payload }
+                : { sessionId, json: payload }),
+            kill: (sessionId) => invoke("sidecar.kill", sessionId ? { sessionId } : {}),
+            list: () => invoke("sidecar.list"),
+        },
+    };
+}
+return { createCoreNamespaces };
+})();
+
+// --- src/client/namespacesMedia.js ---
+const __mod_4 = (() => {
+function createMediaNamespaces(invoke) {
+    return {
         storage: {
             writeBlob: (payload) => invoke("storage.writeBlob", payload),
             readBlob: (key) => invoke("storage.readBlob", { key }),
@@ -884,16 +1059,6 @@ function createLukitClient(options = {}) {
         mouse: {
             sendWheel: (opts) => invoke("input.sendWheel", opts),
         },
-        sidecar: {
-            invoke: (method, params) => invoke("sidecar.invoke", { method, params }),
-            spawn: (opts) => invoke("sidecar.spawn", opts ?? {}),
-            ensure: (opts) => invoke("sidecar.ensure", opts ?? {}),
-            send: (sessionId, payload) => invoke("sidecar.send", typeof payload === "string"
-                ? { sessionId, data: payload }
-                : { sessionId, json: payload }),
-            kill: (sessionId) => invoke("sidecar.kill", sessionId ? { sessionId } : {}),
-            list: () => invoke("sidecar.list"),
-        },
         fs: {
             read: () => invoke("fs.read"),
             write: (data) => invoke("fs.write", { data }),
@@ -950,10 +1115,87 @@ function createLukitClient(options = {}) {
         },
     };
 }
+return { createMediaNamespaces };
+})();
+
+// --- lukit-sdk.js ---
+const __mod_5 = (() => {
+/**
+ * @taolito/lukit-plugin-sdk — Lukit 沙箱插件客户端 SDK（TypeScript）
+ *
+ * 零外部依赖，封装与 Lukit 宿主（PluginHostView + Rust 权限网关）之间的
+ * postMessage 通信协议，完整覆盖 P0 / P1 / P2-P3 全部宿主能力。
+ */
+const { createInvokeTransport, createPostToHost, getStandaloneWindowContext, sendEscapeToHost } = __mod_0;
+const { createClientEvents } = __mod_1;
+const { createCoreNamespaces } = __mod_3;
+const { createMediaNamespaces } = __mod_4;
+const LUKIT_PROTOCOL_VERSION = 2;
+/**
+ * 创建强类型的 Lukit 插件客户端实例。
+ */
+function createLukitClient(options = {}) {
+    const defaultTimeoutMs = options.defaultTimeoutMs ?? 30000;
+    const bindEscapeKey = options.bindEscapeKey ?? true;
+    const postToHost = createPostToHost(LUKIT_PROTOCOL_VERSION);
+    const transport = createInvokeTransport({ defaultTimeoutMs, postToHost });
+    const events = createClientEvents({
+        protocolVersion: LUKIT_PROTOCOL_VERSION,
+        onResponse: transport.handleResponse,
+    });
+    const onKeyDown = (event) => {
+        if (event.key === "Escape") {
+            sendEscapeToHost(postToHost);
+        }
+    };
+    if (typeof window !== "undefined") {
+        window.addEventListener("message", events.onMessage);
+        if (bindEscapeKey) {
+            window.addEventListener("keydown", onKeyDown);
+        }
+    }
+    const coreNamespaces = createCoreNamespaces({
+        invoke: transport.invoke,
+        postToHost,
+        getLastAppliedInputRev: events.getLastAppliedInputRev,
+        onInput: events.subscriptions.onInput,
+        onInputSubmit: events.onInputSubmit,
+        onInputKeyDown: events.onInputKeyDown,
+        onStreamEvent: events.subscriptions.onStreamEvent,
+    });
+    const mediaNamespaces = createMediaNamespaces(transport.invoke);
+    return {
+        invoke: transport.invoke,
+        /** 获取当前运行上下文（停靠 iframe 还是独立窗口） */
+        getWindowContext() {
+            return getStandaloneWindowContext(events.getLastEnterEvent());
+        },
+        /** 通知宿主退出当前插件并返回主搜索框（在独立窗口内则关闭当前独立窗口） */
+        escape() {
+            sendEscapeToHost(postToHost);
+        },
+        ...events.subscriptions,
+        /** 释放监听器（单页插件卸载时调用） */
+        dispose() {
+            if (typeof window !== "undefined") {
+                window.removeEventListener("message", events.onMessage);
+                if (bindEscapeKey) {
+                    window.removeEventListener("keydown", onKeyDown);
+                }
+            }
+            transport.rejectAllPending("Lukit client disposed");
+            events.clearAll();
+        },
+        ...coreNamespaces,
+        ...mediaNamespaces,
+    };
+}
+return { LUKIT_PROTOCOL_VERSION, createLukitClient };
+})();
 
 globalScope.LukitSDK = {
-  LUKIT_PROTOCOL_VERSION: LUKIT_PROTOCOL_VERSION,
-  createClient: createLukitClient,
-  createLukitClient: createLukitClient,
+  LUKIT_PROTOCOL_VERSION: __mod_5.LUKIT_PROTOCOL_VERSION,
+  createClient: __mod_5.createLukitClient,
+  createLukitClient: __mod_5.createLukitClient,
 };
 })(typeof window !== "undefined" ? window : globalThis);

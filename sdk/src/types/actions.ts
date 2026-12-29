@@ -1,3 +1,10 @@
+import type { PluginInlineIndexItem } from "./host_window";
+import type {
+  HttpFetchStreamOpenResult,
+  HttpFetchStreamOptions,
+  RuntimeInvokeStreamOpenResult,
+  RuntimeInvokeStreamOptions,
+} from "./stream";
 import type {
   SelectionReadOptions,
   SelectionReadResult,
@@ -95,9 +102,12 @@ import type {
 } from "./sidecar_fs";
 import type {
   ConfigureHostInputOptions,
+  HostCapabilities,
   HostClipboardChangedEvent,
   HostEnterEvent,
   HostForwardKey,
+  HostHandoffOptions,
+  HostHandoffResult,
   HostInputKeyEvent,
   HostInputMeta,
   HostInputModifiers,
@@ -115,6 +125,8 @@ import type {
   PluginWindowInfo,
   PluginWindowMode,
   PluginWindowPerformanceProfile,
+  RuntimeCapabilityStatus,
+  RuntimeInvokeOptions,
   SetHostHeightOptions,
   SetHostInputOptions,
   ShortcutOpenMode,
@@ -173,6 +185,14 @@ export interface LukitPluginPermissionMap {
   "shell.openExternal": { args: { url: string }; result: { ok: boolean } };
   "shell.revealInExplorer": { args: { path: string }; result: { ok: boolean } };
   "http.fetch": { args: HttpFetchOptions; result: HttpFetchResult };
+  "http.fetchStream": {
+    args: Omit<HttpFetchStreamOptions, "signal">;
+    result: HttpFetchStreamOpenResult;
+  };
+  "stream.cancel": {
+    args: { streamId: string };
+    result: { ok: boolean; cancelled: boolean };
+  };
   "ui.notify": {
     args: {
       message?: string;
@@ -250,6 +270,32 @@ export interface LukitPluginPermissionMap {
   "window.hide": {
     args: { label?: string; target?: "main" | "plugin" };
     result: { ok: boolean; target?: "main" | "plugin"; label?: string | null };
+  };
+  "window.setPinned": {
+    args: { pinned?: boolean; label?: string; target?: "main" | "plugin" };
+    result: { ok: boolean; target: "main" | "plugin"; pinned: boolean };
+  };
+  "window.getPinned": {
+    args: { label?: string; target?: "main" | "plugin" };
+    result: { target: "main" | "plugin"; pinned: boolean };
+  };
+  "window.setLayout": {
+    args: OpenPluginWindowOptions & { featureCode?: string };
+    result: { ok: boolean; key: string; applied: boolean };
+  };
+  "window.getLayout": {
+    args: { featureCode?: string };
+    result: { key: string; layout: OpenPluginWindowOptions | null };
+  };
+  "window.openMain": {
+    args: {
+      featureCode?: string;
+      route?: string;
+      params?: unknown;
+      closeSelf?: boolean;
+      label?: string;
+    };
+    result: { ok: boolean };
   };
   "window.hideAndPaste": {
     args: {
@@ -717,8 +763,40 @@ export interface LukitPluginPermissionMap {
     result: { ok: boolean };
   };
   "shell.exec": {
-    args: { command: string; args?: string[] };
+    args: { command: string; args?: string[]; cwd?: string; timeoutMs?: number };
     result: { status: number | null; stdout: string; stderr: string };
+  };
+  "host.getCapabilities": {
+    args: Record<string, never>;
+    result: HostCapabilities;
+  };
+  "host.handoff": {
+    args: HostHandoffOptions;
+    result: HostHandoffResult;
+  };
+  "runtime.listCapabilities": {
+    args: Record<string, never>;
+    result: { items: RuntimeCapabilityStatus[] };
+  };
+  "runtime.getStatus": {
+    args: { capability: string };
+    result: RuntimeCapabilityStatus;
+  };
+  "runtime.invoke": {
+    args: RuntimeInvokeOptions;
+    result: unknown;
+  };
+  "runtime.invokeStream": {
+    args: Omit<RuntimeInvokeStreamOptions, "signal">;
+    result: RuntimeInvokeStreamOpenResult;
+  };
+  "search.setInlineItems": {
+    args: { items: PluginInlineIndexItem[] };
+    result: { ok: boolean; count: number };
+  };
+  "search.clearInlineItems": {
+    args: Record<string, never>;
+    result: { ok: boolean };
   };
 }
 

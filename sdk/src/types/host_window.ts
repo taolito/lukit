@@ -134,6 +134,12 @@ export interface HostClipboardChangedEvent {
   updatedAt: number;
 }
 
+/** 宿主设置面板修改插件声明式配置后推送的实时变更事件（lukit:settings-changed） */
+export interface HostSettingsChangedEvent {
+  pluginId: string;
+  values: Record<string, unknown>;
+}
+
 export interface HostInputModifiers {
   ctrl: boolean;
   meta: boolean;
@@ -295,5 +301,116 @@ export interface StandaloneWindowContext {
 export interface SidecarInvokeOptions {
   method: string;
   params?: Record<string, unknown>;
+}
+
+/** 插件内嵌生命周期声明："warm"（默认，短时保活并按空闲 TTL 自动释放）| "ephemeral"（用完即走，退出立即卸载） */
+export type PluginLifecycleMode = "warm" | "ephemeral";
+
+/** 功能入口承载模式："inline"（默认宿主主窗内嵌）| "window"（直开独立窗口，跳过内嵌 iframe 挂载）| "headless"（0-WebView 无头直执行 Sidecar RPC） */
+export type PluginFeatureEntryMode = "inline" | "window" | "headless";
+
+/** 无头功能直执行声明（entryMode="headless" 时跳过 WebView/iframe，直接执行一次性 Sidecar RPC 并可选复制结果） */
+export interface PluginHeadlessActionSpec {
+  /** 目标 Sidecar JSON-RPC 方法名 */
+  sidecarMethod: string;
+  /** 透传给 Sidecar 的静态参数对象 */
+  params?: Record<string, unknown>;
+  /** 可选：从返回结果中提取指定字段（传 "." 表示根字符串）写入系统剪贴板 */
+  copyField?: string;
+}
+
+/** 搜索结果行内即时预览（选中/回车可直接复制 copyValue，无需进入插件界面） */
+export interface InlinePreview {
+  text: string;
+  copyValue: string;
+  badge?: string | null;
+  action?: "copy" | "open-plugin" | "headless" | null;
+  pluginId?: string | null;
+  featureCode?: string | null;
+  params?: unknown;
+}
+
+/** `search.setInlineItems` 推送的 Kind A 本地行内预览索引条目 */
+export interface PluginInlineIndexItem {
+  id: string;
+  title: string;
+  subtitle?: string;
+  keywords?: string[];
+  copyValue: string;
+  badge?: string | null;
+  action?: "copy" | "open-plugin" | "headless";
+  featureCode?: string;
+  params?: unknown;
+}
+
+/** `host.getCapabilities` 返回的宿主版本、协议版本与支持能力清单 */
+export interface HostCapabilities {
+  hostVersion: string;
+  protocolVersion: number;
+  platform: string;
+  arch: string;
+  features: string[];
+  actions: string[];
+  runtimeCapabilities: string[];
+}
+
+/** 跨插件动作接力参数（可直达指定 targetPluginId 或交回主搜索框由用户挑选承接插件） */
+export interface HostHandoffOptions {
+  kind?: "text" | "image" | "files";
+  text?: string;
+  frameId?: string;
+  region?: { x: number; y: number; width: number; height: number };
+  dataUrl?: string;
+  base64?: string;
+  paths?: string[];
+  targetPluginId?: string;
+  featureCode?: string;
+  route?: string;
+  params?: unknown;
+  closeSelf?: boolean;
+  label?: string;
+}
+
+export interface HostHandoffResult {
+  ok: boolean;
+  kind: "text" | "image" | "files";
+  targetPluginId?: string | null;
+}
+
+export interface RuntimePackageSummary {
+  id: string;
+  category: string;
+  version: string;
+  dir: string;
+  entryBinaryPath?: string | null;
+  installedAtMs: number;
+  meta: unknown;
+}
+
+export interface RuntimeCapabilityStatus {
+  capability: string;
+  runtimeCategory: string;
+  modelCategory: string;
+  ready: boolean;
+  installedRuntimes: RuntimePackageSummary[];
+  installedModels: RuntimePackageSummary[];
+}
+
+/** `runtime.invoke` 调用宿主共享本地 AI / 二进制运行时能力的参数 */
+export interface RuntimeInvokeOptions {
+  /** 运行时能力标识（如 "ocr" / "tts" / "stt" / "llm" / "embedding" / "asr"） */
+  capability: string;
+  /** 目标运行时 RPC 方法名 */
+  method: string;
+  /** 透传给运行时的调用参数 */
+  params?: Record<string, unknown>;
+  /** 可选：指定已安装的运行时包 ID */
+  runtimeId?: string;
+  /** 可选：指定已安装的模型包 ID */
+  modelId?: string;
+  /** 可选：运行时常驻进程空闲自动回收超时（秒） */
+  idleTimeoutSecs?: number;
+  /** 可选：单次 RPC 超时时间（毫秒，默认 30000，范围 1000..180000） */
+  timeoutMs?: number;
 }
 
