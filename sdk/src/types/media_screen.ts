@@ -108,6 +108,14 @@ export interface ScreenCaptureOptions extends ImageTransferOptions {
   region?: CaptureRegion;
   /** 像素格式：png（默认）| raw_rgba（跳过 PNG 编码，默认走 encoding: "frame" 零拷贝通道） */
   format?: ScreenCaptureFormat;
+  /** 抓屏时并行探测光标下的初始最深层 UI 元素（无全屏遮罩遮挡，一步命中） */
+  includeInitialElement?: boolean;
+  /** 配合 includeInitialElement 返回命中元素的可见祖先链 */
+  includeAncestors?: boolean;
+  /** 配合 includeInitialElement 返回命中元素的可见兄弟节点 */
+  includeSiblings?: boolean;
+  /** 后台预热宿主内存 UI 空间索引，供遮罩出现后微秒级 hit-test */
+  preloadUiSnapshot?: boolean;
 }
 
 export interface WindowBoundsInfo {
@@ -219,6 +227,12 @@ export interface ScreenCaptureResult extends ClipboardImageResult {
   frameUrl?: string;
   /** 当前内存帧缓存总字节数 */
   frameTotalBytes?: number;
+  /** includeInitialElement=true 时返回的初始光标下元素 */
+  initialElement?: ElementRectInfo | null;
+  /** 抓屏瞬间的全局物理光标坐标 */
+  cursor?: { x: number; y: number } | null;
+  /** 是否已触发后台 UI 树空间索引预热 */
+  uiSnapshotPreloading?: boolean;
 }
 
 export interface DesktopWindowInfo {
@@ -244,6 +258,8 @@ export interface InspectElementOptions {
   maxDepth?: number;
   /** 单次 UIA 扩展采集时间预算（毫秒，默认 35，上限 150） */
   timeBudgetMs?: number;
+  /** 是否走常驻 UIA 线程 latest-wins 单槽队列（默认 true） */
+  latestWins?: boolean;
 }
 
 /** 祖先链或同级兄弟元素的轻量候选矩形 */
@@ -421,7 +437,9 @@ export interface OcrCapabilities {
 export interface OcrRecognizeOptions {
   /** 来自 screen.capture({ encoding: "frame" }) 的零拷贝帧 ID（推荐） */
   frameId?: string;
-  /** 配合 frameId 使用：在宿主 Rust 侧直接裁剪帧内子区域，跳过额外 cropFrame IPC 往返 */
+  /** 已授权的本地图片路径（支持多格式解码，配合 region 可原生裁剪识别） */
+  filePath?: string;
+  /** 配合 frameId 或 filePath 使用：在宿主 Rust 侧直接裁剪子区域，跳过额外 IPC 往返 */
   region?: CaptureRegion;
   /** 来自插件私有 Blob 存储的键名（需同时声明 storage.read） */
   blobKey?: string;
@@ -450,4 +468,27 @@ export interface OcrResult {
   /** 本次识别耗时（毫秒） */
   elapsedMs: number;
   lines: OcrLine[];
+}
+
+export interface UiProbeSnapshotMeta {
+  snapshotId: string;
+  nodeCount: number;
+  windowCount: number;
+  elapsedMs: number;
+  source: "uia" | "win32" | "unsupported" | string;
+  truncated: boolean;
+  snapshot?: UiTreeSnapshotResult;
+}
+
+export interface UiProbeHitTestOptions extends InspectElementOptions {
+  /** 最大祖先返回数量（默认 6，上限 16） */
+  maxAncestors?: number;
+  /** 内存索引未命中时是否回退到常驻 UIA 线程实时探测（默认 false） */
+  fallbackToUia?: boolean;
+}
+
+export interface UiProbeHitTestResult {
+  element: ElementRectInfo | null;
+  source: "snapshot" | "uia" | "miss" | string;
+  snapshotId?: string;
 }

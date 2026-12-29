@@ -24,6 +24,9 @@ import type {
   ElementRectInfo,
   InspectElementOptions,
   UiTreeSnapshotOptions,
+  UiProbeHitTestOptions,
+  UiProbeHitTestResult,
+  UiProbeSnapshotMeta,
   UiTreeSnapshotResult,
   FileDialogFilter,
   FullscreenStateInfo,
@@ -420,6 +423,22 @@ export interface LukitPluginPermissionMap {
     args: UiTreeSnapshotOptions;
     result: UiTreeSnapshotResult;
   };
+  "ui.inspectAt": {
+    args: { x: number; y: number } & InspectElementOptions;
+    result: { element: ElementRectInfo | null; source: string };
+  };
+  "ui.probeSnapshot": {
+    args: UiTreeSnapshotOptions & { includeNodes?: boolean };
+    result: UiProbeSnapshotMeta;
+  };
+  "ui.hitTest": {
+    args: { x: number; y: number } & UiProbeHitTestOptions;
+    result: UiProbeHitTestResult;
+  };
+  "ui.clearSnapshot": {
+    args: Record<string, never>;
+    result: { ok: boolean };
+  };
   "attachment.listFiles": {
     args: Record<string, never>;
     result: { files: AttachmentFileMeta[]; count: number };
@@ -550,6 +569,152 @@ export interface LukitPluginPermissionMap {
   "codec.decompress": {
     args: CodecDecompressOptions;
     result: CodecTransformResult;
+  };
+  "media.getUrls": {
+    args: { filePath: string; thumbWidth?: number };
+    result: { path: string; token: string; fileUrl: string; thumbUrl: string };
+  };
+  "fs.grantSiblingScope": {
+    args: { filePath: string; thumbWidth?: number };
+    result: { path: string; token: string; fileUrl: string; thumbUrl: string };
+  };
+  "fs.listDir": {
+    args: {
+      dirPath: string;
+      extensions?: string[];
+      sortBy?: "name" | "mtime" | "size" | "type";
+      descending?: boolean;
+      includeThumbs?: boolean;
+      thumbWidth?: number;
+      includeHidden?: boolean;
+    };
+    result: {
+      dir: string;
+      total: number;
+      items: Array<{
+        path: string;
+        name: string;
+        ext: string;
+        mime: string;
+        size: number;
+        modifiedAtMs: number;
+        fileUrl: string;
+        thumbUrl?: string | null;
+      }>;
+    };
+  };
+  "fs.watchDir": {
+    args: { dirPath: string; extensions?: string[] };
+    result: { ok: boolean; dir: string };
+  };
+  "fs.unwatchDir": {
+    args: { dirPath?: string };
+    result: { ok: boolean; stopped: number };
+  };
+  "fs.trashFile": {
+    args: { filePath: string };
+    result: { ok: boolean };
+  };
+  "fs.renameFile": {
+    args: { filePath: string; newName: string };
+    result: { ok: boolean; path: string; name: string };
+  };
+  "fs.copyFile": {
+    args: { srcPath: string; destPath: string; overwrite?: boolean };
+    result: { ok: boolean; path: string };
+  };
+  "fs.moveFile": {
+    args: { srcPath: string; destPath: string; overwrite?: boolean };
+    result: { ok: boolean; path: string };
+  };
+  "image.getMetadata": {
+    args: { filePath: string };
+    result: {
+      path: string;
+      name: string;
+      format: string;
+      ext: string;
+      mime: string;
+      fileSize: number;
+      width: number | null;
+      height: number | null;
+      bitDepth?: number | null;
+      colorType?: string | null;
+      orientation: number;
+      modifiedAtMs: number;
+      createdAtMs: number;
+      exif: Record<string, string | number>;
+    };
+  };
+  "image.save": {
+    args: {
+      srcPath: string;
+      destPath: string;
+      format?: "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff";
+      quality?: number;
+      overwrite?: boolean;
+      rotateDeg?: number;
+      flipH?: boolean;
+      flipV?: boolean;
+      crop?: { x: number; y: number; width: number; height: number };
+    };
+    result: { ok: boolean; path: string; width: number; height: number; format: string; bytes: number };
+  };
+  "window.setFullscreen": {
+    args: { fullscreen?: boolean; label?: string };
+    result: { ok: boolean; fullscreen: boolean };
+  };
+  "window.isFullscreen": {
+    args: { label?: string };
+    result: { fullscreen: boolean };
+  };
+  "window.maximize": {
+    args: { label?: string };
+    result: { ok: boolean };
+  };
+  "window.unmaximize": {
+    args: { label?: string };
+    result: { ok: boolean };
+  };
+  "window.isMaximized": {
+    args: { label?: string };
+    result: { maximized: boolean };
+  };
+  "window.minimize": {
+    args: { label?: string };
+    result: { ok: boolean };
+  };
+  "window.setTitle": {
+    args: { title: string; label?: string };
+    result: { ok: boolean };
+  };
+  "shell.showFileProperties": {
+    args: { filePath: string };
+    result: { ok: boolean };
+  };
+  "shell.openWith": {
+    args: { filePath: string };
+    result: { ok: boolean };
+  };
+  "system.setWallpaper": {
+    args: { filePath: string; fitMode?: "fill" | "fit" | "stretch" | "tile" | "center" };
+    result: { ok: boolean; path: string; fitMode: string };
+  };
+  "fileAssociations.getStatus": {
+    args: Record<string, never>;
+    result: { supported: boolean; registered: boolean; progId: string; extensions: string[] };
+  };
+  "fileAssociations.register": {
+    args: { extensions?: string[] };
+    result: { ok: boolean; supported: boolean; registered: boolean; progId: string; extensions: string[] };
+  };
+  "fileAssociations.unregister": {
+    args: Record<string, never>;
+    result: { ok: boolean };
+  };
+  "fileAssociations.openDefaultApps": {
+    args: Record<string, never>;
+    result: { ok: boolean };
   };
   "shell.exec": {
     args: { command: string; args?: string[] };
