@@ -655,6 +655,68 @@ pub(super) async fn handle(
             }
             Ok(json!({ "ok": true, "keepOpen": keep_open, "pasted": pasted }))
         }
+        "window.setFullscreen" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let fullscreen = payload
+                .get("fullscreen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let win = window::resolve_owned_plugin_window(app, plugin_id, label)?;
+            win.set_fullscreen(fullscreen)
+                .map_err(|e| LukitError::InvalidPluginAction(format!("切换全屏失败：{e}")))?;
+            Ok(json!({ "ok": true, "fullscreen": fullscreen }))
+        }
+        "window.isFullscreen" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let win = window::resolve_owned_plugin_window(app, plugin_id, label)?;
+            let fullscreen = win.is_fullscreen().unwrap_or(false);
+            Ok(json!({ "fullscreen": fullscreen }))
+        }
+        "window.maximize" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let win = window::resolve_owned_plugin_window(app, plugin_id, label)?;
+            win.maximize()
+                .map_err(|e| LukitError::InvalidPluginAction(format!("最大化窗口失败：{e}")))?;
+            Ok(json!({ "ok": true }))
+        }
+        "window.unmaximize" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let win = window::resolve_owned_plugin_window(app, plugin_id, label)?;
+            win.unmaximize()
+                .map_err(|e| LukitError::InvalidPluginAction(format!("还原窗口失败：{e}")))?;
+            Ok(json!({ "ok": true }))
+        }
+        "window.isMaximized" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let win = window::resolve_owned_plugin_window(app, plugin_id, label)?;
+            let maximized = win.is_maximized().unwrap_or(false);
+            Ok(json!({ "maximized": maximized }))
+        }
+        "window.minimize" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let win = window::resolve_owned_plugin_window(app, plugin_id, label)?;
+            win.minimize()
+                .map_err(|e| LukitError::InvalidPluginAction(format!("最小化窗口失败：{e}")))?;
+            Ok(json!({ "ok": true }))
+        }
+        "window.setTitle" => {
+            load_enabled_manifest(paths, plugin_id)?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let title = payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let win = window::resolve_owned_plugin_window(app, plugin_id, label)?;
+            win.set_title(title)
+                .map_err(|e| LukitError::InvalidPluginAction(format!("设置窗口标题失败：{e}")))?;
+            Ok(json!({ "ok": true }))
+        }
         _ => Err(LukitError::InvalidPluginAction(format!("未知的插件动作：{action}"))),
     }
 }

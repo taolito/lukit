@@ -1,3 +1,4 @@
+pub mod media_scope;
 pub mod ocr;
 mod attachment;
 mod codec_crypto;
