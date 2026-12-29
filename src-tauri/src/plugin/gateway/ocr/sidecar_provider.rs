@@ -18,7 +18,7 @@ use crate::window::DisplayRect;
 
 use super::{validate_rgba_input, OcrLine, OcrProvider, OcrRequest, OcrResult, OcrWord};
 
-pub const DEFAULT_OCR_RUNTIME_ID: &str = "lukit-ocr-runtime";
+pub const DEFAULT_OCR_RUNTIME_ID: &str = "lukit-runtime-ocr";
 pub const OCR_SIDECAR_PROTOCOL_VERSION: u32 = 1;
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
