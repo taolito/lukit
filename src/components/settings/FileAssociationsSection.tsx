@@ -146,7 +146,7 @@ export const FileAssociationsSection: React.FC = () => {
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
             <button
               type="button"
-              className="win-btn"
+              className="win-btn-secondary"
               onClick={() => void loadList()}
               disabled={loading}
             >
@@ -155,7 +155,7 @@ export const FileAssociationsSection: React.FC = () => {
             </button>
             <button
               type="button"
-              className="win-btn"
+              className="win-btn-secondary"
               onClick={() => void handleOpenSystemSettings()}
             >
               <ExternalLink size={14} />
@@ -251,7 +251,7 @@ export const FileAssociationsSection: React.FC = () => {
           }}
         >
           {items.length === 0
-            ? "当前没有已启用的插件声明 fileAssociations 或 fileCmds。"
+            ? "当前没有已启用的插件声明 fileAssociations。"
             : "没有匹配当前筛选条件的文件扩展名。"}
         </div>
       ) : (
@@ -330,7 +330,7 @@ export const FileAssociationsSection: React.FC = () => {
                   {selectedCandidate && (
                     <button
                       type="button"
-                      className="win-btn"
+                      className="win-btn-secondary"
                       title={`将 .${item.ext} 对应的「${selectedCandidate.pluginName}」注册到系统打开方式`}
                       onClick={() =>
                         void handleRegisterPlugin(

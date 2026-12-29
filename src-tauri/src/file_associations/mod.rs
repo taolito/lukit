@@ -173,24 +173,6 @@ pub fn list_file_association_arbitration(
                 });
             }
         }
-        for feat in &m.features {
-            for rule in &feat.file_cmds {
-                for raw_ext in &rule.extensions {
-                    let ext = raw_ext.trim().trim_start_matches('.').to_ascii_lowercase();
-                    if ext.is_empty() || !seen_for_plugin.insert(ext.clone()) {
-                        continue;
-                    }
-                    by_ext.entry(ext).or_default().push(FileAssociationCandidate {
-                        plugin_id: m.id.clone(),
-                        plugin_name: m.name.clone(),
-                        label: m.name.clone(),
-                        feature_code: Some(feat.code.clone()),
-                        window_id: None,
-                        is_default_declared: false,
-                    });
-                }
-            }
-        }
     }
 
     by_ext
