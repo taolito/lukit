@@ -116,31 +116,35 @@ export const OcrEngineControls: React.FC<OcrEngineControlsProps> = ({
         />
       </div>
 
-      <div className="win-ocr-sub-row">
-        <div className="win-custom-row-title">空闲自动退出</div>
-        <SegmentedControl
-          options={IDLE_TIMEOUT_OPTIONS}
-          value={
-            IDLE_TIMEOUT_OPTIONS.some(
-              (o) => o.value === ocrCfg.idleTimeoutSeconds
-            )
-              ? ocrCfg.idleTimeoutSeconds
-              : 90
-          }
-          onChange={(idleTimeoutSeconds) =>
-            void onUpdateOcrConfig({ idleTimeoutSeconds })
-          }
-        />
-      </div>
+      {ocrCfg.provider !== "system" && (
+        <div className="win-ocr-nested-children">
+          <div className="win-ocr-sub-row">
+            <div className="win-custom-row-title">空闲自动退出</div>
+            <SegmentedControl
+              options={IDLE_TIMEOUT_OPTIONS}
+              value={
+                IDLE_TIMEOUT_OPTIONS.some(
+                  (o) => o.value === ocrCfg.idleTimeoutSeconds
+                )
+                  ? ocrCfg.idleTimeoutSeconds
+                  : 90
+              }
+              onChange={(idleTimeoutSeconds) =>
+                void onUpdateOcrConfig({ idleTimeoutSeconds })
+              }
+            />
+          </div>
 
-      <div className="win-ocr-sub-row">
-        <div className="win-custom-row-title">跳过 180° 方向分类</div>
-        <WinToggleSwitch
-          checked={ocrCfg.skipCls}
-          onChange={(skipCls) => void onUpdateOcrConfig({ skipCls })}
-          ariaLabel="跳过 180° 方向分类"
-        />
-      </div>
+          <div className="win-ocr-sub-row">
+            <div className="win-custom-row-title">跳过 180° 方向分类</div>
+            <WinToggleSwitch
+              checked={ocrCfg.skipCls}
+              onChange={(skipCls) => void onUpdateOcrConfig({ skipCls })}
+              ariaLabel="跳过 180° 方向分类"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

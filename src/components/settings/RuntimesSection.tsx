@@ -19,7 +19,7 @@ import type {
   RuntimePackageSpec,
   RuntimesManifestDocument,
 } from "../../types/config";
-import { SettingsCard, WinToggleSwitch } from "./FluentControls";
+import { InlineBanner, SettingsCard, WinToggleSwitch } from "./FluentControls";
 import {
   DEFAULT_OCR_CONFIG,
   calcPackageSizeBytes,
@@ -424,10 +424,12 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
 
   return (
     <>
-      <div className="win-pane-header">
+      <header className="win-pane-header">
         <div className="win-pane-header-text">
-          <div className="win-pane-title">本地运行时</div>
-          <div className="win-pane-subtitle">管理插件共享的本地运行时与按需组件</div>
+          <h2 className="win-pane-title">本地运行时</h2>
+          <p className="win-pane-subtitle">
+            管理插件共享的本地运行时、OCR 引擎与离线模型组件
+          </p>
         </div>
         <button
           type="button"
@@ -438,13 +440,21 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
           <RefreshCw size={13} className={refreshing ? "win-spin" : ""} />
           <span>{refreshing ? "刷新中" : "刷新"}</span>
         </button>
-      </div>
+      </header>
 
       {actionNotice && (
-        <div className="win-regex-test-status is-match">{actionNotice}</div>
+        <InlineBanner
+          tone="success"
+          message={actionNotice}
+          onDismiss={() => setActionNotice(null)}
+        />
       )}
       {actionError && (
-        <div className="win-regex-test-status is-error">{actionError}</div>
+        <InlineBanner
+          tone="error"
+          message={actionError}
+          onDismiss={() => setActionError(null)}
+        />
       )}
 
       <SettingsCard
@@ -468,6 +478,7 @@ export const RuntimesSection: React.FC<RuntimesSectionProps> = ({
         return (
           <SettingsCard
             key={group.capability}
+            settingId={isOcr ? "runtimes-ocr" : undefined}
             icon={isOcr ? <ScanText size={16} /> : <Cpu size={16} />}
             title={getCapabilityTitle(group.capability)}
             action={

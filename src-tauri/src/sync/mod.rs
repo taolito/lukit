@@ -1,3 +1,4 @@
+mod connection_test;
 mod merge;
 mod plugin_data;
 mod types;
@@ -5,6 +6,8 @@ mod webdav;
 
 #[cfg(test)]
 mod tests;
+
+pub use connection_test::{test_sync_connection, SyncConnectionTestResult};
 
 #[allow(unused_imports)]
 pub use merge::merge_sync_bundles;
@@ -23,5 +26,5 @@ pub use types::{
 #[allow(unused_imports)]
 pub use webdav::{
     pull_sync_bundle, push_sync_bundle, resolve_remote_urls, sanitize_sync_folder,
-    smart_sync_bundle, test_webdav_connection,
+    smart_sync_bundle,
 };

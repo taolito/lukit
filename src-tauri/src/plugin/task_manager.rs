@@ -296,6 +296,186 @@ pub fn force_kill_plugin_runtime(
     Ok(())
 }
 
+/// 判定插件是否满足自启动资格（已启用 + 在 plugin_autostart 名单内 + manifest.autostart.allow = true）
+fn is_autostart_eligible(
+    manifest: &crate::plugin::manifest::PluginManifest,
+    enabled_ids: &[String],
+    autostart_ids: &[String],
+) -> bool {
+    enabled_ids.iter().any(|id| id == &manifest.id)
+        && autostart_ids.iter().any(|id| id == &manifest.id)
+        && manifest.autostart.as_ref().map(|a| a.allow).unwrap_or(false)
+}
+
+/// 静默拉起单个已授权自启动的常驻插件（sidecar / window 双模式共用，绝不抢占前台焦点、绝不打扰主窗）
+fn launch_single_autostart_plugin(
+    app: &AppHandle,
+    paths: &LukitPaths,
+    manifest: &crate::plugin::manifest::PluginManifest,
+    overrides: &HashMap<String, crate::plugin::manifest::PluginWindowSpec>,
+) {
+    let Some(auto_spec) = manifest.autostart.as_ref() else {
+        return;
+    };
+    if auto_spec.mode.eq_ignore_ascii_case("sidecar") {
+        if let Some(sc_spec) = manifest.sidecar.as_ref() {
+            if manifest.permissions.iter().any(|p| p == "sidecar.exec") {
+                // 若已有活跃同插件 Sidecar 会话在运行则不重复拉起
+                if !crate::plugin::sidecar_sessions::list_sidecar_sessions(&manifest.id).is_empty() {
+                    return;
+                }
+                let policy = crate::plugin::sidecar_sessions::SidecarRestartPolicy::parse(
+                    auto_spec.restart_policy.as_deref(),
+                );
+                let _ = crate::plugin::sidecar_sessions::spawn_sidecar_session(
+                    app,
+                    paths,
+                    &manifest.id,
+                    sc_spec,
+                    &auto_spec.args,
+                    &HashMap::new(),
+                    policy,
+                );
+            }
+        }
+        return;
+    }
+
+    // window 模式：静默拉起独立悬浮窗（无焦点、不隐藏/不打扰主窗）
+    if !manifest.permissions.iter().any(|p| p == "window.create") {
+        return;
+    }
+    let declared_pages = resolve_declared_pages(manifest);
+    let target_page = auto_spec
+        .page_id
+        .as_deref()
+        .and_then(|pid| declared_pages.iter().find(|p| p.id == pid && p.kind == "window"))
+        .or_else(|| declared_pages.iter().find(|p| p.kind == "window"));
+    let mut spec = target_page
+        .and_then(|p| p.window_mode.clone())
+        .or_else(|| manifest.window_mode.clone())
+        .unwrap_or_else(crate::plugin::manifest::PluginWindowSpec::default_custom);
+    let fc_key = crate::config::plugin_window_override_key(
+        &manifest.id,
+        target_page.map(|p| p.id.as_str()),
+    );
+    if let Some(ov) = overrides.get(&fc_key).or_else(|| overrides.get(&manifest.id)) {
+        spec = window::merge_plugin_window_spec(&spec, ov);
+    }
+    if !crate::commands::manifest_allows_standalone_window(manifest, &spec.mode) {
+        return;
+    }
+    let entry = target_page
+        .and_then(|p| p.entry.clone())
+        .or_else(|| spec.entry.clone())
+        .filter(|s| crate::plugin::manifest::is_safe_relative_entry(s))
+        .unwrap_or_else(|| {
+            if crate::plugin::manifest::is_safe_relative_entry(&manifest.entry) {
+                manifest.entry.clone()
+            } else {
+                "index.html".to_string()
+            }
+        });
+    let has_overlay_perm = manifest.permissions.iter().any(|p| p == "window.overlay");
+    let expected_label = window::build_plugin_window_label(
+        &manifest.id,
+        target_page.map(|p| p.id.as_str()),
+    );
+    // 更新覆盖时旧窗口 `win.close()` 为异步销毁，短暂等待旧窗口彻底释放后再建新窗，防止命中垂死窗口句柄
+    for _ in 0..20 {
+        if app.get_webview_window(&expected_label).is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let opts = PluginWindowOptions {
+        mode: spec.mode.clone(),
+        entry,
+        label_suffix: target_page.map(|p| p.id.clone()),
+        feature_code: target_page.map(|p| p.id.clone()),
+        title: Some(manifest.name.clone()),
+        layout: WindowLayoutSpec::from_spec(&spec),
+        display_target: spec.display.clone(),
+        transparent: spec.transparent,
+        always_on_top: spec.always_on_top,
+        hide_on_blur: spec.hide_on_blur,
+        hide_main_window: false,
+        decorations: spec.decorations,
+        resizable: spec.resizable,
+        skip_taskbar: spec.skip_taskbar.or(Some(true)),
+        reusable: spec.reusable.or(Some(true)),
+        shadow: spec.shadow,
+        focus: Some(false),
+        exclude_from_capture: if has_overlay_perm {
+            spec.exclude_from_capture
+        } else {
+            None
+        },
+        ignore_cursor_events: if has_overlay_perm {
+            spec.ignore_cursor_events
+        } else {
+            None
+        },
+        opacity: spec.opacity,
+        max_windows: Some(if has_overlay_perm {
+            window::MAX_OVERLAY_WINDOWS_PER_PLUGIN
+        } else {
+            window::MAX_WINDOWS_PER_PLUGIN
+        }),
+        performance_profile: spec.performance_profile.clone(),
+        params: None,
+        silent_prewarm: false,
+    };
+    let _ = window::open_plugin_window(app, &manifest.id, opts);
+}
+
+/// 插件升级覆盖、自动更新、本地导入或重新启用后，自动重新拉起其中已配置自启动的插件（绝不阻塞安装命令）
+pub fn relaunch_autostart_plugins_if_enabled(app: AppHandle, plugin_ids: Vec<String>) {
+    let mut unique_ids: Vec<String> = Vec::new();
+    for id in plugin_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !unique_ids.iter().any(|x| x == trimmed) {
+            unique_ids.push(trimmed.to_string());
+        }
+    }
+    if unique_ids.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("lukit-autostart-relaunch".into())
+        .spawn(move || {
+            // 留出极短窗口让旧 Sidecar 进程退出、Windows 文件锁与旧窗口彻底回收
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let Some(state) = app.try_state::<crate::commands::AppState>() else {
+                return;
+            };
+            let (paths, autostart_ids, overrides) = {
+                let Ok(cfg) = state.config.lock() else {
+                    return;
+                };
+                (
+                    state.paths.clone(),
+                    cfg.plugin_autostart.clone(),
+                    cfg.plugin_window_overrides.clone(),
+                )
+            };
+            if autostart_ids.is_empty() {
+                return;
+            }
+            let enabled_ids = load_enabled_plugins(&paths).unwrap_or_default();
+            let manifests = scan_installed_manifests(&paths);
+            for target_id in unique_ids {
+                let Some(manifest) = manifests.iter().find(|m| m.id == target_id) else {
+                    continue;
+                };
+                if !is_autostart_eligible(manifest, &enabled_ids, &autostart_ids) {
+                    continue;
+                }
+                launch_single_autostart_plugin(&app, &paths, manifest, &overrides);
+            }
+        });
+}
+
 /// Lukit 启动收敛后延迟静默拉起用户已授权自启动的常驻型插件（绝不抢占前台焦点、绝不弹出主搜索框）
 pub fn schedule_autostart_plugins(app: AppHandle) {
     std::thread::spawn(move || {
@@ -321,11 +501,7 @@ pub fn schedule_autostart_plugins(app: AppHandle) {
         let enabled_ids = load_enabled_plugins(&paths).unwrap_or_default();
         let mut pending: Vec<(u64, crate::plugin::manifest::PluginManifest)> = manifests
             .into_iter()
-            .filter(|m| {
-                enabled_ids.iter().any(|id| id == &m.id)
-                    && autostart_ids.iter().any(|id| id == &m.id)
-                    && m.autostart.as_ref().map(|a| a.allow).unwrap_or(false)
-            })
+            .filter(|m| is_autostart_eligible(m, &enabled_ids, &autostart_ids))
             .map(|m| {
                 let delay = m
                     .autostart
@@ -340,109 +516,12 @@ pub fn schedule_autostart_plugins(app: AppHandle) {
         pending.sort_by_key(|(delay, _)| *delay);
         let schedule_start = Instant::now();
         for (target_delay_ms, manifest) in pending {
-            let Some(auto_spec) = manifest.autostart.as_ref() else {
-                continue;
-            };
             let target_delay = std::time::Duration::from_millis(target_delay_ms);
             let elapsed = schedule_start.elapsed();
             if target_delay > elapsed {
                 std::thread::sleep(target_delay - elapsed);
             }
-            if auto_spec.mode.eq_ignore_ascii_case("sidecar") {
-                if let Some(sc_spec) = manifest.sidecar.as_ref() {
-                    if manifest.permissions.iter().any(|p| p == "sidecar.exec") {
-                        let policy = crate::plugin::sidecar_sessions::SidecarRestartPolicy::parse(
-                            auto_spec.restart_policy.as_deref(),
-                        );
-                        let _ = crate::plugin::sidecar_sessions::spawn_sidecar_session(
-                            &app,
-                            &paths,
-                            &manifest.id,
-                            sc_spec,
-                            &auto_spec.args,
-                            &HashMap::new(),
-                            policy,
-                        );
-                    }
-                }
-                continue;
-            }
-
-            // window 模式：静默拉起独立悬浮窗（无焦点、不隐藏/不打扰主窗）
-            if !manifest.permissions.iter().any(|p| p == "window.create") {
-                continue;
-            }
-            let declared_pages = resolve_declared_pages(&manifest);
-            let target_page = auto_spec
-                .page_id
-                .as_deref()
-                .and_then(|pid| declared_pages.iter().find(|p| p.id == pid && p.kind == "window"))
-                .or_else(|| declared_pages.iter().find(|p| p.kind == "window"));
-            let mut spec = target_page
-                .and_then(|p| p.window_mode.clone())
-                .or_else(|| manifest.window_mode.clone())
-                .unwrap_or_else(crate::plugin::manifest::PluginWindowSpec::default_custom);
-            let fc_key = crate::config::plugin_window_override_key(
-                &manifest.id,
-                target_page.map(|p| p.id.as_str()),
-            );
-            if let Some(ov) = overrides.get(&fc_key).or_else(|| overrides.get(&manifest.id)) {
-                spec = window::merge_plugin_window_spec(&spec, ov);
-            }
-            if !crate::commands::manifest_allows_standalone_window(&manifest, &spec.mode) {
-                continue;
-            }
-            let entry = target_page
-                .and_then(|p| p.entry.clone())
-                .or_else(|| spec.entry.clone())
-                .filter(|s| crate::plugin::manifest::is_safe_relative_entry(s))
-                .unwrap_or_else(|| {
-                    if crate::plugin::manifest::is_safe_relative_entry(&manifest.entry) {
-                        manifest.entry.clone()
-                    } else {
-                        "index.html".to_string()
-                    }
-                });
-            let has_overlay_perm = manifest.permissions.iter().any(|p| p == "window.overlay");
-            let opts = PluginWindowOptions {
-                mode: spec.mode.clone(),
-                entry,
-                label_suffix: target_page.map(|p| p.id.clone()),
-                feature_code: target_page.map(|p| p.id.clone()),
-                title: Some(manifest.name.clone()),
-                layout: WindowLayoutSpec::from_spec(&spec),
-                display_target: spec.display.clone(),
-                transparent: spec.transparent,
-                always_on_top: spec.always_on_top,
-                hide_on_blur: spec.hide_on_blur,
-                hide_main_window: false,
-                decorations: spec.decorations,
-                resizable: spec.resizable,
-                skip_taskbar: spec.skip_taskbar.or(Some(true)),
-                reusable: spec.reusable.or(Some(true)),
-                shadow: spec.shadow,
-                focus: Some(false),
-                exclude_from_capture: if has_overlay_perm {
-                    spec.exclude_from_capture
-                } else {
-                    None
-                },
-                ignore_cursor_events: if has_overlay_perm {
-                    spec.ignore_cursor_events
-                } else {
-                    None
-                },
-                opacity: spec.opacity,
-                max_windows: Some(if has_overlay_perm {
-                    window::MAX_OVERLAY_WINDOWS_PER_PLUGIN
-                } else {
-                    window::MAX_WINDOWS_PER_PLUGIN
-                }),
-                performance_profile: spec.performance_profile.clone(),
-                params: None,
-                silent_prewarm: false,
-            };
-            let _ = window::open_plugin_window(&app, &manifest.id, opts);
+            launch_single_autostart_plugin(&app, &paths, &manifest, &overrides);
         }
     });
 }
@@ -473,4 +552,60 @@ pub fn set_plugin_autostart(
     }
     save_config(paths, cfg)?;
     Ok(enabled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::manifest::{PluginAutostartSpec, PluginManifest};
+
+    fn dummy_manifest(id: &str, allow_autostart: Option<bool>) -> PluginManifest {
+        let mut m: PluginManifest = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": "Demo",
+            "version": "1.0.0"
+        }))
+        .expect("valid dummy manifest");
+        m.autostart = allow_autostart.map(|allow| PluginAutostartSpec {
+            allow,
+            mode: "window".to_string(),
+            page_id: None,
+            delay_ms: None,
+            args: Vec::new(),
+            restart_policy: None,
+        });
+        m
+    }
+
+    #[test]
+    fn autostart_eligibility_requires_enabled_configured_and_manifest_allow() {
+        let enabled = vec!["monitor".to_string(), "disabled-allow".to_string()];
+        let autostart = vec!["monitor".to_string(), "unenabled".to_string(), "no-manifest".to_string()];
+
+        assert!(is_autostart_eligible(
+            &dummy_manifest("monitor", Some(true)),
+            &enabled,
+            &autostart
+        ));
+        assert!(!is_autostart_eligible(
+            &dummy_manifest("unenabled", Some(true)),
+            &enabled,
+            &autostart
+        ));
+        assert!(!is_autostart_eligible(
+            &dummy_manifest("disabled-allow", Some(true)),
+            &enabled,
+            &autostart
+        ));
+        assert!(!is_autostart_eligible(
+            &dummy_manifest("monitor", Some(false)),
+            &enabled,
+            &autostart
+        ));
+        assert!(!is_autostart_eligible(
+            &dummy_manifest("no-manifest", None),
+            &enabled,
+            &autostart
+        ));
+    }
 }

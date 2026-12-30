@@ -55,8 +55,11 @@ export function mapDiscoverPluginModels(
           : null,
       listedAt: p.listedAt ?? null,
       publishedAt: p.publishedAt ?? null,
-      listedTimestamp:
-        parseIsoTimestamp(p.listedAt) ?? parseIsoTimestamp(p.publishedAt),
+      updatedAt: p.updatedAt ?? p.publishedAt ?? p.listedAt ?? null,
+      updatedTimestamp:
+        parseIsoTimestamp(p.updatedAt) ??
+        parseIsoTimestamp(p.publishedAt) ??
+        parseIsoTimestamp(p.listedAt),
       screenshots: (
         p.screenshots && p.screenshots.length > 0
           ? p.screenshots
@@ -154,9 +157,12 @@ export function mapInstalledPluginModels(
             : null,
         listedAt: remote?.listedAt ?? null,
         publishedAt: remote?.publishedAt ?? null,
-        listedTimestamp:
-          parseIsoTimestamp(remote?.listedAt) ??
-          parseIsoTimestamp(remote?.publishedAt),
+        updatedAt:
+          remote?.updatedAt ?? remote?.publishedAt ?? remote?.listedAt ?? null,
+        updatedTimestamp:
+          parseIsoTimestamp(remote?.updatedAt) ??
+          parseIsoTimestamp(remote?.publishedAt) ??
+          parseIsoTimestamp(remote?.listedAt),
         screenshots: (
           item.screenshots && item.screenshots.length > 0
             ? item.screenshots

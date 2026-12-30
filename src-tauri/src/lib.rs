@@ -293,6 +293,7 @@ pub fn run() {
             commands::set_plugin_autostart,
             commands::focus_plugin_window_by_label,
             commands::test_webdav_connection,
+            commands::test_sync_connection,
             commands::webdav_sync_merge,
             commands::webdav_sync_push,
             commands::webdav_sync_pull,

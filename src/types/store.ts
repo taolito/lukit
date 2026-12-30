@@ -90,6 +90,7 @@ export interface StorePluginEntry {
   downloads?: number | null;
   listedAt?: string | null;
   publishedAt?: string | null;
+  updatedAt?: string | null;
   featured?: boolean;
   screenshots?: string[];
   screenshotThumbs?: string[];
@@ -191,6 +192,8 @@ export interface StorePluginDetail {
   screenshots: string[];
   screenshotThumbs: string[];
   features?: InstalledPluginFeatureSummary[];
+  publishedAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface PluginInstallProgress {

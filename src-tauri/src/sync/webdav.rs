@@ -97,7 +97,7 @@ pub fn resolve_remote_urls(
     Ok((folder_urls, format!("{folder_root}/{file_name}")))
 }
 
-fn apply_basic_auth(
+pub(super) fn apply_basic_auth(
     req: reqwest::RequestBuilder,
     cfg: &WebDavConfig,
 ) -> reqwest::RequestBuilder {
@@ -131,7 +131,7 @@ async fn ensure_remote_folders(
     Ok(())
 }
 
-fn build_http_client() -> LukitResult<reqwest::Client> {
+pub(super) fn build_http_client() -> LukitResult<reqwest::Client> {
     static SHARED_SYNC_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     if let Some(client) = SHARED_SYNC_CLIENT.get() {
         return Ok(client.clone());
@@ -143,37 +143,6 @@ fn build_http_client() -> LukitResult<reqwest::Client> {
         .build()
         .map_err(LukitError::Network)?;
     Ok(SHARED_SYNC_CLIENT.get_or_init(|| built).clone())
-}
-
-/// 测试 WebDAV 连接与鉴权是否可用
-pub async fn test_webdav_connection(cfg: &WebDavConfig) -> LukitResult<String> {
-    let base = cfg.url.trim();
-    if !(base.starts_with("https://") || base.starts_with("http://")) {
-        return Err(LukitError::SyncError(
-            "请先填写有效的 WebDAV 服务器地址（http:// 或 https://）".to_string(),
-        ));
-    }
-    let client = build_http_client()?;
-    let propfind = Method::from_bytes(b"PROPFIND")
-        .map_err(|e| LukitError::SyncError(format!("构造 PROPFIND 方法失败: {e}")))?;
-
-    let req = apply_basic_auth(client.request(propfind, base).header("Depth", "0"), cfg);
-
-    let resp = req.send().await?;
-    let status = resp.status();
-    if status.is_success() || status.as_u16() == 207 {
-        return Ok(format!("连接成功 (HTTP {})", status.as_u16()));
-    }
-    if status.as_u16() == 401 || status.as_u16() == 403 {
-        return Err(LukitError::SyncError(format!(
-            "认证失败 (HTTP {})，请检查用户名或应用专用密码",
-            status.as_u16()
-        )));
-    }
-    Err(LukitError::SyncError(format!(
-        "WebDAV 服务器返回异常状态码: HTTP {}",
-        status.as_u16()
-    )))
 }
 
 fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {

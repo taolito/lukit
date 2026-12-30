@@ -388,13 +388,14 @@ mod imp {
             // Windows DXGI Desktop Duplication 刚建立会话的首帧以及仅光标移动时，
             // AcquireNextFrame 常返回 Ok(()) 但 LastPresentTime == 0 或 AccumulatedFrames == 0，
             // 甚至在部分驱动/混合显卡上表面像素全为 0（纯黑帧）。
-            // 冷启动时仅做极短探测（最多 2 次 × 8ms），若桌面静止立即用 GDI 填充首帧缓存。
+            // 冷启动时仅做极短探测（最多 2 次 × 8ms），若桌面静止立即用 GDI 填充首帧缓存；
+            // 热态下非阻塞排空连续的光标/元数据帧（最多 6 次 timeout=0），避免长截图滚轮后读到过期缓存帧。
             let max_attempts = if !out.has_frame {
                 2
             } else if force_fresh {
-                2
+                3
             } else {
-                2
+                6
             };
 
             let mut saw_black_frame = false;

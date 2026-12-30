@@ -419,6 +419,8 @@ fn install_plugin_from_zip_bytes_inner(
         }
 
         let had_existing = target_dir.exists();
+        // 标记为宿主自身安装的目录变更，避免本地目录监听器 250ms 后重复触发 invalidate 误杀刚自启动的插件
+        crate::plugin::watcher::mark_plugin_self_mutated(plugin_id);
         if had_existing {
             // 替换目录前必须先关闭该插件的独立窗口、托盘与 Sidecar 进程，释放 Windows 可执行文件与目录锁
             if let Some(app_handle) = app {
@@ -458,6 +460,9 @@ fn install_plugin_from_zip_bytes_inner(
             }
             let _ = remove_dir_all_with_retry(&backup_dir);
         }
+
+        // 目录替换完毕后刷新自变更抑制窗口，覆盖后续 250ms 防抖内的文件系统事件
+        crate::plugin::watcher::mark_plugin_self_mutated(plugin_id);
 
         Ok((manifest, had_existing))
     })();

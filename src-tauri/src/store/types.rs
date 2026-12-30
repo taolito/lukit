@@ -84,6 +84,9 @@ pub struct StorePluginEntry {
     /// 插件最近版本发布时间（ISO-8601，来自 GitHub Release published_at）
     #[serde(default)]
     pub published_at: Option<String>,
+    /// 插件当前版本更新时间（ISO-8601，取 Release 发布时间与产物更新时间的较新值）
+    #[serde(default)]
+    pub updated_at: Option<String>,
     /// 可选：单条目精选标记（作为顶层 featured 列表的补充兼容方式）
     #[serde(default)]
     pub featured: Option<bool>,
@@ -123,6 +126,10 @@ pub struct StorePluginDetail {
     pub screenshot_thumbs: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub features: Vec<crate::plugin::manifest::PluginFeature>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

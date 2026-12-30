@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Download,
   FolderUp,
   RefreshCw,
@@ -17,6 +18,8 @@ import {
   PluginIconView,
   STORE_SORT_OPTIONS,
   formatDownloads,
+  formatStoreUpdateTime,
+  formatStoreUpdateTimeFull,
   getCategoryLabel,
   type StoreNavKey,
   type StoreSortMode,
@@ -274,6 +277,15 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
                             <span>{formatDownloads(activeFeatured.downloads)}</span>
                           </span>
                         )}
+                        {formatStoreUpdateTime(activeFeatured.updatedAt) && (
+                          <span
+                            className="store-pill store-downloads-pill"
+                            title={`当前版本更新于 ${formatStoreUpdateTimeFull(activeFeatured.updatedAt) ?? ""}`}
+                          >
+                            <Clock size={10} />
+                            <span>{formatStoreUpdateTime(activeFeatured.updatedAt)}</span>
+                          </span>
+                        )}
                       </div>
                       <div className="store-featured-desc">
                         {activeFeatured.description}
@@ -433,6 +445,15 @@ export const PluginListView: React.FC<PluginListViewProps> = ({
                       <div className="store-grid-footer">
                         <span className="store-grid-meta">
                           <span>@{p.author} · {getCategoryLabel(p.category)}</span>
+                          {formatStoreUpdateTime(p.updatedAt) && (
+                            <span
+                              className="store-grid-downloads"
+                              title={`当前版本更新于 ${formatStoreUpdateTimeFull(p.updatedAt) ?? ""}`}
+                            >
+                              <Clock size={10} />
+                              <span>{formatStoreUpdateTime(p.updatedAt)}</span>
+                            </span>
+                          )}
                           {p.downloads !== null && (
                             <span className="store-grid-downloads" title={`累计下载 ${p.downloads} 次`}>
                               <Download size={10} />

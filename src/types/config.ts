@@ -151,6 +151,16 @@ export interface SyncEncryptionStatus {
   maxPluginSyncKb: number;
 }
 
+export interface SyncConnectionTestResult {
+  ok: boolean;
+  protocol: string;
+  statusCode?: number | null;
+  latencyMs: number;
+  message: string;
+  detail?: string | null;
+  remoteExists?: boolean | null;
+}
+
 export interface AppInfo {
   name: string;
   version: string;

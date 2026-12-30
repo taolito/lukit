@@ -349,6 +349,13 @@
   min-width: 0;
 }
 
+.store-grid-meta > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
 .store-grid-downloads {
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;

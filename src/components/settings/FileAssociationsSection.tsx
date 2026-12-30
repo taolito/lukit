@@ -2,12 +2,17 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
-  CheckCircle2,
   ExternalLink,
   FileType,
   RefreshCw,
 } from "lucide-react";
-import { SettingsCard } from "./FluentControls";
+import {
+  InlineBanner,
+  SearchableComboBox,
+  SettingsGroup,
+  SettingsRow,
+  WinToggleSwitch,
+} from "./FluentControls";
 
 export interface FileAssociationCandidate {
   pluginId: string;
@@ -129,225 +134,160 @@ export const FileAssociationsSection: React.FC = () => {
     <>
       <header className="win-pane-header">
         <div className="win-pane-header-text">
-          <h2 className="win-pane-title">文件关联与仲裁</h2>
+          <h2 className="win-pane-title">文件关联</h2>
           <p className="win-pane-subtitle">
-            管理各插件声明的文件扩展名、解决多插件冲突，并同步至系统默认打开方式
+            管理插件声明的文件扩展名仲裁规则，并同步至系统默认打开方式
           </p>
+        </div>
+        <div className="win-header-actions">
+          <button
+            type="button"
+            className="win-btn-secondary"
+            onClick={() => void loadList()}
+            disabled={loading}
+          >
+            <RefreshCw size={13} className={loading ? "win-spin" : ""} />
+            <span>{loading ? "刷新中..." : "刷新"}</span>
+          </button>
+          <button
+            type="button"
+            className="win-btn-secondary"
+            onClick={() => void handleOpenSystemSettings()}
+          >
+            <ExternalLink size={13} />
+            <span>系统默认应用</span>
+          </button>
         </div>
       </header>
 
-      <SettingsCard
-        icon={<FileType size={16} />}
-        title="系统默认应用与关联概览"
-        description={`已发现 ${items.length} 个已声明扩展名${
-          conflictCount > 0 ? `，其中 ${conflictCount} 个存在多插件竞争` : ""
-        }`}
-        action={
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <button
-              type="button"
-              className="win-btn-secondary"
-              onClick={() => void loadList()}
-              disabled={loading}
-            >
-              <RefreshCw size={14} />
-              <span>{loading ? "刷新中..." : "刷新"}</span>
-            </button>
-            <button
-              type="button"
-              className="win-btn-secondary"
-              onClick={() => void handleOpenSystemSettings()}
-            >
-              <ExternalLink size={14} />
-              <span>系统默认应用</span>
-            </button>
-          </div>
-        }
-      />
-
       {statusMsg && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            padding: "8px 12px",
-            borderRadius: 6,
-            fontSize: 12,
-            marginBottom: 8,
-            background: "var(--surface-subtle, rgba(16, 185, 129, 0.12))",
-            color: "var(--text-primary)",
-          }}
-        >
-          <CheckCircle2 size={14} />
-          <span>{statusMsg}</span>
-        </div>
+        <InlineBanner
+          tone="success"
+          message={statusMsg}
+          onDismiss={() => setStatusMsg(null)}
+        />
       )}
 
       {errorMsg && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            padding: "8px 12px",
-            borderRadius: 6,
-            fontSize: 12,
-            marginBottom: 8,
-            background: "rgba(239, 68, 68, 0.12)",
-            color: "#ef4444",
-          }}
-        >
-          <AlertTriangle size={14} />
-          <span>{errorMsg}</span>
-        </div>
-      )}
-
-      <div
-        style={{
-          display: "flex",
-          gap: 8,
-          alignItems: "center",
-          marginBottom: 10,
-          marginTop: 4,
-        }}
-      >
-        <input
-          type="text"
-          className="win-input"
-          placeholder="搜索扩展名或插件名称（如 png、md）"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          style={{ flex: 1, minWidth: 0 }}
+        <InlineBanner
+          tone="error"
+          message="文件关联操作失败"
+          detail={errorMsg}
+          onDismiss={() => setErrorMsg(null)}
         />
-        <label
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            fontSize: 12,
-            whiteSpace: "nowrap",
-            cursor: "pointer",
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={onlyConflicts}
-            onChange={(e) => setOnlyConflicts(e.target.checked)}
-          />
-          <span>仅显示冲突 ({conflictCount})</span>
-        </label>
-      </div>
-
-      {filtered.length === 0 ? (
-        <div
-          style={{
-            padding: "24px 16px",
-            textAlign: "center",
-            fontSize: 13,
-            opacity: 0.7,
-            borderRadius: 8,
-            border: "1px solid var(--border-subtle, rgba(128,128,128,0.2))",
-          }}
-        >
-          {items.length === 0
-            ? "当前没有已启用的插件声明 fileAssociations。"
-            : "没有匹配当前筛选条件的文件扩展名。"}
-        </div>
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {filtered.map((item) => {
-            const selectedCandidate = item.candidates.find(
-              (c) => c.pluginId === item.selectedPluginId
-            );
-            return (
-              <div
-                key={item.ext}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  padding: "10px 12px",
-                  borderRadius: 8,
-                  border: item.hasConflict
-                    ? "1px solid rgba(245, 158, 11, 0.45)"
-                    : "1px solid var(--border-subtle, rgba(128,128,128,0.18))",
-                  background: "var(--surface-card, transparent)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                  <code
-                    style={{
-                      fontWeight: 600,
-                      fontSize: 13,
-                      padding: "2px 8px",
-                      borderRadius: 4,
-                      background: "rgba(128,128,128,0.12)",
-                    }}
-                  >
-                    .{item.ext}
-                  </code>
-                  <span style={{ fontSize: 11, opacity: 0.75 }}>
-                    {SOURCE_LABEL[item.source]}
-                  </span>
-                  {item.hasConflict && (
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                        fontSize: 11,
-                        padding: "1px 6px",
-                        borderRadius: 4,
-                        background: "rgba(245, 158, 11, 0.16)",
-                        color: "#d97706",
-                      }}
-                    >
-                      <AlertTriangle size={11} />
-                      {item.candidates.length} 个插件竞争
-                    </span>
-                  )}
-                </div>
-
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <select
-                    className="win-select"
-                    value={item.source === "user" ? item.selectedPluginId : "__auto__"}
-                    onChange={(e) => void handleSelectDefault(item.ext, e.target.value)}
-                    style={{ minWidth: 180 }}
-                  >
-                    <option value="__auto__">
-                      自动（{selectedCandidate?.pluginName || item.selectedPluginId}）
-                    </option>
-                    {item.candidates.map((c) => (
-                      <option key={c.pluginId} value={c.pluginId}>
-                        {c.pluginName}
-                        {c.isDefaultDeclared ? "（声明默认）" : ""}
-                      </option>
-                    ))}
-                  </select>
-                  {selectedCandidate && (
-                    <button
-                      type="button"
-                      className="win-btn-secondary"
-                      title={`将 .${item.ext} 对应的「${selectedCandidate.pluginName}」注册到系统打开方式`}
-                      onClick={() =>
-                        void handleRegisterPlugin(
-                          selectedCandidate.pluginId,
-                          selectedCandidate.pluginName
-                        )
-                      }
-                    >
-                      同步系统
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
       )}
+
+      <SettingsGroup settingId="file-associations">
+        <SettingsRow
+          icon={<FileType size={15} />}
+          title="扩展名关联概览"
+          description={`已发现 ${items.length} 个已声明扩展名${
+            conflictCount > 0 ? `，其中 ${conflictCount} 个存在多插件竞争` : "，当前无冲突"
+          }`}
+          action={
+            <div className="win-fa-conflict-toggle">
+              <span className="win-fa-conflict-label">仅看冲突 ({conflictCount})</span>
+              <WinToggleSwitch
+                checked={onlyConflicts}
+                onChange={setOnlyConflicts}
+                ariaLabel="仅显示存在冲突的扩展名"
+              />
+            </div>
+          }
+        />
+
+        <div className="win-fa-body">
+          <input
+            type="text"
+            className="win-input"
+            placeholder="搜索扩展名或插件名称（如 png、webp、md）"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+
+          {filtered.length === 0 ? (
+            <div className="win-empty-box">
+              <span>
+                {items.length === 0
+                  ? "当前没有已启用的插件声明文件关联（fileAssociations）。"
+                  : "没有匹配当前筛选条件的文件扩展名。"}
+              </span>
+            </div>
+          ) : (
+            <div className="win-fa-list">
+              {filtered.map((item) => {
+                const selectedCandidate = item.candidates.find(
+                  (c) => c.pluginId === item.selectedPluginId
+                );
+                const options = [
+                  {
+                    value: "__auto__",
+                    label: `自动（${selectedCandidate?.pluginName || item.selectedPluginId}）`,
+                    badge: "自动",
+                  },
+                  ...item.candidates.map((c) => ({
+                    value: c.pluginId,
+                    label: c.pluginName,
+                    badge: c.isDefaultDeclared ? "默认" : undefined,
+                    subtitle: c.pluginId,
+                  })),
+                ];
+
+                return (
+                  <div
+                    key={item.ext}
+                    className={`win-fa-row ${item.hasConflict ? "is-conflict" : ""}`}
+                  >
+                    <div className="win-fa-meta">
+                      <code className="win-fa-ext">.{item.ext}</code>
+                      <span className="win-tag-pill">
+                        {SOURCE_LABEL[item.source]}
+                      </span>
+                      {item.hasConflict && (
+                        <span className="win-fa-conflict-badge">
+                          <AlertTriangle size={11} />
+                          <span>{item.candidates.length} 插件竞争</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="win-fa-controls">
+                      <div className="win-fa-select-wrap">
+                        <SearchableComboBox
+                          options={options}
+                          value={
+                            item.source === "user"
+                              ? item.selectedPluginId
+                              : "__auto__"
+                          }
+                          onChange={(val) => void handleSelectDefault(item.ext, val)}
+                          placeholder="选择默认插件..."
+                          searchPlaceholder="筛选候选插件..."
+                        />
+                      </div>
+                      {selectedCandidate && (
+                        <button
+                          type="button"
+                          className="win-btn-secondary"
+                          title={`将 .${item.ext} 对应的「${selectedCandidate.pluginName}」注册到系统打开方式`}
+                          onClick={() =>
+                            void handleRegisterPlugin(
+                              selectedCandidate.pluginId,
+                              selectedCandidate.pluginName
+                            )
+                          }
+                        >
+                          同步系统
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </SettingsGroup>
     </>
   );
 };

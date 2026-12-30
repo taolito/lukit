@@ -6,6 +6,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Download,
   ExternalLink,
   Image as ImageIcon,
@@ -20,6 +21,8 @@ import type {
 import {
   PluginIconView,
   formatDownloads,
+  formatStoreUpdateTime,
+  formatStoreUpdateTimeFull,
   getCategoryLabel,
   renderInlineRichText,
   renderRichDescription,
@@ -191,6 +194,18 @@ export const PluginDetailView: React.FC<PluginDetailViewProps> = ({
                   <span className="store-downloads-inline">
                     <Download size={11} />
                     <span>{formatDownloads(selectedPlugin.downloads)} 次下载</span>
+                  </span>
+                </>
+              )}
+              {formatStoreUpdateTime(selectedPlugin.updatedAt) && (
+                <>
+                  <span>·</span>
+                  <span
+                    className="store-downloads-inline"
+                    title={`当前版本更新于 ${formatStoreUpdateTimeFull(selectedPlugin.updatedAt) ?? ""}`}
+                  >
+                    <Clock size={11} />
+                    <span>更新于 {formatStoreUpdateTime(selectedPlugin.updatedAt)}</span>
                   </span>
                 </>
               )}

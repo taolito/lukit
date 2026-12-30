@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, ShieldCheck } from "lucide-react";
 import {
   describePermission,
   formatShaPreview,
+  formatStoreUpdateTimeFull,
   type UnifiedPluginModel,
 } from "./helpers";
 
@@ -138,6 +139,12 @@ export const PluginPermissionsCard: React.FC<PluginPermissionsCardProps> = ({
           <span>来源仓库</span>
           <strong>{selectedPlugin.sourceName}</strong>
         </div>
+        {formatStoreUpdateTimeFull(selectedPlugin.updatedAt) && (
+          <div className="store-source-line">
+            <span>更新时间</span>
+            <strong>{formatStoreUpdateTimeFull(selectedPlugin.updatedAt)}</strong>
+          </div>
+        )}
         <div className="store-source-line">
           <span>SHA-256</span>
           <code title={selectedPlugin.sha256}>

@@ -1,6 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, Search, X } from "lucide-react";
-import { Check } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Info,
+  Search,
+  X,
+} from "lucide-react";
 import type { ThemeMode } from "../../types/config";
 
 export interface SettingsCardProps {
@@ -11,6 +18,7 @@ export interface SettingsCardProps {
   children?: React.ReactNode;
   disabled?: boolean;
   className?: string;
+  settingId?: string;
 }
 
 /**
@@ -24,9 +32,11 @@ export const SettingsCard: React.FC<SettingsCardProps> = ({
   children,
   disabled = false,
   className = "",
+  settingId,
 }) => {
   return (
     <div
+      data-setting-id={settingId}
       className={`win-settings-card ${disabled ? "is-disabled" : ""} ${className}`.trim()}
     >
       <div className="win-settings-card-header">
@@ -40,6 +50,188 @@ export const SettingsCard: React.FC<SettingsCardProps> = ({
         {action && <div className="win-settings-card-action">{action}</div>}
       </div>
       {children && <div className="win-settings-card-body">{children}</div>}
+    </div>
+  );
+};
+
+export interface SettingsGroupProps {
+  title?: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+  className?: string;
+  settingId?: string;
+}
+
+/**
+ * Fluent 2 分组容器：可选小节标题 + 统一圆角卡片，内部连续子项以细分割线隔开
+ */
+export const SettingsGroup: React.FC<SettingsGroupProps> = ({
+  title,
+  action,
+  children,
+  className = "",
+  settingId,
+}) => {
+  return (
+    <div
+      data-setting-id={settingId}
+      className={`win-group ${className}`.trim()}
+    >
+      {(title || action) && (
+        <div className="win-group-header">
+          {title && <div className="win-group-title">{title}</div>}
+          {action && <div className="win-group-header-action">{action}</div>}
+        </div>
+      )}
+      <div className="win-group-surface">{children}</div>
+    </div>
+  );
+};
+
+export interface SettingsRowProps {
+  icon?: React.ReactNode;
+  title: string;
+  description?: string;
+  badge?: React.ReactNode;
+  action?: React.ReactNode;
+  children?: React.ReactNode;
+  sub?: boolean;
+  className?: string;
+  settingId?: string;
+}
+
+/**
+ * 分组容器内的单条设置行（支持常规行与缩进子项行）
+ */
+export const SettingsRow: React.FC<SettingsRowProps> = ({
+  icon,
+  title,
+  description,
+  badge,
+  action,
+  children,
+  sub = false,
+  className = "",
+  settingId,
+}) => {
+  return (
+    <div
+      data-setting-id={settingId}
+      className={`win-row ${sub ? "is-sub" : ""} ${className}`.trim()}
+    >
+      <div className="win-row-main">
+        {icon && <span className="win-settings-card-icon">{icon}</span>}
+        <div className="win-settings-card-text">
+          <div className="win-row-title-line">
+            <span className="win-settings-card-title">{title}</span>
+            {badge}
+          </div>
+          {description && (
+            <div className="win-settings-card-desc">{description}</div>
+          )}
+        </div>
+        {action && <div className="win-settings-card-action">{action}</div>}
+      </div>
+      {children && <div className="win-row-extra">{children}</div>}
+    </div>
+  );
+};
+
+export interface SettingsExpanderProps {
+  icon?: React.ReactNode;
+  title: string;
+  description?: string;
+  badge?: React.ReactNode;
+  action?: React.ReactNode;
+  expanded: boolean;
+  children: React.ReactNode;
+  className?: string;
+  settingId?: string;
+}
+
+/**
+ * WinUI 3 SettingsExpander：父级控制行 + 内凹子项面板，明确表达「开启后才生效」的从属层级
+ */
+export const SettingsExpander: React.FC<SettingsExpanderProps> = ({
+  icon,
+  title,
+  description,
+  badge,
+  action,
+  expanded,
+  children,
+  className = "",
+  settingId,
+}) => {
+  return (
+    <div
+      data-setting-id={settingId}
+      className={`win-expander ${expanded ? "is-expanded" : ""} ${className}`.trim()}
+    >
+      <div className="win-expander-head">
+        {icon && <span className="win-settings-card-icon">{icon}</span>}
+        <div className="win-settings-card-text">
+          <div className="win-row-title-line">
+            <span className="win-settings-card-title">{title}</span>
+            {badge}
+          </div>
+          {description && (
+            <div className="win-settings-card-desc">{description}</div>
+          )}
+        </div>
+        {action && <div className="win-settings-card-action">{action}</div>}
+      </div>
+      {expanded && <div className="win-expander-body">{children}</div>}
+    </div>
+  );
+};
+
+export type BannerTone = "success" | "error" | "warning" | "info";
+
+export interface InlineBannerProps {
+  tone: BannerTone;
+  message: string;
+  detail?: string | null;
+  onDismiss?: () => void;
+  className?: string;
+}
+
+/**
+ * 统一内联反馈条（替代静默失败，用于测试连接、同步状态、快捷键冲突、更新结果等）
+ */
+export const InlineBanner: React.FC<InlineBannerProps> = ({
+  tone,
+  message,
+  detail,
+  onDismiss,
+  className = "",
+}) => {
+  const Icon =
+    tone === "success"
+      ? CheckCircle2
+      : tone === "error" || tone === "warning"
+        ? AlertTriangle
+        : Info;
+  return (
+    <div
+      className={`win-inline-banner is-${tone} ${className}`.trim()}
+      role={tone === "error" ? "alert" : "status"}
+    >
+      <Icon size={14} className="win-inline-banner-icon" />
+      <div className="win-inline-banner-text">
+        <div className="win-inline-banner-msg">{message}</div>
+        {detail && <div className="win-inline-banner-detail">{detail}</div>}
+      </div>
+      {onDismiss && (
+        <button
+          type="button"
+          className="win-inline-banner-close"
+          onClick={onDismiss}
+          aria-label="关闭提示"
+        >
+          <X size={12} />
+        </button>
+      )}
     </div>
   );
 };
@@ -195,7 +387,6 @@ export const ThemeThumbCard: React.FC<ThemeThumbCardProps> = ({
     </button>
   );
 };
-
 
 export interface SearchableComboOption {
   value: string;

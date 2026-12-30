@@ -3,24 +3,30 @@ import {
   Keyboard,
   Plus,
   RotateCcw,
-  ShieldCheck,
-  SlidersHorizontal,
   Sparkles,
   X,
 } from "lucide-react";
 import type { LukitConfig } from "../../types/config";
 import type { InstalledPluginSummary } from "../../types/store";
+import type { SectionFeedback } from "../../hooks/useSettingsController";
 import {
   formatOpenModeBadge,
   type ParsedPluginShortcutTarget,
 } from "../../utils/shortcuts";
-import { SearchableComboBox, SettingsCard } from "./FluentControls";
+import {
+  InlineBanner,
+  SearchableComboBox,
+  SettingsGroup,
+  SettingsRow,
+} from "./FluentControls";
 
 export interface ShortcutsSectionProps {
   config: LukitConfig;
   recordingHotkey: boolean;
   setRecordingHotkey: React.Dispatch<React.SetStateAction<boolean>>;
   hotkeySaved?: boolean;
+  feedback: SectionFeedback | null;
+  onDismissFeedback: () => void;
   installedPlugins: InstalledPluginSummary[];
   recordingPluginTarget: {
     pluginId: string;
@@ -60,6 +66,8 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
   recordingHotkey,
   setRecordingHotkey,
   hotkeySaved = false,
+  feedback,
+  onDismissFeedback,
   installedPlugins,
   recordingPluginTarget,
   setRecordingPluginTarget,
@@ -79,359 +87,335 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
   handleResetHotkey,
 }) => {
   return (
-          <>
-            <header className="win-pane-header">
-              <div className="win-pane-header-text">
-                <h2 className="win-pane-title">快捷键</h2>
-                <p className="win-pane-subtitle">
-                  设置全局唤起热键与插件快捷键
-                </p>
-              </div>
-              {config.shortcut !== "Alt+Space" && (
-                <button
-                  type="button"
-                  className="win-btn-secondary"
-                  onClick={handleResetHotkey}
-                >
-                  <RotateCcw size={13} />
-                  <span>恢复默认</span>
-                </button>
-              )}
-            </header>
+    <>
+      <header className="win-pane-header">
+        <div className="win-pane-header-text">
+          <h2 className="win-pane-title">快捷键</h2>
+          <p className="win-pane-subtitle">
+            自定义全局唤起热键与插件直达快捷键
+          </p>
+        </div>
+        {config.shortcut !== "Alt+Space" && (
+          <button
+            type="button"
+            className="win-btn-secondary"
+            onClick={() => void handleResetHotkey()}
+          >
+            <RotateCcw size={13} />
+            <span>恢复默认</span>
+          </button>
+        )}
+      </header>
 
-            <SettingsCard
-              icon={<Keyboard size={16} />}
-              title="唤起 / 隐藏主搜索框"
-              description={
-                recordingHotkey
-                  ? "按下新组合键（Esc 取消）"
-                  : "点击右侧键帽自定义全局唤起快捷键"
-              }
-              action={
-                <button
-                  type="button"
-                  className={`win-kbd-trigger ${recordingHotkey ? "is-recording" : ""}`}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    setRecordingHotkey((v) => !v);
-                  }}
-                >
-                  {recordingHotkey ? (
-                    <kbd className="win-kbd is-accent">等待按键...</kbd>
-                  ) : (
-                    <>
-                      {shortcutKeys.map((k) => (
-                        <kbd key={k} className="win-kbd">
-                          {k}
-                        </kbd>
-                      ))}
-                      {hotkeySaved && (
-                        <span
-                          style={{
-                            marginLeft: 6,
-                            fontSize: 12,
-                            color: "var(--accent)",
-                            fontWeight: 600,
-                          }}
-                        >
-                          ✓
-                        </span>
-                      )}
-                    </>
-                  )}
-                </button>
-              }
-            />
+      {feedback && (
+        <InlineBanner
+          tone={feedback.tone}
+          message={feedback.message}
+          detail={feedback.detail}
+          onDismiss={onDismissFeedback}
+        />
+      )}
 
-            <div className="win-plugin-shortcuts-card">
-              <div className="win-plugin-shortcuts-head">
-                <div className="win-plugin-shortcuts-title-wrap">
-                  <Sparkles size={15} className="win-muted-icon" />
-                  <div>
-                    <div className="win-plugin-shortcuts-title">
-                      插件快捷键管理（{boundPluginShortcuts.length}）
-                    </div>
-                    <div className="win-plugin-shortcuts-desc">
-                      管理插件全局热键，点击键帽可重新录制
-                    </div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className={
-                    showAddPluginShortcut ? "win-btn-secondary" : "win-btn-primary"
-                  }
-                  onClick={() => {
-                    setShowAddPluginShortcut((v) => !v);
-                  }}
-                >
-                  <Plus size={13} />
-                  <span>{showAddPluginShortcut ? "收起新增" : "新增快捷键"}</span>
-                </button>
-              </div>
-
-              {boundPluginShortcuts.length === 0 ? (
-                <div className="win-plugin-shortcuts-empty">
-                  暂无插件快捷键，点击右上角新增。
-                </div>
+      <SettingsGroup title="全局唤起" settingId="shortcuts-main">
+        <SettingsRow
+          icon={<Keyboard size={15} />}
+          title="唤起 / 隐藏主搜索框"
+          description={
+            recordingHotkey
+              ? "请直接按下新组合键（Esc 取消）"
+              : "点击右侧键帽录制自定义全局快捷键"
+          }
+          action={
+            <button
+              type="button"
+              className={`win-kbd-trigger ${recordingHotkey ? "is-recording" : ""}`}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setRecordingHotkey((v) => !v);
+              }}
+            >
+              {recordingHotkey ? (
+                <kbd className="win-kbd is-accent">等待按键...</kbd>
               ) : (
-                <div className="win-plugin-shortcuts-list">
-                  {boundPluginShortcuts.map((item) => {
-                    const plugin = pluginById.get(item.pluginId);
-                    const pluginName = plugin?.name ?? item.pluginId;
-                    const matchedPage = plugin?.pages?.find(
-                      (p) =>
-                        (item.featureCode && p.id === item.featureCode) ||
-                        (!item.featureCode && p.default)
-                    );
-                    const feat = item.featureCode
-                      ? plugin?.features?.find((f) => f.code === item.featureCode)
-                      : null;
-                    const pageTitle =
-                      matchedPage?.title ||
-                      feat?.explain ||
-                      item.featureCode ||
-                      "主界面";
-                    const displayLabel =
-                      plugin && (plugin.pages?.length ?? 0) <= 1 && matchedPage?.default
-                        ? pluginName
-                        : `${pluginName} · ${pageTitle}`;
-                    const effectivePageId = matchedPage?.id ?? item.featureCode;
-                    const effectiveOpenMode: "main" | "window" =
-                      matchedPage?.kind ??
-                      (item.openMode === "window" ? "window" : "main");
-                    const isRec =
-                      recordingPluginTarget?.pluginId === item.pluginId &&
-                      recordingPluginTarget?.featureCode === effectivePageId &&
-                      recordingPluginTarget?.openMode === effectiveOpenMode;
-                    const keys = item.hotkey.split("+").filter(Boolean);
-
-                    return (
-                      <div key={item.targetKey} className="win-plugin-shortcut-row">
-                        <div className="win-plugin-shortcut-meta">
-                          <span className="win-plugin-shortcut-name">
-                            {displayLabel}
-                          </span>
-                          <span className="win-kbd-pill">
-                            {formatOpenModeBadge(effectiveOpenMode)}
-                          </span>
-                          {!plugin && (
-                            <span className="win-kbd-pill">未安装</span>
-                          )}
-                        </div>
-                        <div className="win-plugin-shortcut-actions">
-                          {confirmUnbindTargetKey === item.targetKey ? (
-                            <div className="win-confirm-inline">
-                              <button
-                                type="button"
-                                className="win-btn-warn"
-                                onClick={() =>
-                                  handleUnbindPluginShortcut(item, displayLabel)
-                                }
-                              >
-                                确认删除
-                              </button>
-                              <button
-                                type="button"
-                                className="win-btn-secondary"
-                                onClick={() => setConfirmUnbindTargetKey(null)}
-                              >
-                                取消
-                              </button>
-                            </div>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className={`win-kbd-trigger ${isRec ? "is-recording" : ""}`}
-                                title="点击重新录制该插件快捷键"
-                                onClick={() => {
-                                  setRecordingHotkey(false);
-                                  setConfirmUnbindTargetKey(null);
-                                  setRecordingPluginTarget((prev) =>
-                                    prev &&
-                                    prev.pluginId === item.pluginId &&
-                                    prev.featureCode === effectivePageId &&
-                                    prev.openMode === effectiveOpenMode
-                                      ? null
-                                      : {
-                                          pluginId: item.pluginId,
-                                          featureCode: effectivePageId,
-                                          openMode: effectiveOpenMode,
-                                          label: displayLabel,
-                                        }
-                                  );
-                                }}
-                              >
-                                {isRec ? (
-                                  <kbd className="win-kbd is-accent">等待按键...</kbd>
-                                ) : (
-                                  keys.map((k) => (
-                                    <kbd key={k} className="win-kbd">
-                                      {k}
-                                    </kbd>
-                                  ))
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                className="win-btn-secondary win-btn-icon-sm"
-                                title="删除此快捷键"
-                                onClick={() => {
-                                  setRecordingPluginTarget(null);
-                                  setRecordingHotkey(false);
-                                  setConfirmUnbindTargetKey(item.targetKey);
-                                }}
-                              >
-                                <X size={12} />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                <>
+                  {shortcutKeys.map((k) => (
+                    <kbd key={k} className="win-kbd">
+                      {k}
+                    </kbd>
+                  ))}
+                  {hotkeySaved && <span className="win-saved-tick">✓</span>}
+                </>
               )}
+            </button>
+          }
+        />
+      </SettingsGroup>
 
-              {showAddPluginShortcut && (
-                installedPlugins.length === 0 ? (
-                  <div className="win-plugin-shortcuts-empty">
-                    当前暂无已安装的插件，请先在「插件商店」安装或启用插件后再绑定快捷键
-                  </div>
-                ) : (() => {
-                  const bindablePages = (selectedAddPlugin?.pages ?? []).filter(
-                    (p) => p.allowShortcut
-                  );
-                  const fallbackDefaultPage =
-                    bindablePages.find((p) => p.default) ?? bindablePages[0] ?? null;
-                  const activePage =
-                    bindablePages.find((p) => p.id === newShortcutFeature) ??
-                    fallbackDefaultPage;
-                  const pluginOptions = installedPlugins.map((p) => ({
-                    value: p.id,
-                    label: p.name,
-                    badge: p.enabled ? undefined : "已禁用",
-                    subtitle: p.id,
-                  }));
-                  const pageOptions = bindablePages.map((p) => ({
-                    value: p.id,
-                    label: p.title || p.id,
-                    badge: p.kind === "window" ? "独立窗口" : "主界面",
-                    subtitle: p.route ? `${p.id} · ${p.route}` : p.id,
-                  }));
+      <SettingsGroup
+        title={`插件快捷键（${boundPluginShortcuts.length}）`}
+        settingId="shortcuts-plugins"
+        action={
+          <button
+            type="button"
+            className={showAddPluginShortcut ? "win-btn-secondary" : "win-btn-primary"}
+            onClick={() => setShowAddPluginShortcut((v) => !v)}
+          >
+            <Plus size={13} />
+            <span>{showAddPluginShortcut ? "收起新增" : "新增快捷键"}</span>
+          </button>
+        }
+      >
+        <div className="win-group-pad">
+          {showAddPluginShortcut &&
+            (installedPlugins.length === 0 ? (
+              <div className="win-plugin-shortcuts-empty">
+                当前暂无已安装插件，请先在「插件商店」安装并启用后再绑定。
+              </div>
+            ) : (
+              (() => {
+                const bindablePages = (selectedAddPlugin?.pages ?? []).filter(
+                  (p) => p.allowShortcut
+                );
+                const fallbackDefaultPage =
+                  bindablePages.find((p) => p.default) ?? bindablePages[0] ?? null;
+                const activePage =
+                  bindablePages.find((p) => p.id === newShortcutFeature) ??
+                  fallbackDefaultPage;
+                const pluginOptions = installedPlugins.map((p) => ({
+                  value: p.id,
+                  label: p.name,
+                  badge: p.enabled ? undefined : "已禁用",
+                  subtitle: p.id,
+                }));
+                const pageOptions = bindablePages.map((p) => ({
+                  value: p.id,
+                  label: p.title || p.id,
+                  badge: p.kind === "window" ? "独立窗口" : "主界面",
+                  subtitle: p.route ? `${p.id} · ${p.route}` : p.id,
+                }));
 
-                  return (
-                    <div className="win-plugin-shortcut-add">
-                      <div style={{ flex: "1 1 180px", minWidth: 165, maxWidth: 230 }}>
+                return (
+                  <div className="win-plugin-shortcut-add">
+                    <div className="win-combo-slot">
+                      <SearchableComboBox
+                        options={pluginOptions}
+                        value={newShortcutPluginId}
+                        onChange={(val) => {
+                          setNewShortcutPluginId(val);
+                          setNewShortcutFeature("");
+                        }}
+                        placeholder="选择插件..."
+                        searchPlaceholder="搜索已安装插件..."
+                        emptyText="未找到匹配插件"
+                      />
+                    </div>
+
+                    {bindablePages.length > 1 ? (
+                      <div className="win-combo-slot">
                         <SearchableComboBox
-                          options={pluginOptions}
-                          value={newShortcutPluginId}
-                          onChange={(val) => {
-                            setNewShortcutPluginId(val);
-                            setNewShortcutFeature("");
-                          }}
-                          placeholder="选择插件..."
-                          searchPlaceholder="搜索已安装插件..."
-                          emptyText="未找到匹配插件"
+                          options={pageOptions}
+                          value={activePage?.id ?? ""}
+                          onChange={(val) => setNewShortcutFeature(val)}
+                          placeholder="选择目标页面..."
+                          searchPlaceholder="筛选页面..."
+                          emptyText="无可选页面"
                         />
                       </div>
+                    ) : (
+                      activePage && (
+                        <span className="win-kbd-pill">
+                          {activePage.kind === "window" ? "独立窗口" : "主界面"}
+                        </span>
+                      )
+                    )}
 
-                      {bindablePages.length > 1 ? (
-                        <div style={{ flex: "1 1 170px", minWidth: 155, maxWidth: 220 }}>
-                          <SearchableComboBox
-                            options={pageOptions}
-                            value={activePage?.id ?? ""}
-                            onChange={(val) => setNewShortcutFeature(val)}
-                            placeholder="选择目标页面..."
-                            searchPlaceholder="筛选页面..."
-                            emptyText="无可选页面"
-                          />
+                    <button
+                      type="button"
+                      className="win-btn-primary"
+                      disabled={
+                        !selectedAddPlugin ||
+                        !selectedAddPlugin.enabled ||
+                        !activePage
+                      }
+                      onClick={() => {
+                        if (!selectedAddPlugin || !activePage) return;
+                        const label =
+                          bindablePages.length > 1
+                            ? `${selectedAddPlugin.name} · ${activePage.title}`
+                            : `${selectedAddPlugin.name}（${activePage.kind === "window" ? "独立窗口" : "主界面"}）`;
+                        setRecordingHotkey(false);
+                        setRecordingPluginTarget({
+                          pluginId: selectedAddPlugin.id,
+                          featureCode: activePage.id,
+                          openMode: activePage.kind,
+                          label,
+                        });
+                      }}
+                    >
+                      <Keyboard size={13} />
+                      <span>
+                        {recordingPluginTarget ? "等待按键..." : "录制并绑定"}
+                      </span>
+                    </button>
+                  </div>
+                );
+              })()
+            ))}
+
+          {boundPluginShortcuts.length === 0 ? (
+            <div className="win-plugin-shortcuts-empty">
+              <Sparkles size={13} className="win-muted-icon" />
+              <span>暂无插件快捷键，点击右上角「新增快捷键」为常用插件绑定直达热键。</span>
+            </div>
+          ) : (
+            <div className="win-plugin-shortcuts-list">
+              {boundPluginShortcuts.map((item) => {
+                const plugin = pluginById.get(item.pluginId);
+                const pluginName = plugin?.name ?? item.pluginId;
+                const matchedPage = plugin?.pages?.find(
+                  (p) =>
+                    (item.featureCode && p.id === item.featureCode) ||
+                    (!item.featureCode && p.default)
+                );
+                const feat = item.featureCode
+                  ? plugin?.features?.find((f) => f.code === item.featureCode)
+                  : null;
+                const pageTitle =
+                  matchedPage?.title ||
+                  feat?.explain ||
+                  item.featureCode ||
+                  "主界面";
+                const displayLabel =
+                  plugin && (plugin.pages?.length ?? 0) <= 1 && matchedPage?.default
+                    ? pluginName
+                    : `${pluginName} · ${pageTitle}`;
+                const effectivePageId = matchedPage?.id ?? item.featureCode;
+                const effectiveOpenMode: "main" | "window" =
+                  matchedPage?.kind ??
+                  (item.openMode === "window" ? "window" : "main");
+                const isRec =
+                  recordingPluginTarget?.pluginId === item.pluginId &&
+                  recordingPluginTarget?.featureCode === effectivePageId &&
+                  recordingPluginTarget?.openMode === effectiveOpenMode;
+                const keys = item.hotkey.split("+").filter(Boolean);
+
+                return (
+                  <div key={item.targetKey} className="win-plugin-shortcut-row">
+                    <div className="win-plugin-shortcut-meta">
+                      <span className="win-plugin-shortcut-name">
+                        {displayLabel}
+                      </span>
+                      <span className="win-kbd-pill">
+                        {formatOpenModeBadge(effectiveOpenMode)}
+                      </span>
+                      {!plugin && <span className="win-kbd-pill">未安装</span>}
+                    </div>
+                    <div className="win-plugin-shortcut-actions">
+                      {confirmUnbindTargetKey === item.targetKey ? (
+                        <div className="win-confirm-inline">
+                          <button
+                            type="button"
+                            className="win-btn-warn"
+                            onClick={() =>
+                              void handleUnbindPluginShortcut(item, displayLabel)
+                            }
+                          >
+                            确认删除
+                          </button>
+                          <button
+                            type="button"
+                            className="win-btn-secondary"
+                            onClick={() => setConfirmUnbindTargetKey(null)}
+                          >
+                            取消
+                          </button>
                         </div>
                       ) : (
-                        activePage && (
-                          <span className="win-kbd-pill">
-                            {activePage.kind === "window" ? "独立窗口" : "主界面"}
-                          </span>
-                        )
+                        <>
+                          <button
+                            type="button"
+                            className={`win-kbd-trigger ${isRec ? "is-recording" : ""}`}
+                            title="点击重新录制该插件快捷键"
+                            onClick={() => {
+                              setRecordingHotkey(false);
+                              setConfirmUnbindTargetKey(null);
+                              setRecordingPluginTarget((prev) =>
+                                prev &&
+                                prev.pluginId === item.pluginId &&
+                                prev.featureCode === effectivePageId &&
+                                prev.openMode === effectiveOpenMode
+                                  ? null
+                                  : {
+                                      pluginId: item.pluginId,
+                                      featureCode: effectivePageId,
+                                      openMode: effectiveOpenMode,
+                                      label: displayLabel,
+                                    }
+                              );
+                            }}
+                          >
+                            {isRec ? (
+                              <kbd className="win-kbd is-accent">等待按键...</kbd>
+                            ) : (
+                              keys.map((k) => (
+                                <kbd key={k} className="win-kbd">
+                                  {k}
+                                </kbd>
+                              ))
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="win-btn-secondary win-btn-icon-sm"
+                            title="删除此快捷键"
+                            onClick={() => {
+                              setRecordingPluginTarget(null);
+                              setRecordingHotkey(false);
+                              setConfirmUnbindTargetKey(item.targetKey);
+                            }}
+                          >
+                            <X size={12} />
+                          </button>
+                        </>
                       )}
-
-                      <button
-                        type="button"
-                        className="win-btn-primary"
-                        disabled={
-                          !selectedAddPlugin ||
-                          !selectedAddPlugin.enabled ||
-                          !activePage
-                        }
-                        onClick={() => {
-                          if (!selectedAddPlugin || !activePage) return;
-                          const label =
-                            bindablePages.length > 1
-                              ? `${selectedAddPlugin.name} · ${activePage.title}`
-                              : `${selectedAddPlugin.name}（${activePage.kind === "window" ? "独立窗口" : "主界面"}）`;
-                          setRecordingHotkey(false);
-                          setRecordingPluginTarget({
-                            pluginId: selectedAddPlugin.id,
-                            featureCode: activePage.id,
-                            openMode: activePage.kind,
-                            label,
-                          });
-                        }}
-                      >
-                        <Keyboard size={13} />
-                        <span>
-                          {recordingPluginTarget ? "等待按键..." : "录制并绑定"}
-                        </span>
-                      </button>
                     </div>
-                  );
-                })()
-              )}
-
+                  </div>
+                );
+              })}
             </div>
+          )}
+        </div>
+      </SettingsGroup>
 
-            <SettingsCard
-              icon={<RotateCcw size={16} />}
-              title="退出当前停靠插件"
-              description="在设置、插件商店或停靠插件内按 Esc，或空输入按 Backspace 返回"
-              action={
-                <div className="win-kbd-group">
-                  <kbd className="win-kbd">Esc</kbd>
-                  <kbd className="win-kbd">Backspace</kbd>
-                </div>
-              }
-            />
-
-            <SettingsCard
-              icon={<ShieldCheck size={16} />}
-              title="以管理员权限打开所选应用"
-              description="在搜索结果或最近打开磁贴上按住 Ctrl 配合回车或单击，直接以管理员身份提权运行"
-              action={
-                <div className="win-kbd-group">
-                  <kbd className="win-kbd">Ctrl</kbd>
-                  <kbd className="win-kbd">Enter</kbd>
-                  <span style={{ fontSize: 11, color: "var(--text-tertiary)", margin: "0 2px" }}>/</span>
-                  <kbd className="win-kbd">Ctrl</kbd>
-                  <kbd className="win-kbd">单击</kbd>
-                </div>
-              }
-            />
-
-            <SettingsCard
-              icon={<SlidersHorizontal size={16} />}
-              title="7 列正方形网格导航"
-              description="使用方向键在应用与插件磁贴间快速移动，按回车直接启动"
-              action={
-                <div className="win-kbd-group">
-                  <kbd className="win-kbd">↑</kbd>
-                  <kbd className="win-kbd">↓</kbd>
-                  <kbd className="win-kbd">←</kbd>
-                  <kbd className="win-kbd">→</kbd>
-                  <kbd className="win-kbd">Enter</kbd>
-                </div>
-              }
-            />
-          </>
+      {/* 紧凑内置快捷键速查条，避免占满大块垂直空间 */}
+      <div className="win-group">
+        <div className="win-group-header">
+          <div className="win-group-title">内置操作速查</div>
+        </div>
+        <div className="win-shortcuts-cheatsheet">
+          <div className="win-cheat-item">
+            <div className="win-cheat-label">返回 / 退出停靠视图</div>
+            <div className="win-kbd-group">
+              <kbd className="win-kbd">Esc</kbd>
+              <kbd className="win-kbd">Backspace</kbd>
+            </div>
+          </div>
+          <div className="win-cheat-item">
+            <div className="win-cheat-label">管理员提权运行应用</div>
+            <div className="win-kbd-group">
+              <kbd className="win-kbd">Ctrl</kbd>
+              <kbd className="win-kbd">Enter</kbd>
+            </div>
+          </div>
+          <div className="win-cheat-item">
+            <div className="win-cheat-label">网格方向键导航启动</div>
+            <div className="win-kbd-group">
+              <kbd className="win-kbd">↑↓←→</kbd>
+              <kbd className="win-kbd">Enter</kbd>
+            </div>
+          </div>
+        </div>
+      </div>
+    </>
   );
 };

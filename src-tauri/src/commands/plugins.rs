@@ -86,6 +86,10 @@ pub async fn install_store_plugin(
 
     window::invalidate_plugin_runtime(&app, &manifest.id);
     hot_reload_plugins(&app, &state)?;
+    crate::plugin::task_manager::relaunch_autostart_plugins_if_enabled(
+        app.clone(),
+        vec![manifest.id.clone()],
+    );
 
     let (shortcuts, auto_install_runtimes, preferred_ocr_model) = state
         .config
@@ -135,6 +139,7 @@ pub fn toggle_plugin_enabled(
     require_main_window(&window, "toggle_plugin_enabled")?;
     validate_plugin_id(&plugin_id)?;
     let mut list = load_enabled_plugins(&state.paths)?;
+    let target_id = plugin_id.clone();
     if enabled {
         if !list.iter().any(|id| id == &plugin_id) {
             list.push(plugin_id);
@@ -145,6 +150,12 @@ pub fn toggle_plugin_enabled(
     }
     save_enabled_plugins(&state.paths, &list)?;
     hot_reload_plugins(&app, &state)?;
+    if enabled {
+        crate::plugin::task_manager::relaunch_autostart_plugins_if_enabled(
+            app.clone(),
+            vec![target_id],
+        );
+    }
     let cfg_snapshot = state.config.lock().ok().map(|c| c.clone());
     #[cfg(desktop)]
     if let Some(ref cfg) = cfg_snapshot {
@@ -539,6 +550,10 @@ pub async fn import_local_plugin_package(
 
     window::invalidate_plugin_runtime(&app, &manifest.id);
     hot_reload_plugins(&app, &state)?;
+    crate::plugin::task_manager::relaunch_autostart_plugins_if_enabled(
+        app.clone(),
+        vec![manifest.id.clone()],
+    );
 
     let (shortcuts, auto_install_runtimes, preferred_ocr_model) = state
         .config

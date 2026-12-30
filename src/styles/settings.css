@@ -1,14 +1,13 @@
-/* === WinUI 3 Fluent 2 Settings v2 === */
+/* === WinUI 3 Fluent 2 Settings v3 === */
 .win-settings-layout {
   flex: 1;
   min-height: 340px;
   display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-columns: 182px minmax(0, 1fr);
   overflow: hidden;
 }
 
 .win-settings-sidebar {
-  grid-column: span 3 / span 3;
   border-right: 1px solid var(--stroke-divider);
   background: var(--layer-sub);
   padding: 12px 9px;
@@ -74,13 +73,12 @@
 }
 
 .win-settings-content {
-  grid-column: span 9 / span 9;
   min-height: 340px;
-  padding: 16px 20px 20px;
+  padding: 16px 20px 22px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 12px;
 }
 
 /* 右侧分区页眉：15.5px semibold 标题 + 12px 副标题 */
@@ -1174,7 +1172,7 @@
   padding: 12px;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.03);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--stroke-soft);
   margin-top: 8px;
 }
 
@@ -1219,7 +1217,7 @@
   padding: 9px 11px;
   border-radius: 7px;
   background: rgba(255, 255, 255, 0.03);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--stroke-soft);
 }
 
 :root[data-resolved-theme="light"] .win-custom-row {
@@ -1480,7 +1478,7 @@
   padding: 9px 11px;
   border-radius: 7px;
   background: rgba(255, 255, 255, 0.03);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--stroke-soft);
 }
 
 :root[data-resolved-theme="light"] .win-ocr-pkg-row {
@@ -1615,7 +1613,7 @@
   gap: 10px;
   margin-bottom: 12px;
   padding-bottom: 12px;
-  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+  border-bottom: 1px solid var(--stroke-divider);
 }
 
 :root[data-resolved-theme="light"] .win-runtime-ocr-controls {
@@ -1782,7 +1780,7 @@
   display: flex;
   flex-direction: column;
   border-radius: 10px;
-  background: var(--surface-elevated, #252526);
+  background: var(--window-bg);
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
   overflow: hidden;
@@ -1870,4 +1868,638 @@
 
 .win-ocr-progress-bar.is-paused {
   opacity: 0.5;
+}
+
+/* =========================================================================
+   Fluent 2 Settings v3: SettingsGroup / SettingsRow / SettingsExpander /
+   InlineBanner / Search Jump / Sync / File Associations / Nested OCR
+   ========================================================================= */
+
+/* 分组容器（无 overflow: hidden，确保内部 SearchableComboBox 浮层不被裁剪） */
+.win-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.win-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 2px;
+}
+
+.win-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+}
+
+.win-group-header-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.win-group-surface {
+  border-radius: var(--r-card);
+  border: 1px solid var(--stroke-soft);
+  background: var(--card-bg);
+  display: flex;
+  flex-direction: column;
+}
+
+.win-group-pad {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* 分组内单行与缩进子行 */
+.win-row {
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-top: 1px solid var(--stroke-divider);
+  transition: background 0.14s ease;
+}
+
+.win-row:first-child {
+  border-top: none;
+}
+
+.win-row-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.win-row-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.win-row-extra {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.win-row.is-sub {
+  padding: 10px 14px 10px 26px;
+  background: var(--layer-sub);
+  position: relative;
+}
+
+.win-row.is-sub::before {
+  content: "";
+  position: absolute;
+  left: 14px;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--stroke-window);
+}
+
+/* WinUI 3 SettingsExpander：父行 + 内凹子项面板 */
+.win-expander {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--stroke-divider);
+}
+
+.win-expander:first-child {
+  border-top: none;
+}
+
+.win-expander-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+}
+
+.win-expander-body {
+  border-top: 1px solid var(--stroke-divider);
+  background: var(--layer-sub);
+  padding: 10px 14px 12px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  position: relative;
+}
+
+.win-expander-body::before {
+  content: "";
+  position: absolute;
+  left: 14px;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--stroke-window);
+}
+
+.win-expander-body > .win-row {
+  padding: 8px 0;
+  background: transparent;
+}
+
+.win-expander-body > .win-row:first-child {
+  padding-top: 2px;
+}
+
+.win-expander-body > .win-row:last-child {
+  padding-bottom: 2px;
+}
+
+/* 独立 SettingsExpander 放在非 SettingsGroup 内时自带圆角卡片外观 */
+.win-settings-content > .win-expander {
+  border-radius: var(--r-card);
+  border: 1px solid var(--stroke-soft);
+  background: var(--card-bg);
+}
+
+/* 统一内联反馈条 InlineBanner */
+.win-inline-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--stroke-soft);
+  background: var(--control-bg);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.win-inline-banner-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.win-inline-banner-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.win-inline-banner-msg {
+  font-weight: 500;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.win-inline-banner-detail {
+  font-size: 11px;
+  color: var(--text-secondary);
+  word-break: break-word;
+  font-family: var(--font-mono);
+}
+
+.win-inline-banner-close {
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.win-inline-banner-close:hover {
+  background: var(--control-bg-hover);
+  color: var(--text-primary);
+}
+
+.win-inline-banner.is-success {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+}
+
+.win-inline-banner.is-success .win-inline-banner-icon,
+.win-inline-banner.is-success .win-inline-banner-msg {
+  color: var(--success);
+}
+
+.win-inline-banner.is-error {
+  background: var(--danger-soft);
+  border-color: rgba(248, 113, 113, 0.34);
+}
+
+.win-inline-banner.is-error .win-inline-banner-icon,
+.win-inline-banner.is-error .win-inline-banner-msg {
+  color: var(--danger);
+}
+
+.win-inline-banner.is-warning {
+  background: var(--warn-bg);
+  border-color: rgba(245, 185, 113, 0.34);
+}
+
+.win-inline-banner.is-warning .win-inline-banner-icon,
+.win-inline-banner.is-warning .win-inline-banner-msg {
+  color: var(--warn-text);
+}
+
+.win-inline-banner.is-info {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.win-inline-banner.is-info .win-inline-banner-icon {
+  color: var(--accent);
+}
+
+/* 主题选择面板 */
+.win-theme-panel {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* 子项内联行、工具栏与堆叠列表 */
+.win-sub-inline-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.win-sub-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.win-sub-toolbar-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.win-sub-toolbar-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.win-sub-toolbar-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.win-sub-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 折叠展开触发栏 & JSON 抽屉 */
+.win-collapse-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border: none;
+  border-top: 1px solid var(--stroke-divider);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.win-collapse-trigger:first-child {
+  border-top: none;
+}
+
+.win-collapse-trigger:hover {
+  background: var(--card-bg-hover);
+}
+
+.win-collapse-trigger.is-embedded {
+  padding: 10px 0 4px;
+  border-top: 1px solid var(--stroke-divider);
+  background: transparent;
+}
+
+.win-collapse-trigger.is-embedded:hover {
+  background: transparent;
+}
+
+.win-collapse-trigger-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.win-code-drawer {
+  border-top: 1px solid var(--stroke-divider);
+  display: flex;
+  flex-direction: column;
+}
+
+/* 云同步表单、协议提示与底部操作栏 */
+.win-sync-form-body {
+  padding: 12px 14px;
+  border-top: 1px solid var(--stroke-divider);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.win-sync-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.win-sync-protocol-hint {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.win-flex-1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.win-branch-field {
+  width: 112px;
+  flex-shrink: 0;
+}
+
+.win-sync-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--stroke-divider);
+}
+
+.win-sync-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.win-tag-pill.is-ok {
+  background: var(--success-soft);
+  color: var(--success);
+  border: 1px solid var(--success-border);
+}
+
+/* 快捷键区辅助样式与操作速查 */
+.win-saved-tick {
+  color: var(--success);
+  font-size: 12px;
+  font-weight: 700;
+  margin-left: 2px;
+}
+
+.win-combo-slot {
+  min-width: 170px;
+  max-width: 240px;
+  flex: 1;
+}
+
+.win-shortcuts-cheatsheet {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 11px 14px;
+}
+
+.win-cheat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--layer-sub);
+  border: 1px solid var(--stroke-soft);
+}
+
+.win-cheat-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/* 文件关联：Fluent 2 统一列表与冲突标记 */
+.win-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.win-fa-conflict-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.win-fa-conflict-label {
+  font-size: 11.5px;
+  color: var(--warn-text);
+  font-weight: 500;
+}
+
+.win-fa-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.win-fa-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.win-fa-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--layer-sub);
+  border: 1px solid var(--stroke-soft);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.win-fa-row:hover {
+  background: var(--card-bg-hover);
+}
+
+.win-fa-row.is-conflict {
+  border-color: rgba(245, 185, 113, 0.36);
+  background: var(--warn-bg);
+}
+
+.win-fa-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.win-fa-ext {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--control-bg);
+  border: 1px solid var(--stroke-soft);
+}
+
+.win-fa-conflict-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--warn-text);
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.win-fa-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.win-fa-select-wrap {
+  width: 205px;
+}
+
+/* 实时设置搜索结果与直达高亮脉冲 */
+.win-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.win-search-hit {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border: none;
+  border-top: 1px solid var(--stroke-divider);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.win-search-hit:first-child {
+  border-top: none;
+}
+
+.win-search-hit:hover {
+  background: var(--card-bg-hover);
+}
+
+.win-search-hit-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.win-search-hit-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.win-search-hit-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.win-empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 16px;
+  border-radius: var(--r-card);
+  border: 1px dashed var(--stroke-window);
+  background: var(--layer-sub);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+@keyframes win-setting-highlight-pulse {
+  0% {
+    box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
+  }
+  70% {
+    box-shadow: 0 0 0 2px var(--accent), 0 0 0 5px var(--accent-soft);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+[data-setting-id].is-search-highlight {
+  border-radius: var(--r-card);
+  animation: win-setting-highlight-pulse 1.5s ease-out;
+}
+
+/* OCR RapidOCR 条件嵌套子项缩进（仅非 system 引擎显示） */
+.win-ocr-nested-children {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-left: 10px;
+  padding-left: 14px;
+  border-left: 2px solid var(--stroke-window);
 }

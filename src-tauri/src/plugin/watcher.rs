@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::AppHandle;
@@ -13,8 +14,37 @@ pub const EVENT_LOCAL_PLUGINS_CHANGED: &str = "lukit://local-plugins-changed";
 
 const POLL_INTERVAL_MS: u64 = 1500;
 const DEBOUNCE_SETTLE_MS: u64 = 250;
+const SELF_MUTATION_SUPPRESS_MS: u64 = 2500;
 const MAX_SCAN_DEPTH: usize = 4;
 const MAX_FILES_PER_PLUGIN: usize = 256;
+
+static SUPPRESSED_SELF_MUTATIONS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn suppressed_self_mutations() -> &'static Mutex<HashMap<String, Instant>> {
+    SUPPRESSED_SELF_MUTATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 标记指定插件正由宿主自身安装/升级写入磁盘：
+/// 避免本地目录监听器在 250ms 防抖后重复执行 `invalidate_plugin_runtime`，误杀刚刚自动重启的自启动插件。
+pub fn mark_plugin_self_mutated(plugin_id: &str) {
+    let trimmed = plugin_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = suppressed_self_mutations().lock() {
+        let now = Instant::now();
+        map.retain(|_, ts| now.saturating_duration_since(*ts).as_millis() < SELF_MUTATION_SUPPRESS_MS as u128);
+        map.insert(trimmed.to_string(), now);
+    }
+}
+
+fn is_self_mutation_suppressed(plugin_id: &str, now: Instant) -> bool {
+    let Ok(mut map) = suppressed_self_mutations().lock() else {
+        return false;
+    };
+    map.retain(|_, ts| now.saturating_duration_since(*ts).as_millis() < SELF_MUTATION_SUPPRESS_MS as u128);
+    map.contains_key(plugin_id)
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -303,11 +333,31 @@ fn apply_plugins_snapshot_diff(
     removed_ids.sort();
     *last = settled;
 
+    // 区分“宿主自身安装/升级写入”与“外部开发工具/手动覆盖写入”：
+    // 宿主自身安装已完成 invalidate + hot_reload + 自启动拉起，此处仅吸收最新目录快照，不重复销毁运行态
+    let now = Instant::now();
+    let mut external_changed_ids = Vec::new();
+    for id in &changed_ids {
+        if is_self_mutation_suppressed(id, now) {
+            invalidate_set.remove(id);
+        } else {
+            external_changed_ids.push(id.clone());
+        }
+    }
+
     for id in &invalidate_set {
         crate::window::invalidate_plugin_runtime(app, id);
     }
-    if let Err(err) = crate::commands::hot_reload_plugins_for_app(app) {
-        eprintln!("[lukit] local plugins watcher hot-reload failed: {err}");
+    if !invalidate_set.is_empty() || enabled_changed {
+        if let Err(err) = crate::commands::hot_reload_plugins_for_app(app) {
+            eprintln!("[lukit] local plugins watcher hot-reload failed: {err}");
+        }
+    }
+    if !external_changed_ids.is_empty() {
+        crate::plugin::task_manager::relaunch_autostart_plugins_if_enabled(
+            app.clone(),
+            external_changed_ids,
+        );
     }
     #[cfg(desktop)]
     if enabled_changed {
@@ -466,5 +516,25 @@ mod tests {
         assert_ne!(h2, h3, "修改 Sidecar 二进制应触发热重载指纹变化");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn self_mutation_suppression_window_blocks_and_expires() {
+        let id = "test-autostart-self-mutation-plugin";
+        let before = Instant::now();
+        assert!(!is_self_mutation_suppressed(id, before));
+
+        mark_plugin_self_mutated(id);
+        let immediately = Instant::now();
+        assert!(
+            is_self_mutation_suppressed(id, immediately),
+            "宿主刚写入磁盘的插件应在抑制窗口内免于重复 invalidate"
+        );
+
+        let expired = immediately + Duration::from_millis(SELF_MUTATION_SUPPRESS_MS + 50);
+        assert!(
+            !is_self_mutation_suppressed(id, expired),
+            "超过抑制窗口后外部改动应恢复正常触发热重载"
+        );
     }
 }

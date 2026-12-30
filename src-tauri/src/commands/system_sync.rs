@@ -138,7 +138,21 @@ pub async fn test_webdav_connection(
     window: tauri::WebviewWindow,
 ) -> LukitResult<String> {
     require_main_window(&window, "test_webdav_connection")?;
-    sync::test_webdav_connection(&webdav).await
+    let res = sync::test_sync_connection(&webdav).await;
+    if res.ok {
+        Ok(res.message)
+    } else {
+        Err(LukitError::SyncError(res.message))
+    }
+}
+
+#[tauri::command]
+pub async fn test_sync_connection(
+    webdav: WebDavConfig,
+    window: tauri::WebviewWindow,
+) -> LukitResult<sync::SyncConnectionTestResult> {
+    require_main_window(&window, "test_sync_connection")?;
+    Ok(sync::test_sync_connection(&webdav).await)
 }
 
 #[tauri::command]

@@ -113,6 +113,11 @@ pub fn spawn_auto_update_plugins_if_enabled(
             if let Err(err) = crate::commands::hot_reload_plugins_for_app(&app) {
                 eprintln!("[lukit] hot reload after plugin auto-update failed: {}", err);
             }
+            let relaunch_ids: Vec<String> = updated_plugins.iter().map(|p| p.id.clone()).collect();
+            crate::plugin::task_manager::relaunch_autostart_plugins_if_enabled(
+                app.clone(),
+                relaunch_ids,
+            );
             crate::window::emit_to_main(&app, EVENT_PLUGINS_AUTO_UPDATED, &updated_plugins);
         }
     });

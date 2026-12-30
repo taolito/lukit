@@ -27,12 +27,12 @@ export const STORE_SORT_OPTIONS: Array<{
   {
     id: "recommended",
     label: "综合",
-    title: "综合排序：结合上架时间冷启动加权与对数平滑下载量，新上架优先曝光，长期低下载自然降权",
+    title: "综合排序：结合版本更新时间新鲜度加权与对数平滑下载量，近期更新优先曝光，长期低下载自然降权",
   },
   {
     id: "newest",
-    label: "最新上架",
-    title: "按插件上架时间从新到旧排序",
+    label: "更新时间",
+    title: "按插件当前版本更新时间从新到旧排序",
   },
   {
     id: "downloads",
@@ -90,7 +90,8 @@ export interface UnifiedPluginModel {
   downloads: number | null;
   listedAt: string | null;
   publishedAt: string | null;
-  listedTimestamp: number | null;
+  updatedAt: string | null;
+  updatedTimestamp: number | null;
   screenshots: string[];
   screenshotThumbs: string[];
   highlights: string[];
@@ -428,6 +429,41 @@ export function parseIsoTimestamp(raw?: string | null): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+/** 格式化当前版本更新时间为完整可读时间戳（YYYY-MM-DD HH:mm），用于详情页与悬停提示 */
+export function formatStoreUpdateTimeFull(raw?: string | null): string | null {
+  const ms = parseIsoTimestamp(raw);
+  if (ms === null) return null;
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** 格式化当前版本更新时间为紧凑展示文案（卡片与横幅用），兼顾可读性与紧凑空间 */
+export function formatStoreUpdateTime(
+  raw?: string | null,
+  nowMs: number = Date.now()
+): string | null {
+  const ms = parseIsoTimestamp(raw);
+  if (ms === null) return null;
+  const diffMs = nowMs - ms;
+  if (diffMs >= 0) {
+    const mins = Math.floor(diffMs / 60_000);
+    if (mins < 2) return "刚刚";
+    if (mins < 60) return `${mins} 分钟前`;
+    const hours = Math.floor(diffMs / 3_600_000);
+    if (hours < 24) return `${hours} 小时前`;
+    const days = Math.floor(diffMs / MS_PER_DAY);
+    if (days < 14) return `${days} 天前`;
+  }
+  const d = new Date(ms);
+  const now = new Date(nowMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function resolveColdStartBoost(plugins: UnifiedPluginModel[]): number {
   const logDownloads = plugins
     .map((p) => (p.downloads !== null && p.downloads > 0 ? Math.log1p(p.downloads) : 0))
@@ -447,10 +483,10 @@ export function resolveColdStartBoost(plugins: UnifiedPluginModel[]): number {
 }
 
 /**
- * 业内应用商店/插件市场通用的「对数热度 + 指数半衰期冷启动加权」综合评分模型：
+ * 业内应用商店/插件市场通用的「对数热度 + 指数半衰期新鲜度加权」综合评分模型：
  *   score = ln(1 + downloads) + coldStartBoost * 0.5^(ageDays / halfLifeDays)
- * - 新上架插件（ageDays ≈ 0）获得 coldStartBoost 冷启动曝光加权，优先展示在前列；
- * - 随着时间推移（半衰期 7 天），冷启动加权指数衰减：若一段时间后下载量仍很少，综合分显著回落；
+ * - 近期更新插件（ageDays ≈ 0）获得新鲜度曝光加权，优先展示在前列；
+ * - 随着时间推移（半衰期 7 天），新鲜度加权指数衰减：若一段时间后下载量仍很少，综合分显著回落；
  * - 优质高下载插件通过 ln(1 + downloads) 保持长期稳定排位，不会被老龄化彻底淹没。
  */
 export function computeCompositeStoreScore(
@@ -460,10 +496,10 @@ export function computeCompositeStoreScore(
 ): number {
   const dl = plugin.downloads !== null && plugin.downloads > 0 ? plugin.downloads : 0;
   const popularity = Math.log1p(dl);
-  if (plugin.listedTimestamp === null) {
+  if (plugin.updatedTimestamp === null) {
     return popularity;
   }
-  const ageDays = Math.max(0, (nowMs - plugin.listedTimestamp) / MS_PER_DAY);
+  const ageDays = Math.max(0, (nowMs - plugin.updatedTimestamp) / MS_PER_DAY);
   const freshness =
     coldStartBoost * Math.pow(0.5, ageDays / COMPOSITE_FRESHNESS_HALF_LIFE_DAYS);
   return popularity + freshness;
@@ -482,8 +518,8 @@ export function sortStorePlugins(
         const da = a.plugin.downloads ?? -1;
         const db = b.plugin.downloads ?? -1;
         if (db !== da) return db - da;
-        const ta = a.plugin.listedTimestamp ?? -1;
-        const tb = b.plugin.listedTimestamp ?? -1;
+        const ta = a.plugin.updatedTimestamp ?? -1;
+        const tb = b.plugin.updatedTimestamp ?? -1;
         if (tb !== ta) return tb - ta;
         return a.index - b.index;
       })
@@ -493,8 +529,8 @@ export function sortStorePlugins(
   if (mode === "newest") {
     return indexed
       .sort((a, b) => {
-        const ta = a.plugin.listedTimestamp ?? -1;
-        const tb = b.plugin.listedTimestamp ?? -1;
+        const ta = a.plugin.updatedTimestamp ?? -1;
+        const tb = b.plugin.updatedTimestamp ?? -1;
         if (tb !== ta) return tb - ta;
         const da = a.plugin.downloads ?? -1;
         const db = b.plugin.downloads ?? -1;
@@ -514,8 +550,8 @@ export function sortStorePlugins(
       if (Math.abs(b.score - a.score) > 1e-9) {
         return b.score - a.score;
       }
-      const ta = a.plugin.listedTimestamp ?? -1;
-      const tb = b.plugin.listedTimestamp ?? -1;
+      const ta = a.plugin.updatedTimestamp ?? -1;
+      const tb = b.plugin.updatedTimestamp ?? -1;
       if (tb !== ta) return tb - ta;
       const da = a.plugin.downloads ?? -1;
       const db = b.plugin.downloads ?? -1;
