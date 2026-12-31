@@ -163,6 +163,7 @@ const HOST_SUPPORTED_ACTIONS: &[&str] = &[
     "window.setBounds",
     "window.setExcludeFromCapture",
     "window.setFullscreen",
+    "window.setHitTestRects",
     "window.setIgnoreCursorEvents",
     "window.setLayout",
     "window.setOpacity",

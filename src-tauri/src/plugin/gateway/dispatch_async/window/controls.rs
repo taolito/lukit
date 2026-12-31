@@ -60,6 +60,27 @@ pub(super) async fn handle(
                 window::set_plugin_window_ignore_cursor_events(app, plugin_id, label, ignore)?;
             Ok(json!({ "ok": true, "ignore": applied }))
         }
+        "window.setHitTestRects" => {
+            verify_plugin_permission(paths, plugin_id, "window.create")?;
+            let label = payload.get("label").and_then(|v| v.as_str());
+            let space = window::HitCoordSpace::parse(
+                payload
+                    .get("coordinateSpace")
+                    .or_else(|| payload.get("unit"))
+                    .and_then(|v| v.as_str()),
+            );
+            let rects_opt: Option<Vec<window::HitTestRect>> = match payload.get("rects") {
+                None | Some(Value::Null) => None,
+                Some(raw) => Some(serde_json::from_value(raw.clone()).map_err(|e| {
+                    LukitError::InvalidPluginAction(format!(
+                        "window.setHitTestRects rects 格式无效：{e}"
+                    ))
+                })?),
+            };
+            let count =
+                window::set_plugin_window_hit_test_rects(app, plugin_id, label, rects_opt, space)?;
+            Ok(json!({ "ok": true, "count": count }))
+        }
         "window.startDragging" => {
             verify_plugin_permission(paths, plugin_id, "window.create")?;
             let label = payload.get("label").and_then(|v| v.as_str());

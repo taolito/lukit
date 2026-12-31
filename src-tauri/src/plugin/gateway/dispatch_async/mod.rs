@@ -61,6 +61,7 @@ pub async fn dispatch_plugin_action_async(
         | "window.setBounds"
         | "window.getBounds"
         | "window.setIgnoreCursorEvents"
+        | "window.setHitTestRects"
         | "window.startDragging"
         | "window.setAlwaysOnTop"
         | "window.showContextMenu"

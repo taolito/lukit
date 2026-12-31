@@ -490,8 +490,23 @@ pub fn open_plugin_window(
             WindowEvent::Moved(_) => {
                 emit_plugin_window_bounds(&win_clone, &label_for_event, "moved");
             }
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    super::hit_region::reapply_plugin_window_hit_region(
+                        &win_clone,
+                        &label_for_event,
+                        None,
+                    );
+                }
                 emit_plugin_window_bounds(&win_clone, &label_for_event, "resized");
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                super::hit_region::reapply_plugin_window_hit_region(
+                    &win_clone,
+                    &label_for_event,
+                    Some(*scale_factor),
+                );
+                emit_plugin_window_bounds(&win_clone, &label_for_event, "scale-changed");
             }
             WindowEvent::Destroyed => {
                 super::taskbar::clear_plugin_window_taskbar(&win_clone);

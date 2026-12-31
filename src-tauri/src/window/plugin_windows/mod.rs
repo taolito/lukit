@@ -1,4 +1,5 @@
 mod appearance;
+mod hit_region;
 mod init_script;
 mod lifecycle;
 mod outside_click;
@@ -15,6 +16,9 @@ pub use appearance::{
     set_plugin_window_always_on_top, set_plugin_window_exclude_from_capture,
     set_plugin_window_ignore_cursor_events, set_plugin_window_opacity, set_plugin_window_pinned,
     start_plugin_window_dragging,
+};
+pub use hit_region::{
+    set_plugin_window_hit_test_rects, HitCoordSpace, HitTestRect,
 };
 pub use lifecycle::{
     close_plugin_windows, hide_plugin_window, invalidate_plugin_runtime, list_plugin_windows,

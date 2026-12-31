@@ -224,6 +224,7 @@ pub fn set_plugin_window_above_taskbar(
 
 pub(in crate::window) fn clear_plugin_window_tracking(label: &str) {
     super::outside_click::unregister_no_activate_blur_watch(label);
+    super::hit_region::clear_plugin_window_hit_region(label);
     if let Ok(mut s) = above_taskbar_set().lock() {
         s.remove(label);
     }
