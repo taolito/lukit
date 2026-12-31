@@ -343,9 +343,19 @@ pub struct PluginWindowSpec {
     /// 是否允许用户拖拽调整窗口大小
     #[serde(default)]
     pub resizable: Option<bool>,
-    /// 是否隐藏任务栏图标
+    /// 是否隐藏任务栏图标（默认 true；插件须显式声明 skipTaskbar: false 方可进入系统任务栏）
     #[serde(default)]
     pub skip_taskbar: Option<bool>,
+    /// 任务栏分组策略（仅当显式声明 skipTaskbar: false 时生效）：
+    /// - 省略 / "plugin"（默认）：按插件独立分组（与 Lukit 宿主及其他插件隔离）
+    /// - "window" / "isolated"：每个独立窗口各自拥有独立任务栏图标，不合并分组
+    /// - "host"：显式并入 Lukit 宿主任务栏分组
+    /// - 自定义非空标识（如 "editor" / "viewer"）：按插件内自定义分组聚合
+    #[serde(default)]
+    pub taskbar_group: Option<String>,
+    /// 任务栏与窗口自定义图标（插件包内相对路径，支持 .png / .ico；省略时自动回退至 manifest.icon 或插件目录默认图标）
+    #[serde(default)]
+    pub taskbar_icon: Option<String>,
     /// 失焦或切换时是否隐藏复用而非销毁 WebView 实例（高频工具窗建议 true）
     #[serde(default)]
     pub reusable: Option<bool>,
@@ -397,6 +407,8 @@ impl PluginWindowSpec {
             decorations: None,
             resizable: None,
             skip_taskbar: None,
+            taskbar_group: None,
+            taskbar_icon: None,
             reusable: None,
             shadow: None,
             focus: None,
