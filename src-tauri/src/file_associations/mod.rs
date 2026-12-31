@@ -487,11 +487,17 @@ pub fn route_open_files_to_plugin(
         display_target: win_spec.and_then(|w| w.display.clone()),
         transparent: win_spec.and_then(|w| w.transparent),
         always_on_top: win_spec.and_then(|w| w.always_on_top),
-        hide_on_blur: win_spec.and_then(|w| w.hide_on_blur).or(Some(true)),
+        hide_on_blur: Some(
+            win_spec
+                .and_then(|w| w.hide_on_blur)
+                .unwrap_or_else(|| win_spec.and_then(|w| w.skip_taskbar).unwrap_or(true)),
+        ),
         hide_main_window: false,
         decorations: win_spec.and_then(|w| w.decorations),
         resizable: win_spec.and_then(|w| w.resizable),
         skip_taskbar: win_spec.and_then(|w| w.skip_taskbar).or(Some(true)),
+        taskbar_group: win_spec.and_then(|w| w.taskbar_group.clone()),
+        taskbar_icon: win_spec.and_then(|w| w.taskbar_icon.clone()),
         reusable: win_spec.and_then(|w| w.reusable).or(Some(true)),
         shadow: win_spec.and_then(|w| w.shadow),
         focus: win_spec.and_then(|w| w.focus).or(Some(true)),
