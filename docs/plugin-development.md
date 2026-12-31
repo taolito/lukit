@@ -340,6 +340,9 @@ await lukit.shortcuts.unbind({
 | `x` / `y` / `offsetX` / `offsetY` | `number` | 绝对逻辑像素坐标或在锚点/百分比基础上的微调偏移。 |
 | `margin` | `number` (`0..=200`) | 贴边锚点距离屏幕边缘的内边距。 |
 | `reusable` | `boolean` | 为 `true` 时失焦或再次按热键仅隐藏不销毁 WebView，下次呼出实现零延迟秒开。 |
+| `skipTaskbar` | `boolean` | 默认 `true`（用完即走，不进任务栏）。**仅当在 `manifest.json` 的 `windowMode` 中显式声明 `"skipTaskbar": false` 时**，插件窗口才会进入系统任务栏（未在 manifest 声明时，运行时传 `skipTaskbar: false` 会被宿主忽略）。 |
+| `taskbarGroup` | `string` | 任务栏分组策略（仅在显式声明 `skipTaskbar: false` 时生效）：省略或 `"plugin"` 按插件独立分组（与 Lukit 宿主及其他插件分离）；`"window"` 按单个窗口实例独立显示不合并；`"host"` 并入 Lukit 宿主分组；任意非空自定义字符串（如 `"viewer"`）按插件内自定义分组聚合。 |
+| `taskbarIcon` | `string` | 进入系统任务栏时使用的插件包内自定义图标相对路径（支持 `.png` / `.ico`）；省略时自动回退至 `manifest.icon` 或插件目录常见 `.png`/`.ico` 图标。 |
 
 ### 6.3 代码中打开已声明的独立窗口（含多屏定向与全虚拟桌面覆盖）
 
