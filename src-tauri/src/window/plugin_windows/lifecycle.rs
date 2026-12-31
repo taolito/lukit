@@ -248,9 +248,9 @@ pub fn open_plugin_window(
         _ => opts.always_on_top.unwrap_or(false),
     };
     let resizable = opts.resizable.unwrap_or(mode == "floating");
-    // 遵循宿主“用完即走”原则：所有插件独立窗口统一不出现在任务栏（需要驻留对照时由用户钉在前台）
-    let _ = opts.skip_taskbar;
-    let skip_taskbar = true;
+    // 默认遵循宿主“用完即走”原则（skip_taskbar = true）；
+    // 仅当插件在 manifest.json 中显式声明 skipTaskbar: false 时才允许进入系统任务栏
+    let skip_taskbar = opts.skip_taskbar.unwrap_or(true);
     let shadow = opts
         .shadow
         .unwrap_or(!transparent && mode != "fullscreen-overlay");
@@ -313,6 +313,9 @@ pub fn open_plugin_window(
             &win,
             BorderlessChromeOptions::for_window(mode == "fullscreen-overlay" || transparent),
         );
+    }
+    if !skip_taskbar {
+        super::taskbar::configure_plugin_window_taskbar(app, &win, plugin_id, &label, &title, opts.taskbar_group.as_deref(), opts.taskbar_icon.as_deref());
     }
     crate::memory::on_plugin_window_created(&win, &label, perf_profile);
 
@@ -463,6 +466,7 @@ pub fn open_plugin_window(
                 emit_plugin_window_bounds(&win_clone, &label_for_event, "resized");
             }
             WindowEvent::Destroyed => {
+                super::taskbar::clear_plugin_window_taskbar(&win_clone);
                 clear_plugin_window_tracking(&label_for_event);
                 let _ = crate::plugin::gateway::stream::cancel_plugin_window_streams(
                     &plugin_id_for_drop,
@@ -873,6 +877,8 @@ pub fn toggle_plugin_window_for_manifest_with_params(
         decorations: spec.decorations,
         resizable: spec.resizable,
         skip_taskbar: spec.skip_taskbar,
+        taskbar_group: spec.taskbar_group.clone(),
+        taskbar_icon: spec.taskbar_icon.clone(),
         reusable: spec.reusable,
         shadow: spec.shadow,
         focus: spec.focus,
