@@ -188,6 +188,18 @@ fn handle_open_or_prewarm(
         decorations: payload.get("decorations").and_then(|v| v.as_bool()),
         resizable: payload.get("resizable").and_then(|v| v.as_bool()),
         skip_taskbar: payload.get("skipTaskbar").and_then(|v| v.as_bool()),
+        taskbar_group: payload
+            .get("taskbarGroup")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        taskbar_icon: payload
+            .get("taskbarIcon")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && crate::plugin::manifest::is_safe_relative_entry(s))
+            .map(str::to_string),
         reusable: payload.get("reusable").and_then(|v| v.as_bool()),
         shadow: payload.get("shadow").and_then(|v| v.as_bool()),
         focus,
@@ -247,6 +259,18 @@ fn handle_open_or_prewarm(
     }
     if opts.skip_taskbar.is_none() {
         opts.skip_taskbar = merged_spec.skip_taskbar;
+    }
+    if opts.taskbar_group.is_none() {
+        opts.taskbar_group = merged_spec.taskbar_group.clone();
+    }
+    if opts.taskbar_icon.is_none() {
+        opts.taskbar_icon = merged_spec.taskbar_icon.clone();
+    }
+    // 强约束：仅当插件在 manifest.json 的 windowMode 中显式声明 skipTaskbar: false 时，才允许进入系统任务栏
+    if declared_spec.skip_taskbar != Some(false) {
+        opts.skip_taskbar = Some(true);
+        opts.taskbar_group = None;
+        opts.taskbar_icon = None;
     }
     if opts.reusable.is_none() {
         opts.reusable = merged_spec.reusable;

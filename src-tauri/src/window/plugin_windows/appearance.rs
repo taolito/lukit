@@ -142,7 +142,7 @@ pub(crate) fn resolve_owned_plugin_window(
 }
 
 #[cfg(target_os = "windows")]
-fn run_on_window_ui_thread_sync<F>(win: &WebviewWindow, op: F) -> bool
+pub(super) fn run_on_window_ui_thread_sync<F>(win: &WebviewWindow, op: F) -> bool
 where
     F: FnOnce(windows_sys::Win32::Foundation::HWND) + Send + 'static,
 {

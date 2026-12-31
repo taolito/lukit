@@ -70,6 +70,15 @@ pub(super) fn handle(
                 }
                 None => None,
             };
+            let manifest_allows_taskbar = base_spec.skip_taskbar == Some(false);
+            let requested_skip_taskbar = payload.get("skipTaskbar").and_then(|v| v.as_bool());
+            let effective_skip_taskbar = if manifest_allows_taskbar {
+                requested_skip_taskbar
+            } else if requested_skip_taskbar == Some(false) {
+                Some(true)
+            } else {
+                requested_skip_taskbar
+            };
             let ov = crate::plugin::manifest::PluginWindowSpec {
                 mode: valid_mode.to_string(),
                 entry,
@@ -91,7 +100,27 @@ pub(super) fn handle(
                 hide_main_window: payload.get("hideMainWindow").and_then(|v| v.as_bool()),
                 decorations: payload.get("decorations").and_then(|v| v.as_bool()),
                 resizable: payload.get("resizable").and_then(|v| v.as_bool()),
-                skip_taskbar: payload.get("skipTaskbar").and_then(|v| v.as_bool()),
+                skip_taskbar: effective_skip_taskbar,
+                taskbar_group: if manifest_allows_taskbar {
+                    payload
+                        .get("taskbarGroup")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                },
+                taskbar_icon: if manifest_allows_taskbar {
+                    payload
+                        .get("taskbarIcon")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && crate::plugin::manifest::is_safe_relative_entry(s))
+                        .map(str::to_string)
+                } else {
+                    None
+                },
                 reusable: payload.get("reusable").and_then(|v| v.as_bool()),
                 shadow: payload.get("shadow").and_then(|v| v.as_bool()),
                 focus: payload.get("focus").and_then(|v| v.as_bool()),
