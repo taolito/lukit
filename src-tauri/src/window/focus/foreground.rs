@@ -162,14 +162,16 @@ pub fn force_activate_window(window: &WebviewWindow) {
             INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_RMENU,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+            AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowLongW,
             GetWindowThreadProcessId, IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow,
-            ASFW_ANY, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+            ASFW_ANY, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WS_EX_TOPMOST,
         };
 
         if let Ok(raw_hwnd) = window.hwnd() {
             let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
             unsafe {
+                let was_topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 if IsIconic(hwnd) != 0 {
                     ShowWindow(hwnd, SW_RESTORE);
@@ -184,6 +186,19 @@ pub fn force_activate_window(window: &WebviewWindow) {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                 );
+                // 仅对原本非置顶窗口执行临时置前抬升后立刻撤销 HWND_TOPMOST，
+                // 避免普通任务栏窗口或 alwaysOnTop=false 窗口被永久钉死在前台
+                if !was_topmost {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                }
                 let _ = SetForegroundWindow(hwnd);
 
                 if GetForegroundWindow() != hwnd {

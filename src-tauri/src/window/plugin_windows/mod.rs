@@ -31,4 +31,4 @@ pub use state::{
 
 pub(crate) use appearance::resolve_owned_plugin_window;
 pub(in crate::window) use lifecycle::snapshot_window_info;
-pub(in crate::window) use state::plugin_blur_map;
+pub(in crate::window) use state::{is_plugin_window_in_taskbar, plugin_blur_map};

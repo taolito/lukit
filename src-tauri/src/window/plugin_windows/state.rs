@@ -31,6 +31,8 @@ static PLUGIN_WINDOW_OWNERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock
 static PLUGIN_TRANSPARENT_WINDOWS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
 /// 记录以 focus=false（SW_SHOWNOACTIVATE）打开的插件独立窗口（用于精准管理外部点击监听与置顶，不影响 focus=true 窗口）
 static PLUGIN_NO_ACTIVATE_WINDOWS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+/// 记录进入系统任务栏（skip_taskbar = false）的插件独立窗口：此类窗口不因失焦/点击外部关闭，需按 Esc 或显式关闭
+static PLUGIN_TASKBAR_WINDOWS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
 /// 窗口位置/尺寸事件节流状态表：label -> (last_emit_ms, pending_seq)
 static PLUGIN_BOUNDS_THROTTLE: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
 
@@ -40,6 +42,18 @@ pub(super) fn plugin_transparent_set() -> &'static Mutex<std::collections::HashS
 
 pub(super) fn plugin_no_activate_set() -> &'static Mutex<std::collections::HashSet<String>> {
     PLUGIN_NO_ACTIVATE_WINDOWS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+pub(in crate::window) fn plugin_taskbar_set() -> &'static Mutex<std::collections::HashSet<String>> {
+    PLUGIN_TASKBAR_WINDOWS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+pub(in crate::window) fn is_plugin_window_in_taskbar(label: &str) -> bool {
+    plugin_taskbar_set()
+        .lock()
+        .ok()
+        .map(|s| s.contains(label))
+        .unwrap_or(false)
 }
 
 pub(super) fn plugin_bounds_throttle_map() -> &'static Mutex<HashMap<String, (u64, u64)>> {
@@ -232,6 +246,9 @@ pub(in crate::window) fn clear_plugin_window_tracking(label: &str) {
         set.remove(label);
     }
     if let Ok(mut set) = plugin_no_activate_set().lock() {
+        set.remove(label);
+    }
+    if let Ok(mut set) = plugin_taskbar_set().lock() {
         set.remove(label);
     }
     if let Ok(mut map) = plugin_bounds_throttle_map().lock() {

@@ -8,6 +8,7 @@ pub(super) fn build_standalone_init_script(
     theme: &str,
     material: &str,
     reusable: bool,
+    in_taskbar: bool,
     params: Option<&serde_json::Value>,
     prewarmed: bool,
 ) -> String {
@@ -17,6 +18,7 @@ pub(super) fn build_standalone_init_script(
         "mode": mode,
         "featureCode": feature_code,
         "reusable": reusable,
+        "inTaskbar": in_taskbar,
         "params": params.cloned().unwrap_or(serde_json::Value::Null),
         "prewarmed": prewarmed,
     });
@@ -37,6 +39,19 @@ pub(super) fn build_standalone_init_script(
       return;
     }
     lastEscAt = 0;
+    try {
+      if (ctx.reusable) {
+        window.__lukitNativeInvoke("window.hide", { label: ctx.label, target: "plugin" });
+      } else {
+        window.__lukitNativeInvoke("window.close", { label: ctx.label });
+      }
+    } catch (_) {}
+  }, false);
+"#
+    } else if in_taskbar {
+        r#"
+  window.addEventListener("keydown", function(e) {
+    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
     try {
       if (ctx.reusable) {
         window.__lukitNativeInvoke("window.hide", { label: ctx.label, target: "plugin" });

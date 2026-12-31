@@ -57,7 +57,9 @@ mod imp {
 
     use super::{is_mouse_button_down_flags, is_point_inside_rect};
     use crate::window::plugin_windows::appearance::hide_window_reliable;
-    use crate::window::plugin_windows::state::{emit_plugin_window_lifecycle, plugin_blur_map};
+    use crate::window::plugin_windows::state::{
+        emit_plugin_window_lifecycle, is_plugin_window_in_taskbar, plugin_blur_map,
+    };
 
     const ESC_HOTKEY_ID: i32 = 0x4C4B_001B; // "LK" + VK_ESCAPE
     const WM_APP_CHECK_IDLE: u32 = WM_APP + 0x31;
@@ -341,6 +343,10 @@ mod imp {
 
     fn dismiss_if_eligible(app: &AppHandle, label: &str, reason: &str) {
         if crate::window::focus::is_modal_dialog_active() {
+            return;
+        }
+        if is_plugin_window_in_taskbar(label) {
+            unregister(label);
             return;
         }
         let (should_hide, should_reuse) = plugin_blur_map()

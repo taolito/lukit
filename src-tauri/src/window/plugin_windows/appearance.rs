@@ -8,8 +8,9 @@ use crate::window::layout::{build_plugin_window_label, plugin_window_prefix};
 use crate::window::PLUGIN_WIN_PREFIX;
 
 use super::state::{
-    above_taskbar_set, dispatch_plugin_window_message, plugin_blur_map, plugin_no_activate_set,
-    plugin_transparent_set, set_plugin_window_above_taskbar,
+    above_taskbar_set, dispatch_plugin_window_message, is_plugin_window_in_taskbar,
+    plugin_blur_map, plugin_no_activate_set, plugin_transparent_set,
+    set_plugin_window_above_taskbar,
 };
 
 pub fn get_plugin_window_pinned(plugin_id: &str, label_opt: Option<&str>) -> bool {
@@ -46,9 +47,11 @@ pub fn set_plugin_window_pinned(
             permission: "window.setPinned(cross-plugin)".to_string(),
         });
     }
+    let in_taskbar = is_plugin_window_in_taskbar(&target_label);
+    let next_hide_on_blur = if in_taskbar { false } else { !pinned };
     if let Ok(mut map) = plugin_blur_map().lock() {
         let reusable = map.get(&target_label).map(|(_, r)| *r).unwrap_or(true);
-        map.insert(target_label.clone(), (!pinned, reusable));
+        map.insert(target_label.clone(), (next_hide_on_blur, reusable));
     }
     if let Ok(mut set) = pinned_plugin_set().lock() {
         if pinned {
@@ -60,6 +63,8 @@ pub fn set_plugin_window_pinned(
     if let Some(win) = app.get_webview_window(&target_label) {
         if pinned {
             apply_always_on_top_without_hide(&win, true);
+        } else if in_taskbar {
+            apply_always_on_top_without_hide(&win, false);
         }
         dispatch_plugin_window_message(
             &win,
@@ -74,7 +79,7 @@ pub fn set_plugin_window_pinned(
         super::outside_click::unregister_no_activate_blur_watch(&target_label);
         capture_external_foreground_window();
         ensure_pinned_foreground_tracker();
-    } else {
+    } else if !in_taskbar {
         let is_no_activate = plugin_no_activate_set()
             .lock()
             .ok()
