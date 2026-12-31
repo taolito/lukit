@@ -174,6 +174,81 @@ const HOST_SUPPORTED_ACTIONS: &[&str] = &[
     "window.unmaximize",
 ];
 
+fn build_shortcut_list_item(
+    target_key: &str,
+    plugin_id: &str,
+    feature_code: Option<&str>,
+    open_mode: Option<&str>,
+    shortcut: &str,
+) -> Value {
+    json!({
+        "target": target_key,
+        "pluginId": plugin_id,
+        "featureCode": feature_code,
+        "openMode": open_mode,
+        "shortcut": shortcut,
+    })
+}
+
+fn parse_shortcut_bind_payload(payload: &Value) -> LukitResult<(&str, Option<&str>, Option<&str>)> {
+    let shortcut = payload
+        .get("shortcut")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            LukitError::InvalidPluginAction("shortcuts.bind 需要提供非空的 shortcut".to_string())
+        })?;
+    let feature_code = payload
+        .get("featureCode")
+        .or_else(|| payload.get("pageId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let open_mode = payload
+        .get("openMode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Ok((shortcut, feature_code, open_mode))
+}
+
+fn parse_shortcut_unbind_payload(
+    plugin_id: &str,
+    payload: &Value,
+) -> LukitResult<(Option<String>, Option<String>)> {
+    if let Some(raw_target) = payload
+        .get("target")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (pid, fc, mode) = crate::plugin::manifest::parse_shortcut_target_full(raw_target);
+        if pid != plugin_id {
+            return Err(LukitError::PermissionDenied {
+                plugin_id: plugin_id.to_string(),
+                permission: "shortcuts.unbind(cross-plugin)".to_string(),
+            });
+        }
+        return Ok((fc.map(str::to_string), mode.map(str::to_string)));
+    }
+    Ok((
+        payload
+            .get("featureCode")
+            .or_else(|| payload.get("pageId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        payload
+            .get("openMode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    ))
+}
+
 pub(super) async fn handle(
     app: &AppHandle,
     paths: &LukitPaths,
@@ -280,48 +355,32 @@ pub(super) async fn handle(
             let state = app.state::<crate::commands::AppState>();
             let cfg = state.config.lock().map_err(|_| LukitError::StateLock)?;
             let mut items = Vec::new();
-            for (target_key, hotkey) in &cfg.plugin_shortcuts {
+            for (target_key, shortcut) in &cfg.plugin_shortcuts {
                 let (pid, fc, open_mode) =
                     crate::plugin::manifest::parse_shortcut_target_full(target_key);
                 if pid == plugin_id {
-                    items.push(json!({
-                        "targetKey": target_key,
-                        "featureCode": fc,
-                        "openMode": open_mode,
-                        "hotkey": hotkey,
-                    }));
+                    items.push(build_shortcut_list_item(
+                        target_key,
+                        plugin_id,
+                        fc,
+                        open_mode,
+                        shortcut,
+                    ));
                 }
             }
             items.sort_by(|a, b| {
-                a.get("targetKey")
+                a.get("target")
                     .and_then(|v| v.as_str())
-                    .cmp(&b.get("targetKey").and_then(|v| v.as_str()))
+                    .cmp(&b.get("target").and_then(|v| v.as_str()))
             });
             Ok(json!({ "items": items }))
         }
         "shortcuts.bind" => {
             load_enabled_manifest(paths, plugin_id)?;
-            let hotkey = payload
-                .get("hotkey")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    LukitError::InvalidPluginAction("shortcuts.bind 需要提供非空的 hotkey".to_string())
-                })?;
-            let feature_code = payload
-                .get("featureCode")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let open_mode = payload
-                .get("openMode")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let (shortcut, feature_code, open_mode) = parse_shortcut_bind_payload(&payload)?;
             #[cfg(desktop)]
             {
-                let (_, canonical) = crate::hotkey::parse_hotkey(hotkey)?;
+                let (_, canonical) = crate::hotkey::parse_hotkey(shortcut)?;
                 if crate::hotkey::is_reserved_system_hotkey(&canonical) {
                     return Err(LukitError::InvalidHotkey(format!(
                         "禁止插件绑定系统保留快捷键：{canonical}"
@@ -346,62 +405,32 @@ pub(super) async fn handle(
                     )));
                 }
             }
-            let (updated, target_key) = crate::commands::bind_plugin_shortcut_internal(
+            let (updated, target) = crate::commands::bind_plugin_shortcut_internal(
                 app,
                 &state,
                 plugin_id,
                 feature_code,
                 open_mode,
-                Some(hotkey),
+                Some(shortcut),
             )?;
             let canonical = updated
                 .plugin_shortcuts
-                .get(&target_key)
+                .get(&target)
                 .cloned()
-                .unwrap_or_else(|| hotkey.to_string());
+                .unwrap_or_else(|| shortcut.to_string());
             Ok(json!({
                 "ok": true,
-                "targetKey": target_key,
+                "target": target,
+                "shortcut": canonical,
                 "featureCode": feature_code,
                 "openMode": crate::plugin::manifest::normalize_shortcut_open_mode(open_mode),
-                "hotkey": canonical,
             }))
         }
         "shortcuts.unbind" => {
             load_enabled_manifest(paths, plugin_id)?;
-            let (feature_code, open_mode) = if let Some(raw_target) = payload
-                .get("targetKey")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let (pid, fc, mode) =
-                    crate::plugin::manifest::parse_shortcut_target_full(raw_target);
-                if pid != plugin_id {
-                    return Err(LukitError::PermissionDenied {
-                        plugin_id: plugin_id.to_string(),
-                        permission: "shortcuts.unbind(cross-plugin)".to_string(),
-                    });
-                }
-                (fc.map(str::to_string), mode.map(str::to_string))
-            } else {
-                (
-                    payload
-                        .get("featureCode")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                    payload
-                        .get("openMode")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                )
-            };
+            let (feature_code, open_mode) = parse_shortcut_unbind_payload(plugin_id, &payload)?;
             let state = app.state::<crate::commands::AppState>();
-            let (_, target_key) = crate::commands::bind_plugin_shortcut_internal(
+            let (_, target) = crate::commands::bind_plugin_shortcut_internal(
                 app,
                 &state,
                 plugin_id,
@@ -411,7 +440,7 @@ pub(super) async fn handle(
             )?;
             Ok(json!({
                 "ok": true,
-                "targetKey": target_key,
+                "target": target,
             }))
         }
         "screen.listDisplays" => {
@@ -567,5 +596,73 @@ mod tests {
                 "HOST_SUPPORTED_ACTIONS missing required action: {required}"
             );
         }
+    }
+
+    #[test]
+    fn test_shortcut_bind_payload_uses_canonical_sdk_schema_and_page_id() {
+        let (sc, fc, mode) = parse_shortcut_bind_payload(&json!({
+            "shortcut": "Alt+A",
+            "featureCode": "capture",
+            "openMode": "window",
+        }))
+        .expect("canonical bind payload should succeed");
+        assert_eq!(sc, "Alt+A");
+        assert_eq!(fc, Some("capture"));
+        assert_eq!(mode, Some("window"));
+
+        let (sc2, fc2, mode2) = parse_shortcut_bind_payload(&json!({
+            "shortcut": "Ctrl+Shift+S",
+            "pageId": "overlay",
+        }))
+        .expect("pageId alias should succeed");
+        assert_eq!(sc2, "Ctrl+Shift+S");
+        assert_eq!(fc2, Some("overlay"));
+        assert_eq!(mode2, None);
+
+        assert!(parse_shortcut_bind_payload(&json!({ "hotkey": "Alt+A" })).is_err());
+        assert!(parse_shortcut_bind_payload(&json!({ "shortcut": "   " })).is_err());
+    }
+
+    #[test]
+    fn test_shortcut_unbind_payload_uses_target_and_blocks_cross_plugin() {
+        let (fc, mode) = parse_shortcut_unbind_payload(
+            "screenshot",
+            &json!({ "target": "screenshot:capture@window" }),
+        )
+        .expect("same-plugin target should succeed");
+        assert_eq!(fc.as_deref(), Some("capture"));
+        assert_eq!(mode.as_deref(), Some("window"));
+
+        let (fc2, mode2) = parse_shortcut_unbind_payload(
+            "screenshot",
+            &json!({ "pageId": "pin", "openMode": "window" }),
+        )
+        .expect("pageId fallback should succeed");
+        assert_eq!(fc2.as_deref(), Some("pin"));
+        assert_eq!(mode2.as_deref(), Some("window"));
+
+        let cross = parse_shortcut_unbind_payload(
+            "screenshot",
+            &json!({ "target": "other-plugin:capture" }),
+        );
+        assert!(matches!(cross, Err(LukitError::PermissionDenied { .. })));
+    }
+
+    #[test]
+    fn test_shortcut_list_item_matches_sdk_binding_shape() {
+        let item = build_shortcut_list_item(
+            "screenshot:capture",
+            "screenshot",
+            Some("capture"),
+            Some("window"),
+            "Alt+A",
+        );
+        assert_eq!(item["target"], "screenshot:capture");
+        assert_eq!(item["pluginId"], "screenshot");
+        assert_eq!(item["featureCode"], "capture");
+        assert_eq!(item["openMode"], "window");
+        assert_eq!(item["shortcut"], "Alt+A");
+        assert!(item.get("targetKey").is_none());
+        assert!(item.get("hotkey").is_none());
     }
 }

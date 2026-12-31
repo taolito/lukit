@@ -325,6 +325,8 @@ export interface LukitPluginPermissionMap {
     args: {
       shortcut: string;
       featureCode?: string;
+      /** featureCode 的语义别名，对应 manifest.pages[].id */
+      pageId?: string;
       openMode?: ShortcutOpenMode;
     };
     result: {
@@ -338,6 +340,8 @@ export interface LukitPluginPermissionMap {
   "shortcuts.unbind": {
     args: {
       featureCode?: string;
+      /** featureCode 的语义别名，对应 manifest.pages[].id */
+      pageId?: string;
       openMode?: ShortcutOpenMode;
       target?: string;
     };

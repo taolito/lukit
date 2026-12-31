@@ -197,10 +197,12 @@ export function createMediaNamespaces(invoke: LukitInvokeFn) {
       bind: (opts: {
         shortcut: string;
         featureCode?: string;
+        pageId?: string;
         openMode?: ShortcutOpenMode;
       }) => invoke("shortcuts.bind", opts),
       unbind: (opts?: {
         featureCode?: string;
+        pageId?: string;
         openMode?: ShortcutOpenMode;
         target?: string;
       }) => invoke("shortcuts.unbind", opts ?? {}),
