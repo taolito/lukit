@@ -362,11 +362,25 @@ pub fn run() {
                         window::schedule_main_blur_hide(win.app_handle());
                     }
                 }
-                WindowEvent::ScaleFactorChanged { .. } => {
+                WindowEvent::Moved(_) => {
                     if let Some(main_win) =
                         win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL)
                     {
-                        window::init_main_window_fixed_surface(&main_win);
+                        window::on_main_window_moved(&main_win);
+                    }
+                }
+                WindowEvent::Resized(size) => {
+                    if let Some(main_win) =
+                        win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL)
+                    {
+                        window::on_main_window_resized(&main_win, size.width, size.height);
+                    }
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    if let Some(main_win) =
+                        win.app_handle().get_webview_window(window::MAIN_WINDOW_LABEL)
+                    {
+                        window::on_main_window_scale_changed(&main_win, *scale_factor);
                     }
                 }
                 _ => {}

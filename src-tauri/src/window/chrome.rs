@@ -45,7 +45,18 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow) {
     let win_w = (metrics.width * scale).round() as i32;
     let max_h_phys = (metrics.max_height * scale).round() as i32;
 
-    // 仅在首次唤起、跨屏切换或分辨率/DPI 变化导致外框尺寸不同时调整 HWND 尺寸，避免同屏日常输入闪烁
+    let x = mon_x + ((mon_w - win_w) / 2).max(0);
+    // 将默认展开面板中心锚定在工作区垂直 46% 视觉重心（Optical Center），同时按最大高度留出 24px 底边安全留白
+    let default_expanded_phys = (metrics.default_expanded_height * scale).round() as i32;
+    let optical_center_y = ((mon_h as f64) * 0.46).round() as i32;
+    let desired_offset = (optical_center_y - default_expanded_phys / 2).max(0);
+    let bottom_margin = (24.0 * scale).round() as i32;
+    let max_offset = (mon_h - max_h_phys - bottom_margin).max(0);
+    let y = mon_y + desired_offset.min(max_offset);
+
+    // 先移动到目标屏幕，再按目标屏幕真实物理像素设置尺寸，避免在旧屏 DPI 下用 LogicalSize 计算导致跨屏右侧截断
+    let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+
     #[cfg(target_os = "windows")]
     {
         let needs_resize = match window.inner_size() {
@@ -55,12 +66,14 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow) {
             Err(_) => true,
         };
         if needs_resize || metrics_changed {
-            let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
-                metrics.width,
-                metrics.max_height,
+            let _ = window.set_size(Size::Physical(tauri::PhysicalSize::new(
+                win_w.max(100) as u32,
+                max_h_phys.max(100) as u32,
             )));
             LAST_MAIN_RGN_PACKED.store(0, Ordering::Release);
         }
+        let last_h = f64::from_bits(LAST_MAIN_LOGICAL_HEIGHT_BITS.load(Ordering::Acquire));
+        apply_main_window_region_phys(window, last_h, win_w, max_h_phys, scale);
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -73,19 +86,10 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow) {
                 last_h,
             )));
         }
+        reapply_main_window_region(window);
     }
 
-    let x = mon_x + ((mon_w - win_w) / 2).max(0);
-    // 将默认展开面板中心锚定在工作区垂直 46% 视觉重心（Optical Center），同时按最大高度留出 24px 底边安全留白
-    let default_expanded_phys = (metrics.default_expanded_height * scale).round() as i32;
-    let optical_center_y = ((mon_h as f64) * 0.46).round() as i32;
-    let desired_offset = (optical_center_y - default_expanded_phys / 2).max(0);
-    let bottom_margin = (24.0 * scale).round() as i32;
-    let max_offset = (mon_h - max_h_phys - bottom_margin).max(0);
-    let y = mon_y + desired_offset.min(max_offset);
-
-    let _ = window.set_position(Position::Physical(PhysicalPosition::new(x, y)));
-    reapply_main_window_region(window);
+    record_main_monitor_fingerprint(&monitor);
     let _ = window.emit_to(window.label(), EVENT_WINDOW_METRICS, metrics);
 }
 
@@ -93,6 +97,73 @@ pub fn position_on_cursor_monitor(window: &WebviewWindow) {
 /// - Windows：同屏内保持 HWND 与 WebView2 SwapChain 恒定为当前屏幕自适应最大尺寸，仅通过 SetWindowRgn 更新裁剪区域，
 ///   消除输入/删除时 1~2 帧的拉伸/压缩抽动，同时保证透明下方区域 100% 点击穿透；
 /// - macOS/Linux：直接调整逻辑窗口高度。
+#[cfg(target_os = "windows")]
+fn apply_main_window_region_phys(
+    window: &WebviewWindow,
+    logical_height: f64,
+    phys_w_hint: i32,
+    max_phys_h_hint: i32,
+    scale: f64,
+) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let metrics = current_main_window_metrics();
+    let clamped = logical_height.clamp(62.0, metrics.max_height);
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+
+    let mut phys_w = phys_w_hint
+        .max((metrics.width * safe_scale).ceil() as i32)
+        .max(100);
+    let mut max_phys_h = max_phys_h_hint
+        .max((metrics.max_height * safe_scale).ceil() as i32)
+        .max(100);
+
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            // 读取实时 HWND 外框物理宽高，确保 SetWindowRgn 横向始终 100% 覆盖窗口宽度、绝不截断右侧
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                let rw = rect.right - rect.left;
+                let rh = rect.bottom - rect.top;
+                if rw >= 100 {
+                    phys_w = phys_w.max(rw);
+                }
+                if rh >= 100 {
+                    max_phys_h = max_phys_h.max(rh);
+                }
+            }
+            // 仅留 1px 透明防裁切余量，防止高分屏小数舍入裁切底部 1px 描边
+            let target_h = if clamped >= metrics.max_height {
+                max_phys_h
+            } else {
+                ((clamped + 1.0) * safe_scale).ceil() as i32
+            }
+            .clamp(1, max_phys_h);
+
+            let packed = ((phys_w as u64) << 32) | (target_h as u64);
+            if LAST_MAIN_RGN_PACKED.swap(packed, Ordering::AcqRel) == packed {
+                return;
+            }
+
+            let hrgn = CreateRectRgn(0, 0, phys_w, target_h);
+            if !hrgn.is_null() {
+                // SetWindowRgn 成功时由系统接管 hrgn 生命周期；仅失败时需手动释放
+                if SetWindowRgn(hwnd, hrgn, 1) == 0 {
+                    let _ = DeleteObject(hrgn);
+                }
+            }
+        }
+    }
+}
+
 pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f64) {
     let metrics = current_main_window_metrics();
     let clamped = logical_height.clamp(62.0, metrics.max_height);
@@ -100,8 +171,6 @@ pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f6
 
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
-
         let scale = window.scale_factor().unwrap_or(1.0);
         let inner = window
             .inner_size()
@@ -109,37 +178,11 @@ pub fn set_main_window_visible_height(window: &WebviewWindow, logical_height: f6
             .filter(|sz| sz.width >= 100 && sz.height >= 100);
         let phys_w = inner
             .map(|sz| sz.width as i32)
-            .unwrap_or_else(|| (metrics.width * scale).ceil() as i32)
-            .max(100);
+            .unwrap_or_else(|| (metrics.width * scale).ceil() as i32);
         let max_phys_h = inner
             .map(|sz| sz.height as i32)
-            .unwrap_or_else(|| (metrics.max_height * scale).ceil() as i32)
-            .max(100);
-        // 仅留 1px 透明防裁切余量，防止高分屏小数舍入裁切底部 1px 描边
-        let target_h = if clamped >= metrics.max_height {
-            max_phys_h
-        } else {
-            ((clamped + 1.0) * scale).ceil() as i32
-        }
-        .clamp(1, max_phys_h);
-
-        let packed = ((phys_w as u64) << 32) | (target_h as u64);
-        if LAST_MAIN_RGN_PACKED.swap(packed, Ordering::AcqRel) == packed {
-            return;
-        }
-
-        if let Ok(raw_hwnd) = window.hwnd() {
-            let hwnd = raw_hwnd.0 as windows_sys::Win32::Foundation::HWND;
-            unsafe {
-                let hrgn = CreateRectRgn(0, 0, phys_w, target_h);
-                if !hrgn.is_null() {
-                    // SetWindowRgn 成功时由系统接管 hrgn 生命周期；仅失败时需手动释放
-                    if SetWindowRgn(hwnd, hrgn, 1) == 0 {
-                        let _ = DeleteObject(hrgn);
-                    }
-                }
-            }
-        }
+            .unwrap_or_else(|| (metrics.max_height * scale).ceil() as i32);
+        apply_main_window_region_phys(window, clamped, phys_w, max_phys_h, scale);
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -161,6 +204,9 @@ pub struct BorderlessChromeOptions {
     pub disable_dwm_border: bool,
     /// 通过 DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND 禁用系统圆角裁切（全屏遮罩与透明自定义圆角窗口必备）
     pub disable_rounded_corners: bool,
+    /// 是否为进入系统任务栏的窗口：保留 WS_MINIMIZEBOX | WS_SYSMENU 与 WS_EX_APPWINDOW，
+    /// 使点击任务栏图标可与正常桌面应用一致地最小化/还原，同时保持完全无边框无标题栏
+    pub in_taskbar: bool,
 }
 
 impl Default for BorderlessChromeOptions {
@@ -168,6 +214,7 @@ impl Default for BorderlessChromeOptions {
         Self {
             disable_dwm_border: true,
             disable_rounded_corners: true,
+            in_taskbar: false,
         }
     }
 }
@@ -177,7 +224,13 @@ impl BorderlessChromeOptions {
         Self {
             disable_dwm_border: true,
             disable_rounded_corners,
+            in_taskbar: false,
         }
+    }
+
+    pub fn with_taskbar(mut self, in_taskbar: bool) -> Self {
+        self.in_taskbar = in_taskbar;
+        self
     }
 }
 
@@ -194,6 +247,14 @@ const WIN32_CHROME_STYLE_MASK: u32 = {
         | WS_SYSMENU
         | WS_BORDER
         | WS_DLGFRAME
+};
+
+#[cfg(target_os = "windows")]
+const WIN32_TASKBAR_CHROME_STYLE_MASK: u32 = {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_THICKFRAME,
+    };
+    WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME
 };
 
 #[cfg(target_os = "windows")]
@@ -219,13 +280,15 @@ unsafe extern "system" fn borderless_chrome_guard_proc(
     wparam: windows_sys::Win32::Foundation::WPARAM,
     lparam: windows_sys::Win32::Foundation::LPARAM,
     uidsubclass: usize,
-    _dwrefdata: usize,
+    dwrefdata: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
-        WM_NCPAINT, WM_STYLECHANGING, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
+        WM_NCPAINT, WM_STYLECHANGING, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     };
+    let in_taskbar = dwrefdata != 0;
 
     match umsg {
         WM_NCCALCSIZE => 0,
@@ -233,12 +296,26 @@ unsafe extern "system" fn borderless_chrome_guard_proc(
             if lparam != 0 {
                 let st = &mut *(lparam as *mut STYLESTRUCT);
                 if wparam as i32 == GWL_STYLE {
-                    st.styleNew = (st.styleNew & !WIN32_CHROME_STYLE_MASK)
-                        | WS_POPUP
-                        | WS_CLIPCHILDREN
-                        | WS_CLIPSIBLINGS;
+                    if in_taskbar {
+                        st.styleNew = (st.styleNew & !WIN32_TASKBAR_CHROME_STYLE_MASK)
+                            | WS_POPUP
+                            | WS_MINIMIZEBOX
+                            | WS_SYSMENU
+                            | WS_CLIPCHILDREN
+                            | WS_CLIPSIBLINGS;
+                    } else {
+                        st.styleNew = (st.styleNew & !WIN32_CHROME_STYLE_MASK)
+                            | WS_POPUP
+                            | WS_CLIPCHILDREN
+                            | WS_CLIPSIBLINGS;
+                    }
                 } else if wparam as i32 == GWL_EXSTYLE {
-                    st.styleNew &= !WIN32_CHROME_EXSTYLE_MASK;
+                    if in_taskbar {
+                        st.styleNew = (st.styleNew & !(WIN32_CHROME_EXSTYLE_MASK | WS_EX_TOOLWINDOW))
+                            | WS_EX_APPWINDOW;
+                    } else {
+                        st.styleNew &= !WIN32_CHROME_EXSTYLE_MASK;
+                    }
                 }
             }
             DefSubclassProc(hwnd, umsg, wparam, lparam)
@@ -266,7 +343,7 @@ unsafe fn apply_borderless_chrome_on_ui_thread(
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_POPUP,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     };
 
     // 必须在 HWND 所属 UI 线程调用 SetWindowSubclass，否则 Win32 ComCtl32 会静默返回 FALSE
@@ -274,18 +351,30 @@ unsafe fn apply_borderless_chrome_on_ui_thread(
         hwnd,
         Some(borderless_chrome_guard_proc),
         BORDERLESS_SUBCLASS_ID,
-        0,
+        usize::from(options.in_taskbar),
     );
 
     let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-    let next_style =
-        (style & !WIN32_CHROME_STYLE_MASK) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+    let next_style = if options.in_taskbar {
+        (style & !WIN32_TASKBAR_CHROME_STYLE_MASK)
+            | WS_POPUP
+            | WS_MINIMIZEBOX
+            | WS_SYSMENU
+            | WS_CLIPCHILDREN
+            | WS_CLIPSIBLINGS
+    } else {
+        (style & !WIN32_CHROME_STYLE_MASK) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+    };
     if next_style != style {
         SetWindowLongW(hwnd, GWL_STYLE, next_style as i32);
     }
 
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    let next_ex_style = ex_style & !WIN32_CHROME_EXSTYLE_MASK;
+    let next_ex_style = if options.in_taskbar {
+        (ex_style & !(WIN32_CHROME_EXSTYLE_MASK | WS_EX_TOOLWINDOW)) | WS_EX_APPWINDOW
+    } else {
+        ex_style & !WIN32_CHROME_EXSTYLE_MASK
+    };
     if next_ex_style != ex_style {
         SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex_style as i32);
     }
@@ -399,6 +488,138 @@ pub fn init_main_window_fixed_surface(window: &WebviewWindow) {
         )));
     }
     reapply_main_window_region(window);
+}
+
+static LAST_MAIN_MONITOR_FP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn compute_monitor_fingerprint(monitor: &tauri::Monitor) -> u64 {
+    let pos = monitor.position();
+    let sz = monitor.size();
+    let scale = monitor.scale_factor().to_bits();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for v in [
+        pos.x as u64,
+        pos.y as u64,
+        sz.width as u64,
+        sz.height as u64,
+        scale,
+    ] {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn record_main_monitor_fingerprint(monitor: &tauri::Monitor) {
+    LAST_MAIN_MONITOR_FP.store(compute_monitor_fingerprint(monitor), Ordering::Release);
+}
+
+/// 按主窗口当前所在显示器（跨屏拖拽或 DPI 变更后）重新计算自适应尺寸、更新物理大小与 SetWindowRgn 并通知前端
+pub fn sync_main_window_for_current_monitor(
+    window: &WebviewWindow,
+    scale_override: Option<f64>,
+) {
+    let monitor_opt = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| find_cursor_monitor(window));
+    let Some(monitor) = monitor_opt else {
+        reapply_main_window_region(window);
+        return;
+    };
+    record_main_monitor_fingerprint(&monitor);
+
+    let scale = scale_override
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| monitor.scale_factor().max(0.5));
+    let area = monitor.work_area();
+    let metrics = compute_adaptive_window_metrics(
+        (area.size.width as f64) / scale,
+        (area.size.height as f64) / scale,
+    );
+    let metrics_changed = update_main_window_metrics(metrics);
+    let win_w = (metrics.width * scale).round().max(100.0) as i32;
+    let max_h_phys = (metrics.max_height * scale).round().max(100.0) as i32;
+
+    #[cfg(target_os = "windows")]
+    {
+        let needs_resize = match window.inner_size() {
+            Ok(sz) => {
+                (sz.width as i32 - win_w).abs() > 2 || (sz.height as i32 - max_h_phys).abs() > 2
+            }
+            Err(_) => true,
+        };
+        if needs_resize || metrics_changed {
+            let _ = window.set_size(Size::Physical(tauri::PhysicalSize::new(
+                win_w as u32,
+                max_h_phys as u32,
+            )));
+        }
+        LAST_MAIN_RGN_PACKED.store(0, Ordering::Release);
+        let last_h = f64::from_bits(LAST_MAIN_LOGICAL_HEIGHT_BITS.load(Ordering::Acquire));
+        apply_main_window_region_phys(window, last_h, win_w, max_h_phys, scale);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if metrics_changed {
+            let last_h = f64::from_bits(LAST_MAIN_LOGICAL_HEIGHT_BITS.load(Ordering::Acquire))
+                .clamp(62.0, metrics.max_height);
+            let _ = window.set_size(Size::Logical(tauri::LogicalSize::new(
+                metrics.width,
+                last_h,
+            )));
+        }
+    }
+
+    let _ = window.emit_to(window.label(), EVENT_WINDOW_METRICS, metrics);
+}
+
+/// 主窗口移动时检测是否跨屏（即便两屏 DPI 相同但分辨率不同也能及时扩宽窗口与裁剪区域）
+pub fn on_main_window_moved(window: &WebviewWindow) {
+    let Ok(Some(monitor)) = window.current_monitor() else {
+        return;
+    };
+    let fp = compute_monitor_fingerprint(&monitor);
+    let prev = LAST_MAIN_MONITOR_FP.load(Ordering::Acquire);
+    if prev == 0 {
+        LAST_MAIN_MONITOR_FP.store(fp, Ordering::Release);
+        return;
+    }
+    if fp != prev {
+        sync_main_window_for_current_monitor(window, None);
+    }
+}
+
+/// 主窗口物理尺寸变化后立即同步 SetWindowRgn（防止 DPI 缩放或跨屏扩宽后右侧停留在旧屏窄裁剪区）
+pub fn on_main_window_resized(window: &WebviewWindow, width: u32, height: u32) {
+    if width < 100 || height < 100 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        LAST_MAIN_RGN_PACKED.store(0, Ordering::Release);
+        let scale = window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .map(|m| m.scale_factor())
+            .or_else(|| window.scale_factor().ok())
+            .unwrap_or(1.0);
+        let last_h = f64::from_bits(LAST_MAIN_LOGICAL_HEIGHT_BITS.load(Ordering::Acquire));
+        apply_main_window_region_phys(window, last_h, width as i32, height as i32, scale);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, width, height);
+    }
+}
+
+/// 主窗口 DPI 缩放变化时使用事件给出的最新 scale_factor 立即重算尺寸与裁剪区（避免读取旧 scale_factor）
+pub fn on_main_window_scale_changed(window: &WebviewWindow, new_scale: f64) {
+    strip_windows_nonclient_chrome(window);
+    sync_main_window_for_current_monitor(window, Some(new_scale));
 }
 
 /// 在启动、跨屏移动或 DPI 缩放变化时重新应用当前主窗口裁剪区域
