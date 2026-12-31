@@ -82,6 +82,12 @@ pub fn merge_plugin_window_spec(
     if ov.skip_taskbar.is_some() {
         merged.skip_taskbar = ov.skip_taskbar;
     }
+    if ov.taskbar_group.is_some() {
+        merged.taskbar_group = ov.taskbar_group.clone();
+    }
+    if ov.taskbar_icon.is_some() {
+        merged.taskbar_icon = ov.taskbar_icon.clone();
+    }
     if ov.reusable.is_some() {
         merged.reusable = ov.reusable;
     }
@@ -266,6 +272,10 @@ pub struct PluginWindowOptions {
     pub decorations: Option<bool>,
     pub resizable: Option<bool>,
     pub skip_taskbar: Option<bool>,
+    /// 任务栏分组策略（仅在 skip_taskbar == Some(false) 时生效）
+    pub taskbar_group: Option<String>,
+    /// 任务栏与窗口自定义图标相对路径（仅在 skip_taskbar == Some(false) 时生效）
+    pub taskbar_icon: Option<String>,
     pub reusable: Option<bool>,
     pub shadow: Option<bool>,
     /// 打开或唤起窗口时是否抢占系统焦点（默认 true；false 时无焦点弹出，适合贴图）
