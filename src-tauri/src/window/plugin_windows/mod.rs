@@ -3,6 +3,7 @@ mod init_script;
 mod lifecycle;
 mod outside_click;
 pub(in crate::window) mod state;
+mod taskbar;
 
 pub use outside_click::stop_no_activate_blur_watcher;
 pub(in crate::window) use outside_click::{

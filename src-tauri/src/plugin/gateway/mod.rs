@@ -8,6 +8,7 @@ mod dispatch_async;
 mod dispatch_sync;
 mod http;
 mod notification;
+pub(crate) use notification::APP_USER_MODEL_ID;
 mod system_io;
 #[cfg(test)]
 mod tests;
