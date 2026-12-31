@@ -246,7 +246,12 @@ export interface OpenPluginWindowOptions {
   hideMainWindow?: boolean;
   decorations?: boolean;
   resizable?: boolean;
+  /** 是否隐藏任务栏图标（默认 true；须在 manifest.json 的 windowMode 中显式声明 skipTaskbar: false 方可进入系统任务栏） */
   skipTaskbar?: boolean;
+  /** 任务栏分组策略（仅当 manifest.json 显式声明 skipTaskbar: false 时生效）："plugin"（默认按插件独立分组）| "window"（按窗口实例独立）| "host"（并入宿主分组）| 自定义分组标识 */
+  taskbarGroup?: PluginWindowTaskbarGroup;
+  /** 任务栏与窗口自定义图标（插件包内相对路径，支持 .png / .ico；省略时回退至 manifest.icon 或插件默认图标） */
+  taskbarIcon?: string;
   reusable?: boolean;
   /** 目标显示器策略：cursor（默认）| primary | virtual（全虚拟桌面）| 具体 displayId */
   display?: "cursor" | "primary" | "virtual" | string;
@@ -267,6 +272,13 @@ export interface OpenPluginWindowOptions {
   /** 透传给独立窗口的任意 JSON 参数对象（v0.2.23+；随 lukit:enter 内存直传，冷/热启动均免落盘） */
   params?: unknown;
 }
+
+/** 进入系统任务栏时的分组策略（v0.2.59+） */
+export type PluginWindowTaskbarGroup =
+  | "plugin"
+  | "window"
+  | "host"
+  | (string & {});
 
 export type ShortcutOpenMode = "window" | "main";
 
@@ -413,4 +425,3 @@ export interface RuntimeInvokeOptions {
   /** 可选：单次 RPC 超时时间（毫秒，默认 30000，范围 1000..180000） */
   timeoutMs?: number;
 }
-
