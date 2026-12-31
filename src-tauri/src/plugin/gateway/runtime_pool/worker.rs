@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -16,6 +16,8 @@ const DEFAULT_MAX_SKIP_LINES: usize = 32;
 const MAX_NDJSON_LINE_BYTES: usize = 8 * 1024 * 1024;
 const STREAM_CANCEL_POLL_MS: u64 = 120;
 const STREAM_CANCEL_GRACE_MS: u64 = 500;
+const MAX_STDERR_TAIL_BYTES: usize = 4096;
+const MAX_STDERR_DISPLAY_CHARS: usize = 512;
 
 /// 有界按行读取（防恶意或异常子进程输出超大无换行流打爆宿主内存）
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
@@ -174,6 +176,7 @@ pub(crate) struct NdjsonWorker {
     child: Child,
     stdin: ChildStdin,
     stdout_rx: Receiver<std::io::Result<Option<String>>>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
     shutdown_line: String,
     label: String,
     max_skip_lines: usize,
@@ -197,7 +200,7 @@ impl NdjsonWorker {
             .args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -220,6 +223,30 @@ impl NdjsonWorker {
         let stdout = child.stdout.take().ok_or_else(|| {
             LukitError::InvalidPluginAction(format!("{} stdout 管道不可用", spec.label))
         })?;
+        let stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail_ref = Arc::clone(&stderr_tail);
+            let stderr_thread_name = format!("lukit-ndjson-stderr-{}", spec.label);
+            let _ = std::thread::Builder::new()
+                .name(stderr_thread_name)
+                .spawn(move || {
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stderr.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if let Ok(mut buf) = tail_ref.lock() {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if buf.len() > MAX_STDERR_TAIL_BYTES {
+                                        let excess = buf.len() - MAX_STDERR_TAIL_BYTES;
+                                        buf.drain(..excess);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
         let (tx, stdout_rx) = mpsc::channel::<std::io::Result<Option<String>>>();
         let thread_name = format!("lukit-ndjson-{}", spec.label);
         let _ = std::thread::Builder::new()
@@ -249,6 +276,7 @@ impl NdjsonWorker {
             child,
             stdin,
             stdout_rx,
+            stderr_tail,
             shutdown_line: spec.shutdown_line.clone(),
             label: spec.label.clone(),
             max_skip_lines: spec.max_skip_lines.max(1),
@@ -265,6 +293,52 @@ impl NdjsonWorker {
         self.child.id()
     }
 
+    fn stderr_tail_summary(&self) -> Option<String> {
+        let raw = self.stderr_tail.lock().ok().map(|b| b.clone())?;
+        if raw.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let joined = lines.join(" | ");
+        let char_count = joined.chars().count();
+        if char_count <= MAX_STDERR_DISPLAY_CHARS {
+            Some(joined)
+        } else {
+            let tail: String = joined
+                .chars()
+                .skip(char_count - MAX_STDERR_DISPLAY_CHARS)
+                .collect();
+            Some(format!("...{tail}"))
+        }
+    }
+
+    fn format_transport_error(&mut self, base: String) -> LukitError {
+        let exit_code = match self.child.try_wait() {
+            Ok(Some(status)) => status.code(),
+            _ => None,
+        };
+        if exit_code.is_some() && self.stderr_tail_summary().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stderr_info = self.stderr_tail_summary();
+        let mut msg = base;
+        if let Some(code) = exit_code {
+            msg.push_str(&format!("（退出码 {code}）"));
+        }
+        if let Some(detail) = stderr_info {
+            msg.push_str(&format!("：{detail}"));
+        }
+        LukitError::InvalidPluginAction(msg)
+    }
+
     pub fn call_line_json<F>(
         &mut self,
         req_line: &str,
@@ -274,11 +348,15 @@ impl NdjsonWorker {
     where
         F: Fn(Value) -> Result<Value, RpcFailure>,
     {
-        self.stdin
+        if let Err(e) = self
+            .stdin
             .write_all(req_line.as_bytes())
             .and_then(|_| self.stdin.write_all(b"\n"))
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| RpcFailure::transport(e.into()))?;
+        {
+            let msg = format!("向{}写入请求失败（{e}）", self.label);
+            return Err(RpcFailure::transport(self.format_transport_error(msg)));
+        }
 
         let deadline = Instant::now() + timeout;
         for _ in 0..self.max_skip_lines {
@@ -289,18 +367,19 @@ impl NdjsonWorker {
             let raw_line = match self.stdout_rx.recv_timeout(remaining) {
                 Ok(Ok(Some(s))) => s,
                 Ok(Ok(None)) => {
-                    return Err(RpcFailure::transport(LukitError::InvalidPluginAction(
-                        format!("{}进程意外退出（EOF）", self.label),
-                    )));
+                    let msg = format!("{}进程意外退出（EOF）", self.label);
+                    return Err(RpcFailure::transport(self.format_transport_error(msg)));
                 }
-                Ok(Err(e)) => return Err(RpcFailure::transport(e.into())),
+                Ok(Err(e)) => {
+                    let msg = format!("读取{}输出失败（{e}）", self.label);
+                    return Err(RpcFailure::transport(self.format_transport_error(msg)));
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(RpcFailure::timeout(&self.label, timeout));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(RpcFailure::transport(LukitError::InvalidPluginAction(
-                        format!("{}输出通道已断开", self.label),
-                    )));
+                    let msg = format!("{}输出通道已断开", self.label);
+                    return Err(RpcFailure::transport(self.format_transport_error(msg)));
                 }
             };
             let trimmed = raw_line.trim();
@@ -331,11 +410,15 @@ impl NdjsonWorker {
     where
         F: FnMut(Value) -> Result<StreamLineControl, RpcFailure>,
     {
-        self.stdin
+        if let Err(e) = self
+            .stdin
             .write_all(req_line.as_bytes())
             .and_then(|_| self.stdin.write_all(b"\n"))
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| RpcFailure::transport(e.into()))?;
+        {
+            let msg = format!("向{}写入请求失败（{e}）", self.label);
+            return Err(RpcFailure::transport(self.format_transport_error(msg)));
+        }
 
         let total_deadline = Instant::now() + total_timeout;
         let mut idle_deadline = Instant::now() + idle_timeout;
@@ -395,16 +478,17 @@ impl NdjsonWorker {
                     if cancel_flag.load(Ordering::Acquire) {
                         return Err(RpcFailure::cancelled(&self.label));
                     }
-                    return Err(RpcFailure::transport(LukitError::InvalidPluginAction(
-                        format!("{}流式进程意外退出（EOF）", self.label),
-                    )));
+                    let msg = format!("{}流式进程意外退出（EOF）", self.label);
+                    return Err(RpcFailure::transport(self.format_transport_error(msg)));
                 }
-                Ok(Err(e)) => return Err(RpcFailure::transport(e.into())),
+                Ok(Err(e)) => {
+                    let msg = format!("读取{}流式输出失败（{e}）", self.label);
+                    return Err(RpcFailure::transport(self.format_transport_error(msg)));
+                }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(RpcFailure::transport(LukitError::InvalidPluginAction(
-                        format!("{}输出通道已断开", self.label),
-                    )));
+                    let msg = format!("{}输出通道已断开", self.label);
+                    return Err(RpcFailure::transport(self.format_transport_error(msg)));
                 }
             }
         }
@@ -945,5 +1029,32 @@ mod tests {
         let oversized = vec![b'a'; 128];
         let mut bad_reader = std::io::Cursor::new(oversized);
         assert!(read_bounded_line(&mut bad_reader, 64).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_worker_surfaces_stderr_and_exit_code_on_crash() {
+        let mut spec = WorkerSpawnSpec::new(
+            PathBuf::from("/bin/sh"),
+            std::env::temp_dir(),
+            "",
+            "测试 Sidecar",
+        );
+        spec.args = vec![
+            "-c".into(),
+            "echo '[sidecar] graph_optimization_level is not valid' >&2; exit 42".into(),
+        ];
+        let mut worker = NdjsonWorker::spawn(&spec, Duration::from_secs(5)).expect("spawn ok");
+        std::thread::sleep(Duration::from_millis(50));
+        let err = worker
+            .call_line_json(r#"{"id":1}"#, Duration::from_secs(2), Ok)
+            .expect_err("should fail on crashed worker");
+        assert_eq!(err.kind, RpcFailureKind::Transport);
+        let msg = err.err.to_string();
+        assert!(msg.contains("42"), "expected exit code 42 in: {msg}");
+        assert!(
+            msg.contains("graph_optimization_level is not valid"),
+            "expected stderr detail in: {msg}"
+        );
     }
 }
