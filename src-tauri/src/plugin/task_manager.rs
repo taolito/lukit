@@ -403,6 +403,8 @@ fn launch_single_autostart_plugin(
         decorations: spec.decorations,
         resizable: spec.resizable,
         skip_taskbar: spec.skip_taskbar.or(Some(true)),
+        taskbar_group: spec.taskbar_group.clone(),
+        taskbar_icon: spec.taskbar_icon.clone(),
         reusable: spec.reusable.or(Some(true)),
         shadow: spec.shadow,
         focus: Some(false),

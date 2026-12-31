@@ -284,7 +284,15 @@ fn resolve_overridden_window_spec(
             overrides
                 .get(&fc_key)
                 .or_else(|| overrides.get(plugin_id))
-                .map(|ov| window::merge_plugin_window_spec(&base_spec, ov))
+                .map(|ov| {
+                    let mut merged = window::merge_plugin_window_spec(&base_spec, ov);
+                    if base_spec.skip_taskbar != Some(false) {
+                        merged.skip_taskbar = Some(true);
+                        merged.taskbar_group = None;
+                        merged.taskbar_icon = None;
+                    }
+                    merged
+                })
         })
         .unwrap_or(base_spec)
 }
