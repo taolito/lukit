@@ -302,6 +302,25 @@ export interface PluginWindowInfo {
   scaleFactor?: number;
 }
 
+/** 独立窗口动态可交互区域矩形（区域内正常响应渲染与鼠标事件，区域外透明穿透给底层应用） */
+export interface WindowHitTestRect {
+  /** 相对当前独立窗口左上角的 X 坐标 */
+  x: number;
+  /** 相对当前独立窗口左上角的 Y 坐标 */
+  y: number;
+  width: number;
+  height: number;
+  /** 可选圆角半径，用于贴合圆角窗口边缘 */
+  radius?: number;
+}
+
+export interface SetHitTestRectsOptions {
+  /** 目标独立窗口标签（省略时默认当前窗口） */
+  label?: string;
+  /** 坐标空间：默认 "logical"（CSS 逻辑像素，宿主自动按当前显示器 DPI 换算） */
+  coordinateSpace?: "logical" | "physical";
+}
+
 export interface StandaloneWindowContext {
   standalone: boolean;
   pluginId?: string;

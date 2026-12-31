@@ -21,9 +21,11 @@ import type {
   RuntimeInvokeStreamOptions,
   SaveFileDialogOptions,
   SelectionReadOptions,
+  SetHitTestRectsOptions,
   SetHostHeightOptions,
   SetHostInputOptions,
   SidecarSpawnOptions,
+  WindowHitTestRect,
   WriteSaveTargetOptions,
 } from "../types/index";
 import {
@@ -308,6 +310,21 @@ export function createCoreNamespaces(deps: CoreNamespacesDeps) {
           "window.setIgnoreCursorEvents",
           label ? { ignore, label } : { ignore }
         ),
+      setHitTestRects: (
+        rects: WindowHitTestRect[] | null,
+        options?: SetHitTestRectsOptions | string
+      ) => {
+        if (typeof options === "string") {
+          return invoke("window.setHitTestRects", { rects, label: options });
+        }
+        return invoke("window.setHitTestRects", {
+          rects,
+          ...(options?.label ? { label: options.label } : {}),
+          ...(options?.coordinateSpace
+            ? { coordinateSpace: options.coordinateSpace }
+            : {}),
+        });
+      },
       startDragging: (label?: string) =>
         invoke("window.startDragging", label ? { label } : {}),
       setAlwaysOnTop: (

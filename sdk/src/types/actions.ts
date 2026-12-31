@@ -1,4 +1,4 @@
-import type { PluginInlineIndexItem } from "./host_window";
+import type { PluginInlineIndexItem, WindowHitTestRect } from "./host_window";
 import type {
   HttpFetchStreamOpenResult,
   HttpFetchStreamOptions,
@@ -236,6 +236,14 @@ export interface LukitPluginPermissionMap {
   "window.setIgnoreCursorEvents": {
     args: { label?: string; ignore: boolean };
     result: { ok: boolean; ignore: boolean };
+  };
+  "window.setHitTestRects": {
+    args: {
+      rects: WindowHitTestRect[] | null;
+      label?: string;
+      coordinateSpace?: "logical" | "physical";
+    };
+    result: { ok: boolean; count: number };
   };
   "window.startDragging": {
     args: { label?: string };
