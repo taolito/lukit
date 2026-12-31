@@ -11,14 +11,18 @@ const HOST_AUMID: &str = crate::plugin::gateway::APP_USER_MODEL_ID;
 const MAX_AUMID_LEN: usize = 128;
 
 const DEFAULT_ICON_CANDIDATES: &[&str] = &[
-    "icon.png",
     "icon.ico",
-    "logo.png",
+    "icon.png",
+    "icon.svg",
     "logo.ico",
-    "assets/icon.png",
+    "logo.png",
+    "logo.svg",
     "assets/icon.ico",
-    "assets/logo.png",
+    "assets/icon.png",
+    "assets/icon.svg",
     "assets/logo.ico",
+    "assets/logo.png",
+    "assets/logo.svg",
 ];
 
 fn sanitize_aumid_segment(raw: &str) -> String {
@@ -102,7 +106,7 @@ fn is_supported_icon_ext(path: &Path) -> bool {
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("png") | Some("ico")
+        Some("png") | Some("ico") | Some("svg")
     )
 }
 
@@ -125,22 +129,22 @@ pub(super) fn resolve_plugin_taskbar_icon_path(
             return None;
         }
         let full = plugin_dir.join(trimmed);
-        if full.is_file() && is_supported_icon_ext(&full) {
-            return Some(full);
-        }
-        // 若 manifest.icon 指向同名 .svg，顺带探测同目录同名 .png / .ico
+        // 若 manifest.icon 指向 .svg，优先使用同目录同名 .ico / .png（若插件提供了位图版），否则直接光栅化该 .svg
         if full
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("svg"))
             .unwrap_or(false)
         {
-            for ext in ["png", "ico"] {
+            for ext in ["ico", "png"] {
                 let alt = full.with_extension(ext);
                 if alt.is_file() {
                     return Some(alt);
                 }
             }
+        }
+        if full.is_file() && is_supported_icon_ext(&full) {
+            return Some(full);
         }
         None
     };
@@ -282,6 +286,191 @@ pub(super) fn decode_ico_bytes_to_tauri_image(bytes: &[u8]) -> Option<tauri::ima
     None
 }
 
+/// 规范化 SVG 根节点宽高：当存在 viewBox 时将根 `<svg>` 的 width/height 设为目标像素尺寸，
+/// 确保 Direct2D 光栅化时铺满整个图标画布（例如 128×128）而非只画在左上角 24×24 区域。
+#[cfg(any(target_os = "windows", test))]
+fn normalize_svg_root_size(svg_bytes: &[u8], target_size: u32) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(svg_bytes) else {
+        return svg_bytes.to_vec();
+    };
+    let Some(svg_start) = text.find("<svg") else {
+        return svg_bytes.to_vec();
+    };
+    let Some(rel_end) = text[svg_start..].find('>') else {
+        return svg_bytes.to_vec();
+    };
+    let tag_end = svg_start + rel_end;
+    let open_tag = &text[svg_start..tag_end];
+    let has_viewbox = open_tag.to_ascii_lowercase().contains("viewbox");
+    if !has_viewbox {
+        return svg_bytes.to_vec();
+    }
+    let stripped = regex::Regex::new(r#"\s+(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*')"#)
+        .map(|re| re.replace_all(open_tag, "").into_owned())
+        .unwrap_or_else(|_| open_tag.to_string());
+    let mut out = String::with_capacity(text.len() + 32);
+    out.push_str(&text[..svg_start]);
+    out.push_str(&stripped);
+    out.push_str(&format!(r#" width="{target_size}" height="{target_size}""#));
+    out.push_str(&text[tag_end..]);
+    out.into_bytes()
+}
+
+/// 在 Windows 上利用系统内置 Direct2D 1.3（ID2D1DeviceContext5::CreateSvgDocument）+ WIC
+/// 零额外依赖将插件 `.svg` 图标光栅化为 32bpp RGBA 位图。
+#[cfg(target_os = "windows")]
+fn render_svg_bytes_to_tauri_image(svg_bytes: &[u8], size: u32) -> Option<tauri::image::Image<'static>> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_SIZE_F,
+    };
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1CreateFactory, ID2D1DeviceContext5, ID2D1Factory, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1_RENDER_TARGET_USAGE_NONE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
+    let normalized = normalize_svg_root_size(svg_bytes, size);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let wic_factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wic_bitmap = wic_factory
+            .CreateBitmap(size, size, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)
+            .ok()?;
+
+        let d2d_factory: ID2D1Factory =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let rt = d2d_factory
+            .CreateWicBitmapRenderTarget(&wic_bitmap, &rt_props)
+            .ok()?;
+        let dc5: ID2D1DeviceContext5 = rt.cast().ok()?;
+
+        let stream = SHCreateMemStream(Some(&normalized))?;
+        let svg_doc = dc5
+            .CreateSvgDocument(
+                &stream,
+                D2D_SIZE_F {
+                    width: size as f32,
+                    height: size as f32,
+                },
+            )
+            .ok()?;
+
+        dc5.BeginDraw();
+        dc5.Clear(Some(&D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }));
+        dc5.DrawSvgDocument(&svg_doc);
+        dc5.EndDraw(None, None).ok()?;
+
+        let stride = size.checked_mul(4)?;
+        let buf_len = (stride as usize).checked_mul(size as usize)?;
+        let mut pbgra = vec![0u8; buf_len];
+        wic_bitmap
+            .CopyPixels(std::ptr::null(), stride, &mut pbgra)
+            .ok()?;
+
+        // 将预乘 PBGRA 转换为非预乘直通 RGBA
+        let mut rgba = vec![0u8; buf_len];
+        for (src, dst) in pbgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            let a = src[3];
+            if a == 0 {
+                dst.copy_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            } else {
+                let a32 = a as u32;
+                dst[0] = (((src[2] as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+                dst[1] = (((src[1] as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+                dst[2] = (((src[0] as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+                dst[3] = a;
+            }
+        }
+        Some(tauri::image::Image::new_owned(rgba, size, size))
+    }
+}
+
+/// 将 RGBA 图像编码为 Vista+ 标准 PNG-in-ICO 字节流并写入缓存目录，供 Windows 任务栏 RelaunchIconResource 使用
+#[cfg(target_os = "windows")]
+fn ensure_cached_ico_from_rgba(
+    icons_dir: &Path,
+    plugin_id: &str,
+    source_path: &Path,
+    img: &tauri::image::Image<'_>,
+) -> Option<PathBuf> {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 || w > 256 || h > 256 {
+        return None;
+    }
+    let mtime = std::fs::metadata(source_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("{}|{}|{}|{}x{}", plugin_id, source_path.to_string_lossy(), mtime, w, h);
+    let hash = format!("{:08x}", fnv1a_32(&key));
+    let safe_id = sanitize_aumid_segment(plugin_id);
+    let dir = icons_dir.join("taskbar");
+    let _ = std::fs::create_dir_all(&dir);
+    let out_path = dir.join(format!("{safe_id}-{hash}.ico"));
+    if out_path.is_file() {
+        return Some(out_path);
+    }
+
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(img.rgba()).ok()?;
+    }
+
+    let mut ico = Vec::with_capacity(22 + png_bytes.len());
+    ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]); // ICONDIR: reserved=0, type=1, count=1
+    ico.push(if w >= 256 { 0 } else { w as u8 });
+    ico.push(if h >= 256 { 0 } else { h as u8 });
+    ico.push(0); // color count
+    ico.push(0); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    ico.extend_from_slice(&(png_bytes.len() as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes()); // offset
+    ico.extend_from_slice(&png_bytes);
+
+    std::fs::write(&out_path, &ico).ok()?;
+    Some(out_path)
+}
+
 pub(super) fn decode_icon_file_to_tauri_image(path: &Path) -> Option<tauri::image::Image<'static>> {
     let bytes = std::fs::read(path).ok()?;
     let ext = path
@@ -293,6 +482,8 @@ pub(super) fn decode_icon_file_to_tauri_image(path: &Path) -> Option<tauri::imag
             .ok()
             .map(|img| img.to_owned()),
         Some("ico") => decode_ico_bytes_to_tauri_image(&bytes),
+        #[cfg(target_os = "windows")]
+        Some("svg") => render_svg_bytes_to_tauri_image(&bytes, 128),
         _ => None,
     }
 }
@@ -308,23 +499,24 @@ pub(super) fn configure_plugin_window_taskbar(
     taskbar_group: Option<&str>,
     taskbar_icon: Option<&str>,
 ) {
-    let (manifest_opt, icon_path) = if let Some(state) = app.try_state::<crate::commands::AppState>() {
-        let manifest = crate::plugin::cache::get_enabled_manifest_cached(&state.paths, plugin_id).ok();
-        let icon = resolve_plugin_taskbar_icon_path(
-            &state.paths,
-            plugin_id,
-            manifest.as_ref(),
-            taskbar_icon,
-        );
-        (manifest, icon)
-    } else {
-        (None, None)
-    };
+    let (manifest_opt, icon_path, icons_dir_opt) =
+        if let Some(state) = app.try_state::<crate::commands::AppState>() {
+            let manifest =
+                crate::plugin::cache::get_enabled_manifest_cached(&state.paths, plugin_id).ok();
+            let icon = resolve_plugin_taskbar_icon_path(
+                &state.paths,
+                plugin_id,
+                manifest.as_ref(),
+                taskbar_icon,
+            );
+            (manifest, icon, Some(state.paths.icons_dir.clone()))
+        } else {
+            (None, None, None)
+        };
 
-    if let Some(path) = icon_path.as_deref() {
-        if let Some(img) = decode_icon_file_to_tauri_image(path) {
-            let _ = win.set_icon(img);
-        }
+    let decoded_icon = icon_path.as_deref().and_then(decode_icon_file_to_tauri_image);
+    if let Some(img) = decoded_icon.as_ref() {
+        let _ = win.set_icon(img.to_owned());
     }
 
     #[cfg(target_os = "windows")]
@@ -339,25 +531,31 @@ pub(super) fn configure_plugin_window_taskbar(
                 if t.is_empty() { None } else { Some(t.to_string()) }
             })
             .unwrap_or_else(|| plugin_id.to_string());
-        let ico_resource = icon_path
-            .as_deref()
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("ico"))
-                    .unwrap_or(false)
-            })
-            .map(|p| {
-                let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                let clean = crate::plugin::gateway::strip_windows_verbatim_prefix(&canonical);
-                format!("{clean},0")
-            });
+        let ico_path_for_shell = icon_path.as_deref().and_then(|p| {
+            let is_ico = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("ico"))
+                .unwrap_or(false);
+            if is_ico {
+                Some(p.to_path_buf())
+            } else {
+                let icons_dir = icons_dir_opt.as_deref()?;
+                let img = decoded_icon.as_ref()?;
+                ensure_cached_ico_from_rgba(icons_dir, plugin_id, p, img)
+            }
+        });
+        let ico_resource = ico_path_for_shell.as_deref().map(|p| {
+            let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let clean = crate::plugin::gateway::strip_windows_verbatim_prefix(&canonical);
+            format!("{clean},0")
+        });
         apply_windows_taskbar_identity(win, aumid, display_name, ico_resource);
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (manifest_opt, label, window_title, taskbar_group);
+        let _ = (manifest_opt, label, window_title, taskbar_group, icons_dir_opt);
     }
 }
 
@@ -403,7 +601,10 @@ unsafe fn set_prop_string(
     use windows_core::PWSTR;
 
     let mut wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let pv = PROPVARIANT {
+    // 必须用 ManuallyDrop 包裹 PROPVARIANT：windows crate 为 PROPVARIANT 实现了 Drop（内部调用 PropVariantClear），
+    // 对 VT_LPWSTR 会调用 CoTaskMemFree 释放 pwszVal；若直接指向 Rust Vec 内存将触发堆损坏（0xC0000374）闪退。
+    // IPropertyStore::SetValue 仅按 const 引用读取并内部深拷贝，不会接管调用方指针所有权，随后由 Rust 正常释放 wide。
+    let pv = ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_LPWSTR,
@@ -415,8 +616,8 @@ unsafe fn set_prop_string(
                 },
             }),
         },
-    };
-    let _ = store.SetValue(key, &pv);
+    });
+    let _ = store.SetValue(key, &*pv);
 }
 
 #[cfg(target_os = "windows")]
@@ -432,7 +633,7 @@ unsafe fn set_prop_bool(
     };
     use windows::Win32::System::Variant::VT_BOOL;
 
-    let pv = PROPVARIANT {
+    let pv = ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BOOL,
@@ -444,8 +645,8 @@ unsafe fn set_prop_bool(
                 },
             }),
         },
-    };
-    let _ = store.SetValue(key, &pv);
+    });
+    let _ = store.SetValue(key, &*pv);
 }
 
 #[cfg(target_os = "windows")]
@@ -526,11 +727,11 @@ pub(super) fn clear_plugin_window_taskbar(win: &WebviewWindow) {
             unsafe {
                 if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(WinHwnd(raw_hwnd.0))
                 {
-                    let empty = PROPVARIANT::default();
-                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_ID, &empty);
-                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_PREVENT_PINNING, &empty);
-                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_RELAUNCH_DISPLAY_NAME, &empty);
-                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_RELAUNCH_ICON_RESOURCE, &empty);
+                    let empty = std::mem::ManuallyDrop::new(PROPVARIANT::default());
+                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_ID, &*empty);
+                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_PREVENT_PINNING, &*empty);
+                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_RELAUNCH_DISPLAY_NAME, &*empty);
+                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_RELAUNCH_ICON_RESOURCE, &*empty);
                     let _ = store.Commit();
                 }
             }

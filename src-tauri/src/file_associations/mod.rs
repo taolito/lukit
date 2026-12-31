@@ -460,12 +460,48 @@ pub fn route_open_files_to_plugin(
     });
     let win_spec = win_spec_opt.as_ref();
     let has_overlay_perm = manifest.permissions.iter().any(|p| p == "window.overlay");
+    let in_taskbar = win_spec.and_then(|w| w.skip_taskbar) == Some(false);
+    let prefix = crate::window::plugin_window_prefix(&plugin_id);
+    let base_label = crate::window::build_plugin_window_label(&plugin_id, resolved_label_suffix.as_deref());
 
-    // 遵循宿主“用完即走”原则：不进入任务栏、默认点击窗口外消失；需持续对照时由插件通过钉在前台实现
+    // 进入系统任务栏的插件按正常桌面多窗口应用处理：
+    // - 若已有隐藏态热复用窗口（例如刚按 Esc 隐藏），优先复用该隐藏窗口实现 0ms 秒开；
+    // - 若已有窗口均处于打开/最小化可见态，则再打开新文件时自动新建独立窗口（不覆盖已有图片窗口）。
+    let (target_label_suffix, target_reusable, reused_window_label) = if in_taskbar {
+        let hidden_standby = app
+            .webview_windows()
+            .into_iter()
+            .find(|(lbl, win)| lbl.starts_with(&prefix) && !win.is_visible().unwrap_or(false))
+            .map(|(lbl, _)| lbl);
+        if let Some(standby_label) = hidden_standby {
+            let suffix = standby_label
+                .strip_prefix(&prefix)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "main")
+                .map(str::to_string);
+            (suffix, win_spec.and_then(|w| w.reusable).or(Some(true)), Some(standby_label))
+        } else if app.get_webview_window(&base_label).is_none() {
+            (resolved_label_suffix, win_spec.and_then(|w| w.reusable).or(Some(true)), None)
+        } else {
+            static FILE_OPEN_INSTANCE_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let seq = FILE_OPEN_INSTANCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let extra_suffix = match resolved_label_suffix.as_deref() {
+                Some(base) if !base.is_empty() => format!("{base}-{seq}"),
+                _ => format!("win-{seq}"),
+            };
+            // 额外多开窗口关闭时直接销毁释放内存，保留首个主窗口热复用即可
+            (Some(extra_suffix), Some(false), None)
+        }
+    } else {
+        let existing_base = app.get_webview_window(&base_label).map(|_| base_label.clone());
+        (resolved_label_suffix, win_spec.and_then(|w| w.reusable).or(Some(true)), existing_base)
+    };
+
     let opts = PluginWindowOptions {
         mode,
         entry,
-        label_suffix: resolved_label_suffix,
+        label_suffix: target_label_suffix,
         feature_code,
         title: Some(manifest.name.clone()),
         layout: win_spec
@@ -487,18 +523,18 @@ pub fn route_open_files_to_plugin(
         display_target: win_spec.and_then(|w| w.display.clone()),
         transparent: win_spec.and_then(|w| w.transparent),
         always_on_top: win_spec.and_then(|w| w.always_on_top),
-        hide_on_blur: Some(
-            win_spec
-                .and_then(|w| w.hide_on_blur)
-                .unwrap_or_else(|| win_spec.and_then(|w| w.skip_taskbar).unwrap_or(true)),
-        ),
+        hide_on_blur: Some(if in_taskbar {
+            false
+        } else {
+            win_spec.and_then(|w| w.hide_on_blur).unwrap_or(true)
+        }),
         hide_main_window: false,
         decorations: win_spec.and_then(|w| w.decorations),
         resizable: win_spec.and_then(|w| w.resizable),
         skip_taskbar: win_spec.and_then(|w| w.skip_taskbar).or(Some(true)),
         taskbar_group: win_spec.and_then(|w| w.taskbar_group.clone()),
         taskbar_icon: win_spec.and_then(|w| w.taskbar_icon.clone()),
-        reusable: win_spec.and_then(|w| w.reusable).or(Some(true)),
+        reusable: target_reusable,
         shadow: win_spec.and_then(|w| w.shadow),
         focus: win_spec.and_then(|w| w.focus).or(Some(true)),
         exclude_from_capture: if has_overlay_perm {
@@ -512,27 +548,26 @@ pub fn route_open_files_to_plugin(
             None
         },
         opacity: win_spec.and_then(|w| w.opacity),
-        max_windows: None,
+        max_windows: if in_taskbar {
+            Some(crate::window::MAX_OVERLAY_WINDOWS_PER_PLUGIN)
+        } else {
+            None
+        },
         performance_profile: win_spec.and_then(|w| w.performance_profile.clone()),
         params: Some(payload.clone()),
         silent_prewarm: false,
     };
-    // 仅在目标插件已有存活窗口（热复用）时广播事件；冷启动窗口只通过 params（lukit:enter）投递一次
-    let has_existing_window = crate::window::list_plugin_windows(app, &plugin_id)
-        .map(|list| !list.is_empty())
-        .unwrap_or(false);
+    // 仅在热复用已有窗口时向该目标窗口派发 open-files 事件（避免覆盖其他已打开的独立窗口）；
+    // 新建冷启动窗口已通过 params（lukit:enter）投递一次，无需重复广播。
     let _ = open_plugin_window(app, &plugin_id, opts);
-    if has_existing_window {
+    if let Some(target_label) = reused_window_label {
         let mut msg = payload.clone();
         if let Some(obj) = msg.as_object_mut() {
             obj.insert("protocolVersion".to_string(), serde_json::json!(2));
             obj.insert("type".to_string(), serde_json::json!(EVENT_OPEN_FILES));
         }
-        let prefix = crate::window::plugin_window_prefix(&plugin_id);
-        for (label, win) in app.webview_windows() {
-            if label.starts_with(&prefix) {
-                crate::window::dispatch_plugin_window_message(&win, &msg);
-            }
+        if let Some(win) = app.get_webview_window(&target_label) {
+            crate::window::dispatch_plugin_window_message(&win, &msg);
         }
         crate::window::emit_to_main(app, EVENT_OPEN_FILES, msg);
     }
