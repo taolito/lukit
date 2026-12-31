@@ -29,9 +29,10 @@ use super::init_script::build_standalone_init_script;
 use super::outside_click::{register_no_activate_blur_watch, unregister_no_activate_blur_watch};
 use super::state::{
     clear_plugin_window_tracking, emit_plugin_window_bounds, emit_plugin_window_lifecycle,
-    is_plugin_window_within_grace, mark_plugin_window_shown, plugin_blur_map,
-    plugin_no_activate_set, plugin_owner_map, plugin_shown_map, plugin_transparent_set,
-    should_debounce_plugin_toggle, PLUGIN_COLD_BLUR_GRACE_MS, PLUGIN_WARM_BLUR_GRACE_MS,
+    is_plugin_window_in_taskbar, is_plugin_window_within_grace, mark_plugin_window_shown,
+    plugin_blur_map, plugin_no_activate_set, plugin_owner_map, plugin_shown_map,
+    plugin_taskbar_set, plugin_transparent_set, should_debounce_plugin_toggle,
+    PLUGIN_COLD_BLUR_GRACE_MS, PLUGIN_WARM_BLUR_GRACE_MS,
 };
 
 pub(in crate::window) fn snapshot_window_info(win: &WebviewWindow, mode_hint: &str) -> PluginWindowInfo {
@@ -91,7 +92,8 @@ pub fn open_plugin_window(
         if !decorations {
             strip_windows_nonclient_chrome_with_options(
                 &existing,
-                BorderlessChromeOptions::for_window(mode == "fullscreen-overlay" || transparent),
+                BorderlessChromeOptions::for_window(mode == "fullscreen-overlay" || transparent)
+                    .with_taskbar(is_plugin_window_in_taskbar(&label)),
             );
         }
         let is_cursor_anchor = opts
@@ -146,15 +148,22 @@ pub fn open_plugin_window(
             if let Ok(mut set) = plugin_no_activate_set().lock() {
                 set.insert(label.clone());
             }
-            let existing_topmost = opts
-                .always_on_top
-                .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
+            let existing_topmost = if is_plugin_window_in_taskbar(&label) {
+                opts.always_on_top.unwrap_or(false)
+            } else {
+                opts.always_on_top
+                    .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"))
+            };
             show_window_no_activate(&existing, existing_topmost);
-            let should_hide_on_blur = plugin_blur_map()
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&label).map(|(h, _)| *h))
-                .unwrap_or(opts.hide_on_blur.unwrap_or(false));
+            let should_hide_on_blur = if is_plugin_window_in_taskbar(&label) {
+                false
+            } else {
+                plugin_blur_map()
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&label).map(|(h, _)| *h))
+                    .unwrap_or(opts.hide_on_blur.unwrap_or(false))
+            };
             if should_hide_on_blur {
                 register_no_activate_blur_watch(app, &label);
             }
@@ -243,18 +252,29 @@ pub fn open_plugin_window(
         cursor_pos,
     );
 
-    let always_on_top = match mode {
-        "fullscreen-overlay" | "custom" => opts.always_on_top.unwrap_or(true),
-        _ => opts.always_on_top.unwrap_or(false),
-    };
-    let resizable = opts.resizable.unwrap_or(mode == "floating");
     // 默认遵循宿主“用完即走”原则（skip_taskbar = true）；
     // 仅当插件在 manifest.json 中显式声明 skipTaskbar: false 时才允许进入系统任务栏
     let skip_taskbar = opts.skip_taskbar.unwrap_or(true);
+    let in_taskbar = !skip_taskbar;
+    // 进入系统任务栏的窗口按正常桌面应用处理，默认不置顶（除非显式声明 alwaysOnTop: true 或手动钉住）
+    let always_on_top = if in_taskbar {
+        opts.always_on_top.unwrap_or(false)
+    } else {
+        match mode {
+            "fullscreen-overlay" | "custom" => opts.always_on_top.unwrap_or(true),
+            _ => opts.always_on_top.unwrap_or(false),
+        }
+    };
+    let resizable = opts.resizable.unwrap_or(mode == "floating");
     let shadow = opts
         .shadow
         .unwrap_or(!transparent && mode != "fullscreen-overlay");
-    let hide_on_blur = opts.hide_on_blur.unwrap_or(false);
+    // 进入系统任务栏的窗口不因点击外部/失焦关闭，需按 Esc 或显式关闭
+    let hide_on_blur = if in_taskbar {
+        false
+    } else {
+        opts.hide_on_blur.unwrap_or(false)
+    };
 
     let title = opts
         .title
@@ -276,6 +296,7 @@ pub fn open_plugin_window(
         &cur_theme,
         &cur_material,
         reusable_flag,
+        in_taskbar,
         opts.params.as_ref(),
         opts.silent_prewarm,
     );
@@ -311,10 +332,14 @@ pub fn open_plugin_window(
     if !decorations {
         strip_windows_nonclient_chrome_with_options(
             &win,
-            BorderlessChromeOptions::for_window(mode == "fullscreen-overlay" || transparent),
+            BorderlessChromeOptions::for_window(mode == "fullscreen-overlay" || transparent)
+                .with_taskbar(in_taskbar),
         );
     }
-    if !skip_taskbar {
+    if in_taskbar {
+        if let Ok(mut set) = plugin_taskbar_set().lock() {
+            set.insert(label.clone());
+        }
         super::taskbar::configure_plugin_window_taskbar(app, &win, plugin_id, &label, &title, opts.taskbar_group.as_deref(), opts.taskbar_icon.as_deref());
     }
     crate::memory::on_plugin_window_created(&win, &label, perf_profile);
@@ -429,6 +454,9 @@ pub fn open_plugin_window(
                         .and_then(|m| m.get(&lbl_check).map(|(ts, _)| *ts))
                         .unwrap_or(0);
                     if current_stamp != shown_stamp {
+                        return;
+                    }
+                    if is_plugin_window_in_taskbar(&lbl_check) {
                         return;
                     }
                     let (should_hide, should_reuse) = plugin_blur_map()
@@ -808,15 +836,22 @@ pub fn toggle_plugin_window_for_manifest_with_params(
             if let Ok(mut set) = plugin_no_activate_set().lock() {
                 set.insert(target_label.clone());
             }
-            let existing_topmost = spec
-                .always_on_top
-                .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"));
+            let existing_topmost = if is_plugin_window_in_taskbar(&target_label) {
+                spec.always_on_top.unwrap_or(false)
+            } else {
+                spec.always_on_top
+                    .unwrap_or_else(|| matches!(mode, "fullscreen-overlay" | "custom"))
+            };
             show_window_no_activate(&existing, existing_topmost);
-            let should_hide_on_blur = plugin_blur_map()
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&target_label).map(|(h, _)| *h))
-                .unwrap_or(spec.hide_on_blur.unwrap_or(false));
+            let should_hide_on_blur = if is_plugin_window_in_taskbar(&target_label) {
+                false
+            } else {
+                plugin_blur_map()
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&target_label).map(|(h, _)| *h))
+                    .unwrap_or(spec.hide_on_blur.unwrap_or(false))
+            };
             if should_hide_on_blur {
                 register_no_activate_blur_watch(app, &target_label);
             }

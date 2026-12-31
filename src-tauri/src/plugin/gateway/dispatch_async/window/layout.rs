@@ -96,7 +96,13 @@ pub(super) fn handle(
                 margin: payload.get("margin").and_then(|v| v.as_f64()),
                 transparent: payload.get("transparent").and_then(|v| v.as_bool()),
                 always_on_top: payload.get("alwaysOnTop").and_then(|v| v.as_bool()),
-                hide_on_blur: payload.get("hideOnBlur").and_then(|v| v.as_bool()),
+                hide_on_blur: if effective_skip_taskbar == Some(false)
+                    || (manifest_allows_taskbar && effective_skip_taskbar.is_none())
+                {
+                    Some(false)
+                } else {
+                    payload.get("hideOnBlur").and_then(|v| v.as_bool())
+                },
                 hide_main_window: payload.get("hideMainWindow").and_then(|v| v.as_bool()),
                 decorations: payload.get("decorations").and_then(|v| v.as_bool()),
                 resizable: payload.get("resizable").and_then(|v| v.as_bool()),

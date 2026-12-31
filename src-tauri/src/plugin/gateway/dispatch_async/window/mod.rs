@@ -271,6 +271,9 @@ fn handle_open_or_prewarm(
         opts.skip_taskbar = Some(true);
         opts.taskbar_group = None;
         opts.taskbar_icon = None;
+    } else if opts.skip_taskbar == Some(false) {
+        // 进入系统任务栏的独立窗口不因失焦/点击外部关闭，需按 Esc 或显式关闭
+        opts.hide_on_blur = Some(false);
     }
     if opts.reusable.is_none() {
         opts.reusable = merged_spec.reusable;
