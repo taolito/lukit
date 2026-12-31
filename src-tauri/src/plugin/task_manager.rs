@@ -398,7 +398,11 @@ fn launch_single_autostart_plugin(
         display_target: spec.display.clone(),
         transparent: spec.transparent,
         always_on_top: spec.always_on_top,
-        hide_on_blur: spec.hide_on_blur,
+        hide_on_blur: if spec.skip_taskbar == Some(false) {
+            Some(false)
+        } else {
+            spec.hide_on_blur
+        },
         hide_main_window: false,
         decorations: spec.decorations,
         resizable: spec.resizable,

@@ -331,7 +331,7 @@ pub struct PluginWindowSpec {
     /// 是否置顶（fullscreen-overlay / custom 默认 true）
     #[serde(default)]
     pub always_on_top: Option<bool>,
-    /// 失焦自动隐藏或关闭（默认 false）
+    /// 失焦自动隐藏或关闭（默认 false；进入系统任务栏的窗口 skipTaskbar: false 时固定不生效，需按 Esc 或显式关闭）
     #[serde(default)]
     pub hide_on_blur: Option<bool>,
     /// 打开独立窗口前是否隐藏 Lukit 主窗口（默认 true）

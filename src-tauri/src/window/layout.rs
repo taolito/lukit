@@ -203,7 +203,15 @@ pub fn apply_plugin_window_layout(
         );
         apply_window_physical_bounds(&win, x, y, width, height);
     }
-    if let Some(hide_on_blur) = spec.hide_on_blur {
+    let in_taskbar =
+        super::plugin_windows::is_plugin_window_in_taskbar(&target_label)
+            || spec.skip_taskbar == Some(false);
+    if let Some(requested_hide_on_blur) = spec.hide_on_blur {
+        let hide_on_blur = if in_taskbar {
+            false
+        } else {
+            requested_hide_on_blur
+        };
         if let Ok(mut map) = plugin_blur_map().lock() {
             let reusable = spec
                 .reusable
@@ -216,6 +224,15 @@ pub fn apply_plugin_window_layout(
         } else if spec.focus == Some(false) && win.is_visible().unwrap_or(false) {
             register_no_activate_blur_watch(app, &target_label);
         }
+    } else if in_taskbar {
+        if let Ok(mut map) = plugin_blur_map().lock() {
+            let reusable = spec
+                .reusable
+                .or_else(|| map.get(&target_label).map(|(_, r)| *r))
+                .unwrap_or(true);
+            map.insert(target_label.clone(), (false, reusable));
+        }
+        unregister_no_activate_blur_watch(&target_label);
     }
     Ok(Some(snapshot_window_info(&win, mode)))
 }

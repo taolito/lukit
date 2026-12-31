@@ -242,6 +242,7 @@ export interface OpenPluginWindowOptions {
   alwaysOnTop?: boolean;
   /** 是否启用任务栏之上置顶保活（防 Win+D 或点击任务栏时被系统任务栏盖住） */
   aboveTaskbar?: boolean;
+  /** 失焦自动隐藏或关闭（进入系统任务栏的窗口 skipTaskbar: false 时固定不生效，需按 Esc 或显式关闭） */
   hideOnBlur?: boolean;
   hideMainWindow?: boolean;
   decorations?: boolean;

@@ -290,6 +290,8 @@ fn resolve_overridden_window_spec(
                         merged.skip_taskbar = Some(true);
                         merged.taskbar_group = None;
                         merged.taskbar_icon = None;
+                    } else if merged.skip_taskbar == Some(false) {
+                        merged.hide_on_blur = Some(false);
                     }
                     merged
                 })
